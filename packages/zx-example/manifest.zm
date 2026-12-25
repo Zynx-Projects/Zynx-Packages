@@ -1,0 +1,6 @@
+name = "zx-example"
+version = "0.1.0"
+kind = "lib"
+exports = ["src/lib.zx"]
+
+[dependencies]

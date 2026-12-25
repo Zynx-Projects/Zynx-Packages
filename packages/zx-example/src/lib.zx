@@ -1,0 +1,31 @@
+//! Example official Zynx library package (`zx-example`).
+//! Provides minimal greeting helpers for verifying `.zp` packaging and import.
+
+import "std/console";
+
+/// Returns the default greeting message.
+///
+/// # Returns
+/// - A borrowed static string literal (`"Hello, Zynx!"`); callers must not free it.
+pub fn greeting() => str {
+    return "Hello, Zynx!";
+}
+
+/// Prints `"Hello, Zynx!"` followed by a newline to stdout.
+pub fn hello() => void {
+    println(greeting());
+}
+
+/// Prints a greeting addressed to `name` followed by a newline to stdout.
+///
+/// # Parameters
+/// - `name`: recipient name; falls back to `"Zynx"` when empty.
+pub fn helloTo(str name) => void {
+    if name.len == 0 {
+        println(greeting());
+        return;
+    }
+    print("Hello, ");
+    print(name);
+    println("!");
+}

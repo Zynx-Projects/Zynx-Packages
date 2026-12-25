@@ -1,0 +1,9 @@
+import "std/console";
+import "zx-example" as zx_example;
+
+fn main() => int {
+    println(greeting());
+    hello();
+    helloTo("World");
+    return 0;
+}
