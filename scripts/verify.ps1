@@ -2,6 +2,7 @@
 param(
     [string]$Package = "",
     [string]$ZynxHome = "",
+    [string]$BinDir = "",
     [string]$OutDir = "",
     [switch]$KeepWork
 )
@@ -26,7 +27,17 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
 
 $ExeSuffix = if ($IsWindows) { ".exe" } else { "" }
-$BinRoot = Join-Path $ZynxHome "target/bootstrap-native"
+$LocalToolchain = Join-Path $RepoRoot ".toolchain"
+if (-not [string]::IsNullOrWhiteSpace($BinDir)) {
+    $BinRoot = [System.IO.Path]::GetFullPath($BinDir)
+} elseif (-not [string]::IsNullOrWhiteSpace($env:ZYNX_BIN_DIR)) {
+    $BinRoot = [System.IO.Path]::GetFullPath($env:ZYNX_BIN_DIR)
+} elseif ((Test-Path (Join-Path $LocalToolchain "zxpkg$ExeSuffix")) -and (Test-Path (Join-Path $LocalToolchain "zynxc$ExeSuffix"))) {
+    $BinRoot = $LocalToolchain
+    Write-Host "[info] Using local toolchain override: $BinRoot"
+} else {
+    $BinRoot = Join-Path $ZynxHome "target/bootstrap-native"
+}
 $ZxPkg = Join-Path $BinRoot "zxpkg$ExeSuffix"
 $ZynxC = Join-Path $BinRoot "zynxc$ExeSuffix"
 if (-not (Test-Path $ZynxC)) {
@@ -352,7 +363,16 @@ fn main() => int {
         $zynxcVerLine = (& $ZynxC --version) -join " "
         $isLegacyBinfmt = $zynxcVerLine -match '0\.6\.0-alpha\.1\b'
         $verifyBinfmtPy = Join-Path $ZynxHome "scripts/verify_binfmt.py"
-        $pyCmd = if (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" } elseif (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "" }
+        $pyCmd = ""
+        foreach ($cand in @("python3", "python")) {
+            if (Get-Command $cand -ErrorAction SilentlyContinue) {
+                & $cand -c "import sys" 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $pyCmd = $cand
+                    break
+                }
+            }
+        }
 
         $hostBin = ""
         $builtBins = @()

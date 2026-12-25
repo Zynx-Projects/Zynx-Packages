@@ -2,6 +2,7 @@
 param(
     [string]$Package = "",
     [string]$ZynxHome = "",
+    [string]$BinDir = "",
     [string]$OutDir = ""
 )
 
@@ -25,7 +26,17 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
 
 $ExeSuffix = if ($IsWindows) { ".exe" } else { "" }
-$BinRoot = Join-Path $ZynxHome "target/bootstrap-native"
+$LocalToolchain = Join-Path $RepoRoot ".toolchain"
+if (-not [string]::IsNullOrWhiteSpace($BinDir)) {
+    $BinRoot = [System.IO.Path]::GetFullPath($BinDir)
+} elseif (-not [string]::IsNullOrWhiteSpace($env:ZYNX_BIN_DIR)) {
+    $BinRoot = [System.IO.Path]::GetFullPath($env:ZYNX_BIN_DIR)
+} elseif ((Test-Path (Join-Path $LocalToolchain "zxpkg$ExeSuffix")) -and (Test-Path (Join-Path $LocalToolchain "zynxc$ExeSuffix"))) {
+    $BinRoot = $LocalToolchain
+    Write-Host "[info] Using local toolchain override: $BinRoot"
+} else {
+    $BinRoot = Join-Path $ZynxHome "target/bootstrap-native"
+}
 $ZxPkg = Join-Path $BinRoot "zxpkg$ExeSuffix"
 $ZynxC = Join-Path $BinRoot "zynxc$ExeSuffix"
 if (-not (Test-Path $ZynxC)) {
