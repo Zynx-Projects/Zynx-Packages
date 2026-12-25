@@ -1,41 +1,137 @@
-//! Official Zynx Complex & Dense Matrix Library (`zx-matrix`).
+//! Official Zynx Complex & Dense Matrix Library (`zx-matrix` 0.2.0).
 //! Standalone cross-platform `.zp` package migrated from `std/math.zx` (`Complex`, `Matrix`)
-//! with minimal IEEE-754 `f64` linear algebra helpers (`det`, `solveInto`, `inverseInto`).
+//! with MATLAB-inspired dense matrix factories, element-wise/broadcasting ops, reductions,
+//! norms, decompositions (`luInto`, `qrInto`, `cholInto`), and literal parsing (`tryFromRows`).
+//! Plotting (`zx-plot`) and dynamic MATLAB script execution are intentionally out of scope.
 //!
-//! Note (Zynx v0.6 compatibility): `std/math.zx` still exports deprecated `Complex`/`Matrix`
-//! and `sema.zx` computes transitive import visibility while `parse_type()` does not yet accept
-//! module-qualified type names (`alias::Type`). To prevent unresolvable `ambiguous symbol`
-//! errors in consumers loading `zx-matrix.zp`, this package temporarily avoids `import "std/math";`
-//! and keeps three private scalar helpers (`mxMinInt`, `mxAbsFloat`, `mxSqrtFloat`).
+//! Layout note: row-major IEEE-754 `f64` (`float`) storage is retained for compatibility with
+//! `0.1.0` (`rawData()`) and cache-friendly 4-row unrolled `i-k-j` multiplication.
+//!
+//! Compatibility note: `import "std/math";` reuses Zynx's standard scalar helpers.
+//! `Complex`/`Matrix` have been extracted from `std/math.zx`; qualifying types as
+//! `zx_matrix::Matrix` / `zx_matrix::Complex` remains recommended (`Zynx >= 5ea95de`).
 
+import "std/math";
 import "std/mem";
+import "std/result";
 
-fn mxMinInt(int a, int b) => int => if a < b { a } else { b };
+/// Default relative singularity threshold for IEEE-754 `f64` linear algebra operations.
+///
+/// Pivots with `math::absFloat(pivot) <= MATRIX_SINGULAR_EPS * maxAbs` (where `maxAbs` is the
+/// largest element magnitude of the matrix) are treated as singular / numerically zero.
+pub val float MATRIX_SINGULAR_EPS = 1e-12;
 
-fn mxAbsFloat(float x) => float => if x < 0.0 { 0.0 - x } else { x };
+fn mxIsSpace(u8 ch) => bool => ch == 32 || ch == 9 || ch == 10 || ch == 13;
 
-fn mxSqrtFloat(float x) => float {
-    if x <= 0.0 {
-        return 0.0;
+fn mxIsDigit(u8 ch) => bool => ch >= 48 && ch <= 57;
+
+fn mxPowIntFloat(float base, int exp) => float {
+    if exp == 0 {
+        return 1.0;
     }
-    float guess = if x >= 1.0 { x * 0.5 } else { 1.0 };
-    int i = 0;
-    while i < 64 {
-        float next = 0.5 * (guess + x / guess);
-        if mxAbsFloat(next - guess) <= 1e-15 * (1.0 + mxAbsFloat(next)) {
-            return next;
+    bool neg = exp < 0;
+    int e = if neg { 0 - exp } else { exp };
+    float result = 1.0;
+    float cur = base;
+    while e > 0 {
+        if (e & 1) != 0 {
+            result = result * cur;
         }
-        guess = next;
-        i += 1;
+        e = e >> 1;
+        if e > 0 {
+            cur = cur * cur;
+        }
     }
-    return guess;
+    return if neg { 1.0 / result } else { result };
 }
 
-/// Default relative singularity threshold for IEEE-754 `f64` Gaussian elimination.
-///
-/// Pivots with `mxAbsFloat(pivot) <= MATRIX_SINGULAR_EPS * maxAbs` (where `maxAbs` is the
-/// largest element magnitude of the matrix) are treated as singular.
-pub val float MATRIX_SINGULAR_EPS = 1e-12;
+fn mxParseFloat(str s, int start, int end) => (bool, float) {
+    int i = start;
+    while i < end && mxIsSpace(s[i]) {
+        i += 1;
+    }
+    int stop = end;
+    while stop > i && mxIsSpace(s[stop - 1]) {
+        stop -= 1;
+    }
+    if i >= stop {
+        return (false, 0.0);
+    }
+
+    bool neg = false;
+    if s[i] == 45 {
+        neg = true;
+        i += 1;
+    } else if s[i] == 43 {
+        i += 1;
+    }
+
+    float acc = 0.0;
+    bool sawDigit = false;
+    while i < stop && mxIsDigit(s[i]) {
+        sawDigit = true;
+        acc = acc * 10.0 + ((s[i] - 48) as float);
+        i += 1;
+    }
+
+    if i < stop && s[i] == 46 {
+        i += 1;
+        float place = 0.1;
+        while i < stop && mxIsDigit(s[i]) {
+            sawDigit = true;
+            acc = acc + ((s[i] - 48) as float) * place;
+            place = place * 0.1;
+            i += 1;
+        }
+    }
+
+    if !sawDigit {
+        return (false, 0.0);
+    }
+
+    if i < stop && (s[i] == 101 || s[i] == 69) {
+        i += 1;
+        bool expNeg = false;
+        if i < stop && s[i] == 45 {
+            expNeg = true;
+            i += 1;
+        } else if i < stop && s[i] == 43 {
+            i += 1;
+        }
+        int expVal = 0;
+        bool sawExpDigit = false;
+        while i < stop && mxIsDigit(s[i]) {
+            sawExpDigit = true;
+            if expVal < 10000 {
+                expVal = expVal * 10 + ((s[i] - 48) as int);
+            }
+            i += 1;
+        }
+        if !sawExpDigit {
+            return (false, 0.0);
+        }
+        int signedExp = if expNeg { 0 - expVal } else { expVal };
+        acc = acc * mxPowIntFloat(10.0, signedExp);
+    }
+
+    if i != stop {
+        return (false, 0.0);
+    }
+    return (true, if neg { 0.0 - acc } else { acc });
+}
+
+fn mxMaxAbs(*float data, int count) => float {
+    float maxAbs = 0.0;
+    int i = 0;
+    while i < count {
+        float v = math::absFloat(data[i]);
+        if v > maxAbs {
+            maxAbs = v;
+        }
+        i += 1;
+    }
+    return maxAbs;
+}
 
 /// Double-precision complex number (`re + im * i`).
 pub struct Complex {
@@ -83,12 +179,13 @@ pub fn complexConj(Complex a) => Complex => Complex { re: a.re, im: 0.0 - a.im }
 pub fn complexAbsSq(Complex a) => float => a.re * a.re + a.im * a.im;
 
 /// Returns Euclidean magnitude `sqrt(re^2 + im^2)`.
-pub fn complexAbs(Complex a) => float => mxSqrtFloat(complexAbsSq(a));
+pub fn complexAbs(Complex a) => float => math::sqrtFloat(complexAbsSq(a));
 
 /// Dense row-major IEEE-754 `f64` (`float`) matrix with deterministic RAII storage.
 ///
 /// # Ownership
 /// - Owns its contiguous heap buffer; `~Matrix()` frees it on scope exit.
+/// - Share across containers or return from factory functions via `*Matrix` to avoid copying.
 pub class Matrix {
     private int rowCount;
     private int colCount;
@@ -150,12 +247,31 @@ pub class Matrix {
     /// Sets this matrix to the identity matrix on its leading square diagonal.
     pub fn setIdentity() => void {
         this.fill(0.0);
-        int diag = mxMinInt(this.rowCount, this.colCount);
+        int diag = math::minInt(this.rowCount, this.colCount);
         int i = 0;
         while i < diag {
             this.data[i * this.colCount + i] = 1.0;
             i += 1;
         }
+    }
+
+    /// Swaps rows `r1` and `r2` in-place. Returns `false` if either index is out of bounds.
+    pub fn swapRows(int r1, int r2) => bool {
+        if r1 < 0 || r1 >= this.rowCount || r2 < 0 || r2 >= this.rowCount {
+            return false;
+        }
+        if r1 == r2 {
+            return true;
+        }
+        int cols = this.colCount;
+        int c = 0;
+        while c < cols {
+            float tmp = this.data[r1 * cols + c];
+            this.data[r1 * cols + c] = this.data[r2 * cols + c];
+            this.data[r2 * cols + c] = tmp;
+            c += 1;
+        }
+        return true;
     }
 
     /// Copies all elements from `src` into this matrix. Returns `false` on null or shape mismatch.
@@ -180,12 +296,78 @@ pub class Matrix {
         return true;
     }
 
+    /// Copies elements in row-major order into `out` with a different shape having the same total
+    /// element count. Returns `false` on null `out`, count mismatch, or aliasing.
+    ///
+    /// # Safety
+    /// - `out`, when non-null, must point to a valid `Matrix` and must not alias `this`.
+    pub fn reshapeInto(*Matrix out) => bool {
+        if out == null {
+            return false;
+        }
+        int total = this.rowCount * this.colCount;
+        if total != out.rowCount * out.colCount {
+            return false;
+        }
+        if out == this || (out.data != null && out.data == this.data) {
+            return false;
+        }
+        int i = 0;
+        while i < total {
+            out.data[i] = this.data[i];
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Extracts half-open submatrix `[r0, r1) x [c0, c1)` (0-based) into `out`.
+    /// Returns `false` on null `out`, invalid/out-of-bounds range, shape mismatch, or aliasing.
+    ///
+    /// # Safety
+    /// - `out`, when non-null, must point to a valid `Matrix` and must not alias `this`.
+    pub fn sliceInto(int r0, int r1, int c0, int c1, *Matrix out) => bool {
+        if out == null {
+            return false;
+        }
+        if r0 < 0 || c0 < 0 || r1 < r0 || c1 < c0 || r1 > this.rowCount || c1 > this.colCount {
+            return false;
+        }
+        int outR = r1 - r0;
+        int outC = c1 - c0;
+        if out.rowCount != outR || out.colCount != outC {
+            return false;
+        }
+        if out == this || (out.data != null && out.data == this.data) {
+            return false;
+        }
+        int r = 0;
+        while r < outR {
+            int c = 0;
+            while c < outC {
+                out.data[r * outC + c] = this.data[(r0 + r) * this.colCount + (c0 + c)];
+                c += 1;
+            }
+            r += 1;
+        }
+        return true;
+    }
+
     /// Multiplies every element by scalar `k` in-place.
     pub fn scale(float k) => void {
         int n = this.rowCount * this.colCount;
         int i = 0;
         while i < n {
             this.data[i] = this.data[i] * k;
+            i += 1;
+        }
+    }
+
+    /// Adds scalar `k` to every element in-place.
+    pub fn addScalar(float k) => void {
+        int n = this.rowCount * this.colCount;
+        int i = 0;
+        while i < n {
+            this.data[i] = this.data[i] + k;
             i += 1;
         }
     }
@@ -224,6 +406,281 @@ pub class Matrix {
         return true;
     }
 
+    /// Multiplies `other` element-wise (Hadamard product `A .* B`) into this matrix.
+    /// Returns `false` on null or shape mismatch.
+    ///
+    /// # Safety
+    /// - `other`, when non-null, must be a valid pointer to a `Matrix`.
+    pub fn hadamardInPlace(*Matrix other) => bool {
+        if other == null || other.rowCount != this.rowCount || other.colCount != this.colCount {
+            return false;
+        }
+        int n = this.rowCount * this.colCount;
+        int i = 0;
+        while i < n {
+            this.data[i] = this.data[i] * other.data[i];
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Divides this matrix element-wise by `other` (`A ./ B`).
+    /// Returns `false` without mutating `this` on null, shape mismatch, or any zero divisor.
+    ///
+    /// # Safety
+    /// - `other`, when non-null, must be a valid pointer to a `Matrix`.
+    pub fn elemDivInPlace(*Matrix other) => bool {
+        if other == null || other.rowCount != this.rowCount || other.colCount != this.colCount {
+            return false;
+        }
+        int n = this.rowCount * this.colCount;
+        int i = 0;
+        while i < n {
+            if other.data[i] == 0.0 {
+                return false;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < n {
+            this.data[i] = this.data[i] / other.data[i];
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Raises every element to the exact integer power `exp` (`A .^ exp`).
+    /// Returns `false` without mutating `this` if `exp < 0` and any element is `0.0`.
+    pub fn elemPowIntInPlace(int exp) => bool {
+        int n = this.rowCount * this.colCount;
+        if exp < 0 {
+            int chk = 0;
+            while chk < n {
+                if this.data[chk] == 0.0 {
+                    return false;
+                }
+                chk += 1;
+            }
+        }
+        int i = 0;
+        while i < n {
+            this.data[i] = mxPowIntFloat(this.data[i], exp);
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Replaces every element with its square root.
+    /// Returns `false` without mutating `this` if any element is negative.
+    pub fn elemSqrtInPlace() => bool {
+        int n = this.rowCount * this.colCount;
+        int chk = 0;
+        while chk < n {
+            if this.data[chk] < 0.0 {
+                return false;
+            }
+            chk += 1;
+        }
+        int i = 0;
+        while i < n {
+            this.data[i] = math::sqrtFloat(this.data[i]);
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Adds row vector `rowVec` (`1 x cols`) to every row of this matrix (broadcasting).
+    /// Returns `false` on null or shape mismatch.
+    ///
+    /// # Safety
+    /// - `rowVec`, when non-null, must point to a valid `Matrix`.
+    pub fn addRowVecInPlace(*Matrix rowVec) => bool {
+        if rowVec == null || rowVec.rowCount != 1 || rowVec.colCount != this.colCount {
+            return false;
+        }
+        if rowVec == this || (this.data != null && rowVec.data == this.data) {
+            return false;
+        }
+        int r = 0;
+        while r < this.rowCount {
+            int c = 0;
+            while c < this.colCount {
+                this.data[r * this.colCount + c] = this.data[r * this.colCount + c] + rowVec.data[c];
+                c += 1;
+            }
+            r += 1;
+        }
+        return true;
+    }
+
+    /// Adds column vector `colVec` (`rows x 1`) to every column of this matrix (broadcasting).
+    /// Returns `false` on null or shape mismatch.
+    ///
+    /// # Safety
+    /// - `colVec`, when non-null, must point to a valid `Matrix`.
+    pub fn addColVecInPlace(*Matrix colVec) => bool {
+        if colVec == null || colVec.colCount != 1 || colVec.rowCount != this.rowCount {
+            return false;
+        }
+        if colVec == this || (this.data != null && colVec.data == this.data) {
+            return false;
+        }
+        int r = 0;
+        while r < this.rowCount {
+            float v = colVec.data[r];
+            int c = 0;
+            while c < this.colCount {
+                this.data[r * this.colCount + c] = this.data[r * this.colCount + c] + v;
+                c += 1;
+            }
+            r += 1;
+        }
+        return true;
+    }
+
+    /// Returns the flat dot product against `other` (`sum(this[i] * other[i])`).
+    /// Returns `0.0` if `other == null` or total element counts differ.
+    ///
+    /// # Safety
+    /// - `other`, when non-null, must point to a valid `Matrix`.
+    pub fn dot(*Matrix other) => float {
+        if other == null {
+            return 0.0;
+        }
+        int n = this.rowCount * this.colCount;
+        if n != other.rowCount * other.colCount {
+            return 0.0;
+        }
+        float acc = 0.0;
+        int i = 0;
+        while i < n {
+            acc = acc + this.data[i] * other.data[i];
+            i += 1;
+        }
+        return acc;
+    }
+
+    /// Returns the sum of all elements (`0.0` for empty matrix).
+    pub fn sumAll() => float {
+        int n = this.rowCount * this.colCount;
+        float acc = 0.0;
+        int i = 0;
+        while i < n {
+            acc = acc + this.data[i];
+            i += 1;
+        }
+        return acc;
+    }
+
+    /// Returns the arithmetic mean of all elements (`0.0` for empty matrix).
+    pub fn meanAll() => float {
+        int n = this.rowCount * this.colCount;
+        if n <= 0 {
+            return 0.0;
+        }
+        return this.sumAll() / (n as float);
+    }
+
+    /// Returns the minimum element value (`0.0` for empty matrix).
+    pub fn minVal() => float {
+        int n = this.rowCount * this.colCount;
+        if n <= 0 {
+            return 0.0;
+        }
+        float best = this.data[0];
+        int i = 1;
+        while i < n {
+            if this.data[i] < best {
+                best = this.data[i];
+            }
+            i += 1;
+        }
+        return best;
+    }
+
+    /// Returns the maximum element value (`0.0` for empty matrix).
+    pub fn maxVal() => float {
+        int n = this.rowCount * this.colCount;
+        if n <= 0 {
+            return 0.0;
+        }
+        float best = this.data[0];
+        int i = 1;
+        while i < n {
+            if this.data[i] > best {
+                best = this.data[i];
+            }
+            i += 1;
+        }
+        return best;
+    }
+
+    /// Sums elements along `axis` (`axis == 0` collapses rows -> `1 x cols`;
+    /// `axis == 1` collapses cols -> `rows x 1`) into `out`.
+    /// Returns `false` on null `out`, invalid axis, empty matrix, shape mismatch, or aliasing.
+    ///
+    /// # Safety
+    /// - `out`, when non-null, must point to a valid `Matrix` and must not alias `this`.
+    pub fn sumAxisInto(int axis, *Matrix out) => bool {
+        if out == null || this.rowCount <= 0 || this.colCount <= 0 {
+            return false;
+        }
+        if out == this || (out.data != null && out.data == this.data) {
+            return false;
+        }
+        int rows = this.rowCount;
+        int cols = this.colCount;
+        if axis == 0 {
+            if out.rowCount != 1 || out.colCount != cols {
+                return false;
+            }
+            int c = 0;
+            while c < cols {
+                float acc = 0.0;
+                int r = 0;
+                while r < rows {
+                    acc = acc + this.data[r * cols + c];
+                    r += 1;
+                }
+                out.data[c] = acc;
+                c += 1;
+            }
+            return true;
+        }
+        if axis == 1 {
+            if out.rowCount != rows || out.colCount != 1 {
+                return false;
+            }
+            int r = 0;
+            while r < rows {
+                float acc = 0.0;
+                int c = 0;
+                while c < cols {
+                    acc = acc + this.data[r * cols + c];
+                    c += 1;
+                }
+                out.data[r] = acc;
+                r += 1;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// Computes arithmetic mean along `axis` (`axis == 0` -> `1 x cols`; `axis == 1` -> `rows x 1`).
+    /// Returns `false` on null `out`, invalid axis, empty matrix, shape mismatch, or aliasing.
+    ///
+    /// # Safety
+    /// - `out`, when non-null, must point to a valid `Matrix` and must not alias `this`.
+    pub fn meanAxisInto(int axis, *Matrix out) => bool {
+        if !this.sumAxisInto(axis, out) {
+            return false;
+        }
+        float denom = if axis == 0 { this.rowCount as float } else { this.colCount as float };
+        out.scale(1.0 / denom);
+        return true;
+    }
+
     /// Returns the sum of diagonal elements for a non-empty square matrix.
     ///
     /// Returns `0.0` for non-square or empty matrices (consistent with `det()`).
@@ -255,7 +712,7 @@ pub class Matrix {
         int n = this.rowCount * this.colCount;
         int i = 0;
         while i < n {
-            if !(mxAbsFloat(this.data[i] - other.data[i]) <= eps) {
+            if !(math::absFloat(this.data[i] - other.data[i]) <= eps) {
                 return false;
             }
             i += 1;
@@ -353,6 +810,54 @@ pub class Matrix {
         return true;
     }
 
+    /// Returns the induced 1-norm (maximum absolute column sum; `0.0` if empty).
+    pub fn norm1() => float {
+        int rows = this.rowCount;
+        int cols = this.colCount;
+        if rows <= 0 || cols <= 0 {
+            return 0.0;
+        }
+        float best = 0.0;
+        int c = 0;
+        while c < cols {
+            float sum = 0.0;
+            int r = 0;
+            while r < rows {
+                sum = sum + math::absFloat(this.data[r * cols + c]);
+                r += 1;
+            }
+            if sum > best {
+                best = sum;
+            }
+            c += 1;
+        }
+        return best;
+    }
+
+    /// Returns the induced infinity-norm (maximum absolute row sum; `0.0` if empty).
+    pub fn normInf() => float {
+        int rows = this.rowCount;
+        int cols = this.colCount;
+        if rows <= 0 || cols <= 0 {
+            return 0.0;
+        }
+        float best = 0.0;
+        int r = 0;
+        while r < rows {
+            float sum = 0.0;
+            int c = 0;
+            while c < cols {
+                sum = sum + math::absFloat(this.data[r * cols + c]);
+                c += 1;
+            }
+            if sum > best {
+                best = sum;
+            }
+            r += 1;
+        }
+        return best;
+    }
+
     /// Returns the Frobenius norm `sqrt(sum(m[i]^2))`.
     pub fn frobeniusNorm() => float {
         int n = this.rowCount * this.colCount;
@@ -363,7 +868,7 @@ pub class Matrix {
             acc = acc + v * v;
             i += 1;
         }
-        return mxSqrtFloat(acc);
+        return math::sqrtFloat(acc);
     }
 
     /// Computes the determinant via partial-pivoting Gaussian elimination without modifying `this`.
@@ -379,16 +884,7 @@ pub class Matrix {
             return 0.0;
         }
         int n = this.rowCount;
-        float maxAbs = 0.0;
-        int total = n * n;
-        int i = 0;
-        while i < total {
-            float v = mxAbsFloat(this.data[i]);
-            if v > maxAbs {
-                maxAbs = v;
-            }
-            i += 1;
-        }
+        float maxAbs = mxMaxAbs(this.data, n * n);
         if maxAbs == 0.0 {
             return 0.0;
         }
@@ -403,10 +899,10 @@ pub class Matrix {
         int col = 0;
         while col < n && !singular {
             int pivotRow = col;
-            float best = mxAbsFloat(wd[col * n + col]);
+            float best = math::absFloat(wd[col * n + col]);
             int r = col + 1;
             while r < n {
-                float cand = mxAbsFloat(wd[r * n + col]);
+                float cand = math::absFloat(wd[r * n + col]);
                 if cand > best {
                     best = cand;
                     pivotRow = r;
@@ -418,13 +914,7 @@ pub class Matrix {
                 result = 0.0;
             } else {
                 if pivotRow != col {
-                    int c = col;
-                    while c < n {
-                        float tmp = wd[col * n + c];
-                        wd[col * n + c] = wd[pivotRow * n + c];
-                        wd[pivotRow * n + c] = tmp;
-                        c += 1;
-                    }
+                    work.swapRows(col, pivotRow);
                     result = 0.0 - result;
                 }
                 float pivot = wd[col * n + col];
@@ -444,6 +934,279 @@ pub class Matrix {
             col += 1;
         }
         return result;
+    }
+
+    /// Computes partial-pivoting LU decomposition `P * this = L * U` into pre-allocated
+    /// `n x n` output matrices (`lOut` unit lower triangular, `uOut` upper triangular,
+    /// `pOut` permutation matrix) without modifying `this`.
+    ///
+    /// Returns `false` on null arguments, non-square/empty `this`, shape mismatch, or aliasing.
+    ///
+    /// # Safety
+    /// - `lOut`, `uOut`, `pOut` must be valid, distinct, and must not alias `this`.
+    /// - Uses IEEE-754 `f64` arithmetic with pivot threshold `MATRIX_SINGULAR_EPS * maxAbs`.
+    pub fn luInto(*Matrix lOut, *Matrix uOut, *Matrix pOut) => bool {
+        if lOut == null || uOut == null || pOut == null || !this.isSquare() {
+            return false;
+        }
+        int n = this.rowCount;
+        if lOut.rowCount != n || lOut.colCount != n || uOut.rowCount != n || uOut.colCount != n || pOut.rowCount != n || pOut.colCount != n {
+            return false;
+        }
+        if lOut == this || uOut == this || pOut == this || lOut == uOut || lOut == pOut || uOut == pOut {
+            return false;
+        }
+        if this.data != null {
+            if lOut.data == this.data || uOut.data == this.data || pOut.data == this.data {
+                return false;
+            }
+        }
+        if lOut.data != null && (lOut.data == uOut.data || lOut.data == pOut.data) {
+            return false;
+        }
+        if uOut.data != null && uOut.data == pOut.data {
+            return false;
+        }
+
+        float maxAbs = mxMaxAbs(this.data, n * n);
+        float tol = MATRIX_SINGULAR_EPS * maxAbs;
+
+        Matrix u = Matrix(n, n);
+        Matrix l = Matrix(n, n);
+        Matrix p = Matrix(n, n);
+        u.copyFrom(this);
+        l.setIdentity();
+        p.setIdentity();
+        *float ud = u.rawData();
+        *float ld = l.rawData();
+
+        int col = 0;
+        while col < n {
+            int pivotRow = col;
+            float best = math::absFloat(ud[col * n + col]);
+            int r = col + 1;
+            while r < n {
+                float cand = math::absFloat(ud[r * n + col]);
+                if cand > best {
+                    best = cand;
+                    pivotRow = r;
+                }
+                r += 1;
+            }
+            if pivotRow != col {
+                u.swapRows(col, pivotRow);
+                p.swapRows(col, pivotRow);
+                int lc = 0;
+                while lc < col {
+                    float tmp = ld[col * n + lc];
+                    ld[col * n + lc] = ld[pivotRow * n + lc];
+                    ld[pivotRow * n + lc] = tmp;
+                    lc += 1;
+                }
+            }
+            float pivot = ud[col * n + col];
+            if maxAbs > 0.0 && math::absFloat(pivot) > tol {
+                int er = col + 1;
+                while er < n {
+                    float factor = ud[er * n + col] / pivot;
+                    ld[er * n + col] = factor;
+                    ud[er * n + col] = 0.0;
+                    int ec = col + 1;
+                    while ec < n {
+                        ud[er * n + ec] = ud[er * n + ec] - factor * ud[col * n + ec];
+                        ec += 1;
+                    }
+                    er += 1;
+                }
+            }
+            col += 1;
+        }
+
+        lOut.copyFrom(&l);
+        uOut.copyFrom(&u);
+        pOut.copyFrom(&p);
+        return true;
+    }
+
+    /// Computes full Householder QR decomposition `this = Q * R` (`m x m` orthogonal `qOut`,
+    /// `m x n` upper trapezoidal/triangular `rOut`) without modifying `this`.
+    ///
+    /// Returns `false` on null arguments, empty `this`, shape mismatch, or aliasing.
+    ///
+    /// # Safety
+    /// - `qOut` and `rOut` must be valid, distinct, and must not alias `this`.
+    pub fn qrInto(*Matrix qOut, *Matrix rOut) => bool {
+        if qOut == null || rOut == null || this.rowCount <= 0 || this.colCount <= 0 {
+            return false;
+        }
+        int m = this.rowCount;
+        int n = this.colCount;
+        if qOut.rowCount != m || qOut.colCount != m || rOut.rowCount != m || rOut.colCount != n {
+            return false;
+        }
+        if qOut == this || rOut == this || qOut == rOut {
+            return false;
+        }
+        if this.data != null && (qOut.data == this.data || rOut.data == this.data) {
+            return false;
+        }
+        if qOut.data != null && qOut.data == rOut.data {
+            return false;
+        }
+
+        Matrix q = Matrix(m, m);
+        Matrix r = Matrix(m, n);
+        Matrix v = Matrix(m, 1);
+        q.setIdentity();
+        r.copyFrom(this);
+        *float qd = q.rawData();
+        *float rd = r.rawData();
+        *float vd = v.rawData();
+
+        int steps = math::minInt(m, n);
+        int k = 0;
+        while k < steps {
+            float normSq = 0.0;
+            int i = k;
+            while i < m {
+                float valX = rd[i * n + k];
+                normSq = normSq + valX * valX;
+                i += 1;
+            }
+            float normX = math::sqrtFloat(normSq);
+            if normX > 0.0 {
+                float x0 = rd[k * n + k];
+                float alpha = if x0 >= 0.0 { 0.0 - normX } else { normX };
+                vd[k] = x0 - alpha;
+                float vNormSq = vd[k] * vd[k];
+                i = k + 1;
+                while i < m {
+                    float vi = rd[i * n + k];
+                    vd[i] = vi;
+                    vNormSq = vNormSq + vi * vi;
+                    i += 1;
+                }
+                if vNormSq > 0.0 {
+                    float beta = 2.0 / vNormSq;
+                    // Apply H_k from the left to R[k:m, k:n].
+                    int j = k;
+                    while j < n {
+                        float dotVal = 0.0;
+                        i = k;
+                        while i < m {
+                            dotVal = dotVal + vd[i] * rd[i * n + j];
+                            i += 1;
+                        }
+                        float coeff = beta * dotVal;
+                        i = k;
+                        while i < m {
+                            rd[i * n + j] = rd[i * n + j] - coeff * vd[i];
+                            i += 1;
+                        }
+                        j += 1;
+                    }
+                    // Explicitly zero subdiagonal entries in column k.
+                    i = k + 1;
+                    while i < m {
+                        rd[i * n + k] = 0.0;
+                        i += 1;
+                    }
+                    // Accumulate Q = Q * H_k from the right.
+                    i = 0;
+                    while i < m {
+                        float qDot = 0.0;
+                        j = k;
+                        while j < m {
+                            qDot = qDot + qd[i * m + j] * vd[j];
+                            j += 1;
+                        }
+                        float qCoeff = beta * qDot;
+                        j = k;
+                        while j < m {
+                            qd[i * m + j] = qd[i * m + j] - qCoeff * vd[j];
+                            j += 1;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            k += 1;
+        }
+
+        qOut.copyFrom(&q);
+        rOut.copyFrom(&r);
+        return true;
+    }
+
+    /// Computes Cholesky decomposition `this = L * L^T` for a symmetric positive-definite matrix
+    /// into lower-triangular `lOut` without modifying `this` (or `lOut` on failure).
+    ///
+    /// Returns `false` on null `lOut`, non-square/empty/zero `this`, shape mismatch, aliasing,
+    /// asymmetry beyond `MATRIX_SINGULAR_EPS * maxAbs`, or non-positive-definite diagonal.
+    ///
+    /// # Safety
+    /// - `lOut`, when non-null, must point to a valid `Matrix` and must not alias `this`.
+    /// - Uses IEEE-754 `f64` arithmetic with tolerance `MATRIX_SINGULAR_EPS * maxAbs`.
+    pub fn cholInto(*Matrix lOut) => bool {
+        if lOut == null || !this.isSquare() {
+            return false;
+        }
+        int n = this.rowCount;
+        if lOut.rowCount != n || lOut.colCount != n {
+            return false;
+        }
+        if lOut == this || (lOut.data != null && lOut.data == this.data) {
+            return false;
+        }
+        float maxAbs = mxMaxAbs(this.data, n * n);
+        if maxAbs == 0.0 {
+            return false;
+        }
+        float tol = MATRIX_SINGULAR_EPS * maxAbs;
+
+        // Verify symmetry.
+        int si = 0;
+        while si < n {
+            int sj = si + 1;
+            while sj < n {
+                if !(math::absFloat(this.data[si * n + sj] - this.data[sj * n + si]) <= tol) {
+                    return false;
+                }
+                sj += 1;
+            }
+            si += 1;
+        }
+
+        Matrix work = Matrix(n, n);
+        *float wd = work.rawData();
+        bool ok = true;
+        int i = 0;
+        while i < n && ok {
+            int j = 0;
+            while j <= i && ok {
+                float sum = this.data[i * n + j];
+                int k = 0;
+                while k < j {
+                    sum = sum - wd[i * n + k] * wd[j * n + k];
+                    k += 1;
+                }
+                if i == j {
+                    if !(sum > tol) {
+                        ok = false;
+                    } else {
+                        wd[i * n + i] = math::sqrtFloat(sum);
+                    }
+                } else {
+                    wd[i * n + j] = sum / wd[j * n + j];
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        if ok {
+            lOut.copyFrom(&work);
+        }
+        return ok;
     }
 
     /// Solves the linear system `this * x = rhs` into `out` via partial-pivoting Gaussian
@@ -470,16 +1233,7 @@ pub class Matrix {
             return false;
         }
 
-        float maxAbs = 0.0;
-        int total = n * n;
-        int i = 0;
-        while i < total {
-            float v = mxAbsFloat(this.data[i]);
-            if v > maxAbs {
-                maxAbs = v;
-            }
-            i += 1;
-        }
+        float maxAbs = mxMaxAbs(this.data, n * n);
         if maxAbs == 0.0 {
             return false;
         }
@@ -507,10 +1261,10 @@ pub class Matrix {
         int col = 0;
         while col < n && ok {
             int pivotRow = col;
-            float best = mxAbsFloat(ad[col * w + col]);
+            float best = math::absFloat(ad[col * w + col]);
             int rr = col + 1;
             while rr < n {
-                float cand = mxAbsFloat(ad[rr * w + col]);
+                float cand = math::absFloat(ad[rr * w + col]);
                 if cand > best {
                     best = cand;
                     pivotRow = rr;
@@ -521,13 +1275,7 @@ pub class Matrix {
                 ok = false;
             } else {
                 if pivotRow != col {
-                    int c = col;
-                    while c < w {
-                        float tmp = ad[col * w + c];
-                        ad[col * w + c] = ad[pivotRow * w + c];
-                        ad[pivotRow * w + c] = tmp;
-                        c += 1;
-                    }
+                    aug.swapRows(col, pivotRow);
                 }
                 float pivot = ad[col * w + col];
                 int er = col + 1;
@@ -590,16 +1338,7 @@ pub class Matrix {
             return false;
         }
 
-        float maxAbs = 0.0;
-        int total = n * n;
-        int i = 0;
-        while i < total {
-            float v = mxAbsFloat(this.data[i]);
-            if v > maxAbs {
-                maxAbs = v;
-            }
-            i += 1;
-        }
+        float maxAbs = mxMaxAbs(this.data, n * n);
         if maxAbs == 0.0 {
             return false;
         }
@@ -623,10 +1362,10 @@ pub class Matrix {
         int col = 0;
         while col < n && ok {
             int pivotRow = col;
-            float best = mxAbsFloat(ad[col * w + col]);
+            float best = math::absFloat(ad[col * w + col]);
             int rr = col + 1;
             while rr < n {
-                float cand = mxAbsFloat(ad[rr * w + col]);
+                float cand = math::absFloat(ad[rr * w + col]);
                 if cand > best {
                     best = cand;
                     pivotRow = rr;
@@ -637,13 +1376,7 @@ pub class Matrix {
                 ok = false;
             } else {
                 if pivotRow != col {
-                    int c = 0;
-                    while c < w {
-                        float tmp = ad[col * w + c];
-                        ad[col * w + c] = ad[pivotRow * w + c];
-                        ad[pivotRow * w + c] = tmp;
-                        c += 1;
-                    }
+                    aug.swapRows(col, pivotRow);
                 }
                 float pivot = ad[col * w + col];
                 int sc = 0;
@@ -688,4 +1421,496 @@ pub class Matrix {
     /// # Safety
     /// - Valid only while this `Matrix` remains alive; indexing is unchecked.
     pub fn rawData() => *float => this.data;
+}
+
+// =========================================================================
+// MATLAB-inspired factory, concatenation, vector, and convenience functions
+// =========================================================================
+
+/// Allocates a zero-initialized `rows x cols` matrix on the heap.
+///
+/// # Ownership
+/// - Caller owns the returned `*Matrix` and must release it with `delete`.
+///
+/// # Safety
+/// - Returned pointer must not be double-freed or used after `delete`.
+pub fn zeros(int rows, int cols) => *Matrix {
+    return new Matrix(rows, cols);
+}
+
+/// Allocates a `rows x cols` matrix filled with `1.0` on the heap.
+///
+/// # Ownership
+/// - Caller owns the returned `*Matrix` and must release it with `delete`.
+///
+/// # Safety
+/// - Returned pointer must not be double-freed or used after `delete`.
+pub fn ones(int rows, int cols) => *Matrix {
+    *Matrix m = new Matrix(rows, cols);
+    m.fill(1.0);
+    return m;
+}
+
+/// Allocates an `n x n` identity matrix on the heap.
+///
+/// # Ownership
+/// - Caller owns the returned `*Matrix` and must release it with `delete`.
+///
+/// # Safety
+/// - Returned pointer must not be double-freed or used after `delete`.
+pub fn eye(int n) => *Matrix {
+    *Matrix m = new Matrix(n, n);
+    m.setIdentity();
+    return m;
+}
+
+/// MATLAB-style `diag`: if `v` is a `1 x n` or `n x 1` vector, constructs an `n x n` diagonal
+/// matrix; otherwise extracts the leading diagonal of `v` as a `min(rows, cols) x 1` column vector.
+///
+/// # Ownership
+/// - Caller owns the returned `*Matrix` and must release it with `delete`.
+///
+/// # Safety
+/// - `v`, when non-null, must point to a valid `Matrix` (`null` yields `0 x 0`).
+pub fn diag(*Matrix v) => *Matrix {
+    if v == null || v.rows() <= 0 || v.cols() <= 0 {
+        return new Matrix(0, 0);
+    }
+    if v.rows() == 1 || v.cols() == 1 {
+        int n = v.rows() * v.cols();
+        *Matrix out = new Matrix(n, n);
+        *float vd = v.rawData();
+        int i = 0;
+        while i < n {
+            out.set(i, i, vd[i]);
+            i += 1;
+        }
+        return out;
+    }
+    int k = math::minInt(v.rows(), v.cols());
+    *Matrix vec = new Matrix(k, 1);
+    int i = 0;
+    while i < k {
+        vec.set(i, 0, v.get(i, i));
+        i += 1;
+    }
+    return vec;
+}
+
+/// Returns a `1 x count` row vector of linearly spaced values from `start` to `stop`.
+/// Defaults to `count = 100` (matching MATLAB `linspace`).
+///
+/// # Ownership
+/// - Caller owns the returned `*Matrix` and must release it with `delete`.
+///
+/// # Safety
+/// - Returned pointer must not be double-freed or used after `delete`.
+pub fn linspace(float start, float stop, int count = 100) => *Matrix {
+    if count <= 0 {
+        return new Matrix(0, 0);
+    }
+    *Matrix m = new Matrix(1, count);
+    if count == 1 {
+        m.set(0, 0, stop);
+        return m;
+    }
+    float step = (stop - start) / ((count - 1) as float);
+    int i = 0;
+    while i < count - 1 {
+        m.set(0, i, start + (i as float) * step);
+        i += 1;
+    }
+    m.set(0, count - 1, stop);
+    return m;
+}
+
+/// Returns a `1 x k` row vector stepping from `start` by `step` up to (and including) `stop`.
+/// Returns an empty `0 x 0` matrix if `step == 0.0` or the range is empty.
+///
+/// # Ownership
+/// - Caller owns the returned `*Matrix` and must release it with `delete`.
+///
+/// # Safety
+/// - Returned pointer must not be double-freed or used after `delete`.
+pub fn arange(float start, float step, float stop) => *Matrix {
+    if step == 0.0 {
+        return new Matrix(0, 0);
+    }
+    if (step > 0.0 && start > stop) || (step < 0.0 && start < stop) {
+        return new Matrix(0, 0);
+    }
+    float span = (stop - start) / step;
+    // Allow tiny IEEE-754 rounding slack when `stop - start` is an exact multiple of `step`.
+    int count = ((span + 1e-12) as int) + 1;
+    if count <= 0 {
+        return new Matrix(0, 0);
+    }
+    *Matrix m = new Matrix(1, count);
+    int i = 0;
+    while i < count {
+        m.set(0, i, start + (i as float) * step);
+        i += 1;
+    }
+    return m;
+}
+
+/// Parses a MATLAB-style numeric matrix literal such as `"[1 2; 3 4]"` or `"1, 2; 3, 4"`.
+/// Supports optional surrounding `[...]`, `;` or `\n` row separators, whitespace or `,` column
+/// separators, and decimal/scientific notation with optional unary `+`/`-`.
+///
+/// # Ownership
+/// - On `Ok(m)`, caller owns `m` and must release it with `delete`.
+///
+/// # Safety
+/// - Returned pointer must not be double-freed or used after `delete`.
+pub fn tryFromRows(str spec) => Result<*Matrix, str> {
+    int lo = 0;
+    int hi = spec.len;
+    while lo < hi && mxIsSpace(spec[lo]) { lo += 1; }
+    while hi > lo && mxIsSpace(spec[hi - 1]) { hi -= 1; }
+    if lo < hi && spec[lo] == 91 {
+        if spec[hi - 1] != 93 {
+            return Result::Err("unclosed '[' in matrix literal");
+        }
+        lo += 1;
+        hi -= 1;
+        while lo < hi && mxIsSpace(spec[lo]) { lo += 1; }
+        while hi > lo && mxIsSpace(spec[hi - 1]) { hi -= 1; }
+    }
+    if lo >= hi {
+        return Result::Ok(new Matrix(0, 0));
+    }
+
+    int valCap = 16;
+    int valLen = 0;
+    *float vals = allocZeroed<float>(valCap);
+    int rowCount = 0;
+    int expectedCols = -1;
+
+    int pos = lo;
+    while pos < hi {
+        // Advance to end of current row (';' or '\n').
+        int rowEnd = pos;
+        while rowEnd < hi && spec[rowEnd] != 59 && spec[rowEnd] != 10 {
+            rowEnd += 1;
+        }
+        int rlo = pos;
+        int rhi = rowEnd;
+        while rlo < rhi && mxIsSpace(spec[rlo]) { rlo += 1; }
+        while rhi > rlo && mxIsSpace(spec[rhi - 1]) { rhi -= 1; }
+
+        if rlo < rhi {
+            int rowCols = 0;
+            bool needValue = false;
+            int p = rlo;
+            while p < rhi {
+                while p < rhi && (spec[p] == 32 || spec[p] == 9 || spec[p] == 13) {
+                    p += 1;
+                }
+                if p >= rhi {
+                    break;
+                }
+                if spec[p] == 44 {
+                    if rowCols == 0 || needValue {
+                        free(vals as *u8);
+                        return Result::Err("unexpected ',' in matrix literal");
+                    }
+                    needValue = true;
+                    p += 1;
+                    continue;
+                }
+                int tStart = p;
+                while p < rhi && spec[p] != 44 && spec[p] != 32 && spec[p] != 9 && spec[p] != 13 {
+                    p += 1;
+                }
+                okNum, num = mxParseFloat(spec, tStart, p);
+                if !okNum {
+                    free(vals as *u8);
+                    return Result::Err("invalid number in matrix literal");
+                }
+                if valLen >= valCap {
+                    int newCap = valCap * 2;
+                    vals = realloc_bytes(vals as *u8, newCap * sizeof(float)) as *float;
+                    valCap = newCap;
+                }
+                vals[valLen] = num;
+                valLen += 1;
+                rowCols += 1;
+                needValue = false;
+            }
+            if needValue {
+                free(vals as *u8);
+                return Result::Err("trailing ',' in matrix literal");
+            }
+            if expectedCols < 0 {
+                expectedCols = rowCols;
+            } else if rowCols != expectedCols {
+                free(vals as *u8);
+                return Result::Err("inconsistent row lengths in matrix literal");
+            }
+            rowCount += 1;
+        }
+        pos = if rowEnd < hi { rowEnd + 1 } else { hi };
+    }
+
+    if rowCount == 0 || expectedCols <= 0 {
+        free(vals as *u8);
+        return Result::Ok(new Matrix(0, 0));
+    }
+
+    *Matrix out = new Matrix(rowCount, expectedCols);
+    *float od = out.rawData();
+    int i = 0;
+    while i < valLen {
+        od[i] = vals[i];
+        i += 1;
+    }
+    free(vals as *u8);
+    return Result::Ok(out);
+}
+
+/// Parses a MATLAB-style numeric matrix literal (`"[1 2; 3 4]"`, `"1, 2; 3, 4"`).
+/// Returns an empty `0 x 0` matrix on syntax error (use `tryFromRows` for diagnostics).
+///
+/// # Ownership
+/// - Caller owns the returned `*Matrix` and must release it with `delete`.
+///
+/// # Safety
+/// - Returned pointer must not be double-freed or used after `delete`.
+pub fn fromRows(str spec) => *Matrix {
+    return match tryFromRows(spec) {
+        Ok(m) => m,
+        Err(msg) => new Matrix(0, 0),
+    };
+}
+
+/// Horizontally concatenates `a` and `b` (`[a b]`) into `out`.
+/// Returns `false` on null arguments, row mismatch, shape mismatch, or aliasing.
+///
+/// # Safety
+/// - `a`, `b`, and `out` must be valid pointers; `out` must not alias `a` or `b`.
+pub fn hcatInto(*Matrix a, *Matrix b, *Matrix out) => bool {
+    if a == null || b == null || out == null {
+        return false;
+    }
+    if a.rows() != b.rows() || out.rows() != a.rows() || out.cols() != a.cols() + b.cols() {
+        return false;
+    }
+    if out == a || out == b || (out.rawData() != null && (out.rawData() == a.rawData() || out.rawData() == b.rawData())) {
+        return false;
+    }
+    int rows = a.rows();
+    int ac = a.cols();
+    int bc = b.cols();
+    int oc = ac + bc;
+    *float ad = a.rawData();
+    *float bd = b.rawData();
+    *float od = out.rawData();
+    int r = 0;
+    while r < rows {
+        int c = 0;
+        while c < ac {
+            od[r * oc + c] = ad[r * ac + c];
+            c += 1;
+        }
+        c = 0;
+        while c < bc {
+            od[r * oc + ac + c] = bd[r * bc + c];
+            c += 1;
+        }
+        r += 1;
+    }
+    return true;
+}
+
+/// Vertically concatenates `a` and `b` (`[a; b]`) into `out`.
+/// Returns `false` on null arguments, column mismatch, shape mismatch, or aliasing.
+///
+/// # Safety
+/// - `a`, `b`, and `out` must be valid pointers; `out` must not alias `a` or `b`.
+pub fn vcatInto(*Matrix a, *Matrix b, *Matrix out) => bool {
+    if a == null || b == null || out == null {
+        return false;
+    }
+    if a.cols() != b.cols() || out.cols() != a.cols() || out.rows() != a.rows() + b.rows() {
+        return false;
+    }
+    if out == a || out == b || (out.rawData() != null && (out.rawData() == a.rawData() || out.rawData() == b.rawData())) {
+        return false;
+    }
+    int ar = a.rows();
+    int br = b.rows();
+    int cols = a.cols();
+    *float ad = a.rawData();
+    *float bd = b.rawData();
+    *float od = out.rawData();
+    int an = ar * cols;
+    int i = 0;
+    while i < an {
+        od[i] = ad[i];
+        i += 1;
+    }
+    int bn = br * cols;
+    i = 0;
+    while i < bn {
+        od[an + i] = bd[i];
+        i += 1;
+    }
+    return true;
+}
+
+/// Computes the 3D cross product of vectors `a` and `b` (each with 3 elements) into `out`.
+/// Returns `false` on null arguments, wrong length, or aliasing.
+///
+/// # Safety
+/// - `a`, `b`, and `out` must be valid pointers; `out` must not alias `a` or `b`.
+pub fn crossInto(*Matrix a, *Matrix b, *Matrix out) => bool {
+    if a == null || b == null || out == null {
+        return false;
+    }
+    if a.rows() * a.cols() != 3 || b.rows() * b.cols() != 3 || out.rows() * out.cols() != 3 {
+        return false;
+    }
+    if out == a || out == b || (out.rawData() != null && (out.rawData() == a.rawData() || out.rawData() == b.rawData())) {
+        return false;
+    }
+    *float ad = a.rawData();
+    *float bd = b.rawData();
+    *float od = out.rawData();
+    od[0] = ad[1] * bd[2] - ad[2] * bd[1];
+    od[1] = ad[2] * bd[0] - ad[0] * bd[2];
+    od[2] = ad[0] * bd[1] - ad[1] * bd[0];
+    return true;
+}
+
+/// Computes the outer product `a * b^T` (treating `a` as length `m` and `b` as length `n`)
+/// into `m x n` matrix `out`. Returns `false` on null arguments, shape mismatch, or aliasing.
+///
+/// # Safety
+/// - `a`, `b`, and `out` must be valid pointers; `out` must not alias `a` or `b`.
+pub fn outerInto(*Matrix a, *Matrix b, *Matrix out) => bool {
+    if a == null || b == null || out == null {
+        return false;
+    }
+    int m = a.rows() * a.cols();
+    int n = b.rows() * b.cols();
+    if out.rows() != m || out.cols() != n {
+        return false;
+    }
+    if out == a || out == b || (out.rawData() != null && (out.rawData() == a.rawData() || out.rawData() == b.rawData())) {
+        return false;
+    }
+    *float ad = a.rawData();
+    *float bd = b.rawData();
+    *float od = out.rawData();
+    int i = 0;
+    while i < m {
+        float ai = ad[i];
+        int j = 0;
+        while j < n {
+            od[i * n + j] = ai * bd[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Package-level sum of all elements in `a` (`0.0` if `a == null`).
+///
+/// # Safety
+/// - `a`, when non-null, must point to a valid `Matrix`.
+pub fn sum(*Matrix a) => float => if a == null { 0.0 } else { a.sumAll() };
+
+/// Package-level sum along `axis` (`axis: 0` collapses rows -> `1 x cols`;
+/// `axis: 1` collapses cols -> `rows x 1`).
+///
+/// # Safety
+/// - `a` and `out`, when non-null, must point to valid non-aliasing `Matrix` instances.
+pub fn sumInto(*Matrix a, *Matrix out, int axis = 0) => bool {
+    if a == null {
+        return false;
+    }
+    return a.sumAxisInto(axis, out);
+}
+
+/// Package-level arithmetic mean of all elements in `a` (`0.0` if `a == null`).
+///
+/// # Safety
+/// - `a`, when non-null, must point to a valid `Matrix`.
+pub fn mean(*Matrix a) => float => if a == null { 0.0 } else { a.meanAll() };
+
+/// Package-level mean along `axis` (`axis: 0` -> `1 x cols`; `axis: 1` -> `rows x 1`).
+///
+/// # Safety
+/// - `a` and `out`, when non-null, must point to valid non-aliasing `Matrix` instances.
+pub fn meanInto(*Matrix a, *Matrix out, int axis = 0) => bool {
+    if a == null {
+        return false;
+    }
+    return a.meanAxisInto(axis, out);
+}
+
+/// Package-level Frobenius norm of `a` (`0.0` if `a == null`).
+///
+/// # Safety
+/// - `a`, when non-null, must point to a valid `Matrix`.
+pub fn norm(*Matrix a) => float => if a == null { 0.0 } else { a.frobeniusNorm() };
+
+/// Package-level trace of square matrix `a` (`0.0` if `a == null` or non-square).
+///
+/// # Safety
+/// - `a`, when non-null, must point to a valid `Matrix`.
+pub fn trace(*Matrix a) => float => if a == null { 0.0 } else { a.trace() };
+
+/// Package-level determinant of square matrix `a` (`0.0` if `a == null`, non-square, or singular).
+///
+/// # Safety
+/// - `a`, when non-null, must point to a valid `Matrix`.
+pub fn det(*Matrix a) => float => if a == null { 0.0 } else { a.det() };
+
+/// Package-level linear solver (`a * x = b`).
+///
+/// # Safety
+/// - `a`, `b`, and `x`, when non-null, must point to valid `Matrix` instances;
+///   `x` must not alias `a` or `b`.
+pub fn solveInto(*Matrix a, *Matrix b, *Matrix x) => bool {
+    if a == null {
+        return false;
+    }
+    return a.solveInto(b, x);
+}
+
+/// Package-level matrix inverse (`out = a^-1`).
+///
+/// # Safety
+/// - `a` and `out`, when non-null, must point to valid non-aliasing `Matrix` instances.
+pub fn invInto(*Matrix a, *Matrix out) => bool {
+    if a == null {
+        return false;
+    }
+    return a.inverseInto(out);
+}
+
+/// Package-level transpose (`out = a^T`).
+///
+/// # Safety
+/// - `a` and `out`, when non-null, must point to valid non-aliasing `Matrix` instances.
+pub fn transposeInto(*Matrix a, *Matrix out) => bool {
+    if out == null {
+        return false;
+    }
+    return out.transposeFrom(a);
+}
+
+/// Package-level matrix multiply (`out = a * b`).
+///
+/// # Safety
+/// - `a`, `b`, and `out`, when non-null, must point to valid `Matrix` instances;
+///   `out` must not alias `a` or `b`.
+pub fn matMulInto(*Matrix a, *Matrix b, *Matrix out) => bool {
+    if out == null {
+        return false;
+    }
+    return out.mulInto(a, b);
 }

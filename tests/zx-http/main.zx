@@ -1,0 +1,327 @@
+import "std/console";
+import "std/mem";
+import "std/net";
+import "std/result";
+import "std/sync";
+import "std/thread";
+import "zx-http" as zx_http;
+
+fn freeUrl(*HttpUrl u) => void {
+    if u != null {
+        delete u;
+    }
+}
+
+fn freeResp(*HttpResponse r) => void {
+    if r != null {
+        delete r;
+    }
+}
+
+fn freeReq(*HttpRequest r) => void {
+    if r != null {
+        delete r;
+    }
+}
+
+fn freeConn(*HttpConn c) => void {
+    if c != null {
+        delete c;
+    }
+}
+
+fn freeHdrs(*HttpHeaders h) => void {
+    if h != null {
+        delete h;
+    }
+}
+
+fn testCodecs() => bool {
+    // 1. URL parsing (valid + rejected HTTPS / DNS / CRLF / port range).
+    match zx_http::parseHttpUrl("http://127.0.0.1:8080/hello?a=1#frag") {
+        Ok(u) => {
+            bool ok = u.host() == "127.0.0.1" && u.port() == 8080 && u.target() == "/hello?a=1" && u.hostHeader() == "127.0.0.1:8080";
+            delete u;
+            if !ok {
+                printf("FAIL parseHttpUrl fields\n");
+                return false;
+            }
+        },
+        Err(e) => { printf("FAIL parseHttpUrl valid\n"); return false; },
+    }
+    match zx_http::parseHttpUrl("http://127.0.0.1") {
+        Ok(u) => {
+            bool ok = u.port() == 80 && u.target() == "/" && u.hostHeader() == "127.0.0.1";
+            delete u;
+            if !ok {
+                printf("FAIL parseHttpUrl default port/target\n");
+                return false;
+            }
+        },
+        Err(e) => { printf("FAIL parseHttpUrl default\n"); return false; },
+    }
+    match zx_http::parseHttpUrl("https://127.0.0.1/") {
+        Ok(u) => { delete u; printf("FAIL https accepted\n"); return false; },
+        Err(e) => {},
+    }
+    match zx_http::parseHttpUrl("http://example.com/") {
+        Ok(u) => { delete u; printf("FAIL dns accepted\n"); return false; },
+        Err(e) => {},
+    }
+    match zx_http::parseHttpUrl("http://127.0.0.1:99999/") {
+        Ok(u) => { delete u; printf("FAIL bad port accepted\n"); return false; },
+        Err(e) => {},
+    }
+
+    // 2. Request line & status line parsing.
+    match zx_http::parseRequestLine("POST /items?x=1 HTTP/1.1\r\n") {
+        Ok(tup) => {
+            str m = ""; str t = ""; str v = "";
+            m, t, v = tup;
+            if m != "POST" || t != "/items?x=1" || v != "HTTP/1.1" {
+                printf("FAIL parseRequestLine\n");
+                return false;
+            }
+        },
+        Err(e) => { printf("FAIL parseRequestLine valid\n"); return false; },
+    }
+    match zx_http::parseRequestLine("BAD\rline HTTP/1.1\r\n") {
+        Ok(tup) => { printf("FAIL bare CR accepted\n"); return false; },
+        Err(e) => {},
+    }
+    match zx_http::parseStatusLine("HTTP/1.1 404 Not Found\r\n") {
+        Ok(tup) => {
+            str v = ""; int code = 0; str reason = "";
+            v, code, reason = tup;
+            if v != "HTTP/1.1" || code != 404 || reason != "Not Found" {
+                printf("FAIL parseStatusLine\n");
+                return false;
+            }
+        },
+        Err(e) => { printf("FAIL parseStatusLine valid\n"); return false; },
+    }
+
+    // 3. Headers: case-insensitive lookup, replace on set, CR/LF injection rejection.
+    *HttpHeaders hdrs = new HttpHeaders();
+    defer freeHdrs(hdrs);
+    match hdrs.set("X-Custom", "one") {
+        Ok(n) => {},
+        Err(e) => { printf("FAIL hdr set\n"); return false; },
+    }
+    match hdrs.set("x-custom", "two") {
+        Ok(n) => {},
+        Err(e) => { printf("FAIL hdr overwrite\n"); return false; },
+    }
+    if hdrs.count() != 1 || hdrs.get("X-CUSTOM") != "two" {
+        printf("FAIL hdr case-insensitive get\n");
+        return false;
+    }
+    match hdrs.set("X-Bad", "ok\r\nEvil: 1") {
+        Ok(n) => { printf("FAIL header injection accepted\n"); return false; },
+        Err(e) => {},
+    }
+
+    // 4. Chunked decoding (valid multi-chunk + uppercase hex + extension + truncation/limit reject).
+    match zx_http::decodeChunked("5;ext=1\r\nHello\r\n7\r\n, Zynx!\r\n0\r\n\r\n") {
+        Ok(s) => {
+            bool ok = s == "Hello, Zynx!";
+            str_free(s);
+            if !ok { printf("FAIL decodeChunked value\n"); return false; }
+        },
+        Err(e) => { printf("FAIL decodeChunked valid\n"); return false; },
+    }
+    match decodeChunked("A\r\n0123456789\r\n0\r\n\r\n", maxBytes: 4) {
+        Ok(s) => { str_free(s); printf("FAIL decodeChunked limit ignored\n"); return false; },
+        Err(e) => {},
+    }
+    match zx_http::decodeChunked("5\r\nHel") {
+        Ok(s) => { str_free(s); printf("FAIL decodeChunked truncated accepted\n"); return false; },
+        Err(e) => {},
+    }
+
+    // 5. Request & response encoding.
+    match zx_http::encodeHttpRequest("POST", "127.0.0.1:8080", "/echo", hdrs, "abc") {
+        Ok(wire) => {
+            bool ok = wire == "POST /echo HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nx-custom: two\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc";
+            str_free(wire);
+            if !ok { printf("FAIL encodeHttpRequest\n"); return false; }
+        },
+        Err(e) => { printf("FAIL encodeHttpRequest err\n"); return false; },
+    }
+    match zx_http::encodeHttpResponse(200, "", null, "ok") {
+        Ok(wire) => {
+            bool ok = wire == "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
+            str_free(wire);
+            if !ok { printf("FAIL encodeHttpResponse\n"); return false; }
+        },
+        Err(e) => { printf("FAIL encodeHttpResponse err\n"); return false; },
+    }
+    return true;
+}
+
+struct LoopbackState {
+    AtomicInt ready;
+    AtomicInt ok;
+    int port;
+}
+
+fn serverThread(*u8 rawArg) => void {
+    *LoopbackState st = rawArg as *LoopbackState;
+    HttpServer srv = HttpServer();
+    int p = st.port;
+    bool bound = false;
+    int tries = 0;
+    while !bound && tries < 32 {
+        match srv.bind(127, 0, 0, 1, p, backlog: 4) {
+            Ok(fd) => { bound = true; },
+            Err(e) => { p += 1; tries += 1; },
+        }
+    }
+    if !bound {
+        atomicStore(&st.ready, -1);
+        return;
+    }
+    st.port = p;
+    atomicStore(&st.ready, 1);
+
+    // Serve 4 sequential requests: GET /ping, POST /echo, GET /chunked, GET /missing.
+    int handled = 0;
+    int i = 0;
+    while i < 4 {
+        match srv.acceptConn(timeoutMs: 5000) {
+            Ok(conn) => {
+                conn.setRecvTimeout(5000);
+                conn.setSendTimeout(5000);
+                match conn.readRequest(HTTP_MAX_BODY_BYTES) {
+                    Ok(req) => {
+                        if req.method() == "GET" && req.target() == "/ping" {
+                            conn.writeText(200, "pong");
+                            handled += 1;
+                        } else if req.method() == "POST" && req.target() == "/echo" {
+                            conn.writeText(200, req.body());
+                            handled += 1;
+                        } else if req.method() == "GET" && req.target() == "/chunked" {
+                            conn.sendRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n7\r\n, world\r\n0\r\n\r\n");
+                            handled += 1;
+                        } else {
+                            conn.writeText(404, "missing");
+                        }
+                        delete req;
+                    },
+                    Err(e) => {},
+                }
+                delete conn;
+            },
+            Err(e) => { break; },
+        }
+        i += 1;
+    }
+    if handled == 3 {
+        atomicStore(&st.ok, 1);
+    }
+}
+
+fn makeUrl(int port, str path) => str {
+    // Build "http://127.0.0.1:<port><path>" cleanly without std/string helpers.
+    *u8 buf = alloc(128);
+    str prefix = "http://127.0.0.1:";
+    copy_bytes(buf, prefix.ptr, prefix.len);
+    int n = prefix.len;
+    *u8 digits = alloc(16);
+    int pv = port;
+    int dn = 0;
+    while pv > 0 {
+        digits[dn] = (48 + (pv % 10)) as u8;
+        pv = pv / 10;
+        dn += 1;
+    }
+    int di = dn - 1;
+    while di >= 0 {
+        buf[n] = digits[di];
+        n += 1;
+        di -= 1;
+    }
+    free(digits);
+    copy_bytes(&buf[n], path.ptr, path.len);
+    n += path.len;
+    return str_from_parts(buf, n);
+}
+
+fn testLoopback() => bool {
+    LoopbackState st = LoopbackState {
+        ready: AtomicInt { value: 0 },
+        ok: AtomicInt { value: 0 },
+        port: 19400,
+    };
+    Thread th = spawn_thread(serverThread, &st as *u8);
+    while atomicLoad(&st.ready) == 0 {
+        // Wait briefly for bind.
+    }
+    if atomicLoad(&st.ready) < 0 {
+        join_thread(th);
+        printf("FAIL loopback bind\n");
+        return false;
+    }
+
+    // 1. GET /ping -> 200 "pong"
+    str u1 = makeUrl(st.port, "/ping");
+    bool ok1 = match httpGet(u1, timeoutMs: 5000) {
+        Ok(resp) => {
+            bool r = resp.statusCode() == 200 && resp.body() == "pong";
+            delete resp;
+            r
+        },
+        Err(e) => false,
+    };
+    str_free(u1);
+
+    // 2. POST /echo -> 200 echoed payload
+    str u2 = makeUrl(st.port, "/echo");
+    bool ok2 = match httpPost(u2, "text/plain", "hello http", timeoutMs: 5000) {
+        Ok(resp) => {
+            bool r = resp.statusCode() == 200 && resp.body() == "hello http";
+            delete resp;
+            r
+        },
+        Err(e) => false,
+    };
+    str_free(u2);
+
+    // 3. GET /chunked -> 200 "hello, world"
+    str uc = makeUrl(st.port, "/chunked");
+    bool okChunk = match httpGet(uc, timeoutMs: 5000) {
+        Ok(resp) => {
+            bool r = resp.statusCode() == 200 && resp.body() == "hello, world";
+            delete resp;
+            r
+        },
+        Err(e) => false,
+    };
+    str_free(uc);
+
+    // 4. GET /missing -> 404
+    str u3 = makeUrl(st.port, "/missing");
+    bool ok3 = match httpGet(u3, timeoutMs: 5000) {
+        Ok(resp) => {
+            bool r = resp.statusCode() == 404;
+            delete resp;
+            r
+        },
+        Err(e) => false,
+    };
+    str_free(u3);
+
+    join_thread(th);
+    if !ok1 || !ok2 || !okChunk || !ok3 || atomicLoad(&st.ok) != 1 {
+        printf("FAIL loopback assertions\n");
+        return false;
+    }
+    return true;
+}
+
+fn main() => int {
+    if !testCodecs() { return 1; }
+    if !testLoopback() { return 2; }
+    printf("http: OK\n");
+    return 0;
+}

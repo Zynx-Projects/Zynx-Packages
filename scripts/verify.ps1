@@ -374,13 +374,16 @@ fn main() => int {
             $bfArgs = @($verifyBinfmtPy)
             if ($isLegacyBinfmt) {
                 $bfArgs += @("--allow-no-aslr", "--allow-no-gnu-stack")
+            } else {
+                # Zynx >= 93816f0 validates embedded ZXA1 archives inside ZPX1 `.zp` packages.
+                $bfArgs += $zpPath
             }
             $bfArgs += $builtBins
             & $pyCmd @bfArgs
             if ($LASTEXITCODE -ne 0) {
-                throw "verify_binfmt.py failed for consumer binaries of $($meta.Name)"
+                throw "verify_binfmt.py failed for $($meta.Name) artifacts"
             }
-            Write-Host "[ok] verify_binfmt.py passed for $($meta.Name) consumer binaries"
+            Write-Host "[ok] verify_binfmt.py passed for $($meta.Name) artifacts"
         }
 
         $runOut = (& $hostBin) -join "`n"

@@ -14,13 +14,17 @@ Zynx-Packages/
 │   ├── zx-crypto/           # 密码学库（0.1.0，迁自 std/crypto.zx）
 │   │   ├── manifest.zm
 │   │   └── src/lib.zx
-│   └── zx-matrix/           # 复数与稠密矩阵库（0.1.0，迁自 std/math.zx 并含基础线性代数）
+│   ├── zx-matrix/           # 复数与稠密矩阵库（0.2.0，参考 Zynx matrix-design.md 矩阵计算能力）
+│   │   ├── manifest.zm
+│   │   └── src/lib.zx
+│   └── zx-http/             # 明文 HTTP/1.1 客户端与单线程服务端库（0.1.0，IPv4 直连）
 │       ├── manifest.zm
 │       └── src/lib.zx
 ├── tests/                   # 包外回归测试（不会被 zxpkg pack 打入 .zp）
 │   ├── zx-example/          # main.zx + expected.out
 │   ├── zx-crypto/           # main.zx + expected.out
-│   └── zx-matrix/           # main.zx + expected.out
+│   ├── zx-matrix/           # main.zx + expected.out
+│   └── zx-http/             # main.zx + expected.out（编解码单测 + 127.0.0.1 回环）
 ├── scripts/
 │   ├── build.ps1 / build.sh # 校验清单与编译，生成 dist/<name>-<version>.zp 与 SHA256SUMS
 │   └── verify.ps1 / verify.sh # 校验跨平台 ZPX1/ZXA1 结构、确定性重打包、import/verify/list 与三平台消费者测试
@@ -31,12 +35,11 @@ Zynx-Packages/
 ## 跨平台 `.zp` 约定
 
 1. 包目录位于 `packages/zx-<name>/`，`manifest.zm` 中的 `name` 必须与目录名一致且以 `zx-` 开头。
-2. 当前 `zxpkg`（Zynx `v0.6.0-alpha.3`）仅支持 `kind = "lib"`。
+2. 当前 `zxpkg`（Zynx `v0.6.0-alpha.3`）仅支持 `kind = "lib"`；使用 `zx-matrix` 消费者侧限定类型 `zx_matrix::Matrix` / `zx_matrix::Complex` 需 `Zynx >= 5ea95de`。
 3. 使用 `zxpkg pack --dir` 生成**平台无关**的 `.zp` 包：`ZPX1` 头中 `target_id = 0`（`interface_sha256` 与 `payload_sha256` 双重校验），内嵌 `ZXA1` v1 归档仅包含纯源码、`manifest.zm` 与 `CHECKSUMS`（`/` 路径、`mode = 0o644`、`mtime = 0`、LF 行尾、字典序排序，不包含 `.obj`/`.o`/`.lib`/`.a`/`.dll`/`.so`/`.dylib`/`.exe`）。注意：`ZPX1` 头包含 `comp_ver`，不同 `zxpkg` 小版本打包出的外层 SHA-256 会不同。
 4. 保持单文件自包含 `manifest.zm` + `src/lib.zx` 结构，不要在包目录内放置字典序排在 `src/` 之前的 `.zm` 或测试用 `.zx` 文件，确保 `zynxc -L`（仅读取 `ZPX1` `primary_src`）与 `zxpkg import` 均可用。
 5. 包测试统一放在仓库根目录 `tests/<pkg>/main.zx`（及可选固定输出的 `expected.out`），`verify.*` 会自动对三目标编译、在宿主运行，并将 `\r\n` 规范化为 `\n` 后比对。
-6. 官方包源码应优先使用跨平台 `std/` 原语，并在 `verify.ps1` / `verify.sh` 中通过 `zynxc` 同时验证 `windows-x64`、`linux-x64`、`macos-arm64` 三个目标的消费者编译。
-7. 后续可按 Zynx `docs/roadmap-v07-migration.md` 继续迁入 `zx-http` 等官方包。
+6. 官方包源码应优先使用跨平台 `std/` 原语，并在 `verify.ps1` / `verify.sh` 中通过 `zynxc` 同时验证 `windows-x64`、`linux-x64`、`macos-arm64` 三个目标的消费者编译（并对 `.zp` 与三平台二进制执行 `Zynx/scripts/verify_binfmt.py`）。
 
 ## 官方包一览
 
@@ -44,7 +47,8 @@ Zynx-Packages/
 | --- | --- | --- | --- |
 | `zx-example` | `0.1.0` | 示例 Hello 问候库 | `std/console` |
 | `zx-crypto` | `0.1.0` | 密码学套件（SHA-256/512、HMAC、HKDF、PBKDF2、ChaCha20-Poly1305、Hex/Base64/Base64URL、CSPRNG、常量时间比较/清零；未经独立第三方安全审计） | `std/entropy`, `std/mem`, `std/result`, `std/sync` |
-| `zx-matrix` | `0.1.0` | `Complex` 与 IEEE-754 `f64` 稠密 RAII `Matrix`（含 `isSquare`、`copyFrom`、`subInPlace`、`trace`、`approxEqual`、`det`、`solveInto`、`inverseInto`） | `std/mem`（v0.6 过渡期内联 3 个标量辅助函数，避免经传递可见性引入 `std/math` 中已弃用的同名 `Complex`/`Matrix`） |
+| `zx-matrix` | `0.2.0` | `Complex` 与 IEEE-754 `f64` 稠密 RAII `Matrix`（含 `zeros`/`ones`/`eye`/`diag`/`linspace`/`arange`/`tryFromRows`/`fromRows`、`reshapeInto`/`sliceInto`/`hcatInto`/`vcatInto`/`swapRows`、逐元素/广播/向量/归约/范数、`det`/`solveInto`/`invInto`/`luInto`/`qrInto`/`cholInto`；不含绘图） | `std/math`, `std/mem`, `std/result`（消费者侧使用 `zx_matrix::Matrix` / `zx_matrix::Complex`，需 `Zynx >= 5ea95de`） |
+| `zx-http` | `0.1.0` | 明文 HTTP/1.1 编解码（含 `chunked`）、`HttpHeaders`（防 CRLF 注入）、阻塞式 IPv4 客户端与单线程 `HttpServer`（不含 TLS/DNS） | `std/mem`, `std/net`, `std/result` |
 
 ## 构建与校验
 

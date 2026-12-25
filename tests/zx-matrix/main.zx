@@ -7,46 +7,43 @@ fn approxScalar(float a, float b, float eps) => bool {
     return ad <= eps;
 }
 
+fn freeMat(*zx_matrix::Matrix m) => void {
+    if m != null {
+        delete m;
+    }
+}
+
 fn testComplex() => bool {
     float eps = 1e-9;
-    Complex c1 = zx_matrix::complexNew(3.0, 4.0);
-    Complex c2 = zx_matrix::complexNew(1.0, 2.0);
+    zx_matrix::Complex c1 = zx_matrix::complexNew(3.0, 4.0);
+    zx_matrix::Complex c2 = zx_matrix::complexNew(1.0, 2.0);
 
-    Complex sum = zx_matrix::complexAdd(c1, c2);
+    zx_matrix::Complex sum = zx_matrix::complexAdd(c1, c2);
     if !approxScalar(sum.re, 4.0, eps) || !approxScalar(sum.im, 6.0, eps) {
         printf("FAIL complexAdd\n");
         return false;
     }
-
-    Complex diff = zx_matrix::complexSub(c1, c2);
+    zx_matrix::Complex diff = zx_matrix::complexSub(c1, c2);
     if !approxScalar(diff.re, 2.0, eps) || !approxScalar(diff.im, 2.0, eps) {
         printf("FAIL complexSub\n");
         return false;
     }
-
-    Complex prod = zx_matrix::complexMul(c1, c2);
+    zx_matrix::Complex prod = zx_matrix::complexMul(c1, c2);
     if !approxScalar(prod.re, -5.0, eps) || !approxScalar(prod.im, 10.0, eps) {
         printf("FAIL complexMul\n");
         return false;
     }
-
-    Complex quot = zx_matrix::complexDiv(prod, c2);
+    zx_matrix::Complex quot = zx_matrix::complexDiv(prod, c2);
     if !approxScalar(quot.re, 3.0, eps) || !approxScalar(quot.im, 4.0, eps) {
         printf("FAIL complexDiv\n");
         return false;
     }
-
-    Complex conj = zx_matrix::complexConj(c1);
+    zx_matrix::Complex conj = zx_matrix::complexConj(c1);
     if !approxScalar(conj.re, 3.0, eps) || !approxScalar(conj.im, -4.0, eps) {
         printf("FAIL complexConj\n");
         return false;
     }
-
-    if !approxScalar(zx_matrix::complexAbsSq(c1), 25.0, eps) {
-        printf("FAIL complexAbsSq\n");
-        return false;
-    }
-    if !approxScalar(zx_matrix::complexAbs(c1), 5.0, eps) {
+    if !approxScalar(zx_matrix::complexAbsSq(c1), 25.0, eps) || !approxScalar(zx_matrix::complexAbs(c1), 5.0, eps) {
         printf("FAIL complexAbs\n");
         return false;
     }
@@ -56,81 +53,62 @@ fn testComplex() => bool {
 fn testBasicMatrixOps() => bool {
     float eps = 1e-9;
 
-    // Clamping non-positive dimensions and empty matrix semantics.
-    Matrix empty = Matrix(-2, 3);
+    zx_matrix::Matrix empty = zx_matrix::Matrix(-2, 3);
     if empty.rows() != 0 || empty.cols() != 3 || empty.isSquare() {
         printf("FAIL empty clamping\n");
         return false;
     }
-    if empty.trace() != 0.0 || empty.det() != 0.0 {
-        printf("FAIL empty trace/det\n");
-        return false;
-    }
-    if empty.set(0, 0, 1.0) || empty.get(0, 0) != 0.0 {
-        printf("FAIL empty bounds\n");
+    if empty.trace() != 0.0 || empty.det() != 0.0 || empty.set(0, 0, 1.0) || empty.get(0, 0) != 0.0 {
+        printf("FAIL empty bounds/trace/det\n");
         return false;
     }
 
-    // 2x2 identity, scale, copyFrom, addInPlace, subInPlace, approxEqual, trace.
-    Matrix eye = Matrix(2, 2);
-    eye.setIdentity();
-    if !eye.isSquare() || !approxScalar(eye.trace(), 2.0, eps) {
+    zx_matrix::Matrix eyeM = zx_matrix::Matrix(2, 2);
+    eyeM.setIdentity();
+    if !eyeM.isSquare() || !approxScalar(eyeM.trace(), 2.0, eps) {
         printf("FAIL identity/trace\n");
         return false;
     }
 
-    Matrix m = Matrix(2, 2);
-    if !m.copyFrom(&eye) {
+    zx_matrix::Matrix m = zx_matrix::Matrix(2, 2);
+    if !m.copyFrom(&eyeM) || !m.copyFrom(&m) {
         printf("FAIL copyFrom\n");
         return false;
     }
-    if !m.copyFrom(&m) {
-        printf("FAIL self copyFrom\n");
-        return false;
-    }
     m.scale(3.0);
-    if !m.addInPlace(&eye) {
-        printf("FAIL addInPlace\n");
+    if !m.addInPlace(&eyeM) || !m.subInPlace(&eyeM) {
+        printf("FAIL add/sub\n");
         return false;
     }
-    if !m.subInPlace(&eye) {
-        printf("FAIL subInPlace\n");
-        return false;
-    }
-    Matrix expected = Matrix(2, 2);
+    zx_matrix::Matrix expected = zx_matrix::Matrix(2, 2);
     expected.setIdentity();
     expected.scale(3.0);
-    if !m.approxEqual(&expected, eps) {
+    if !m.approxEqual(&expected, eps) || m.approxEqual(&expected, -1.0) {
         printf("FAIL approxEqual\n");
         return false;
     }
-    if m.approxEqual(&expected, -1.0) {
-        printf("FAIL approxEqual negative eps\n");
-        return false;
-    }
-    float norm = m.frobeniusNorm();
-    if !approxScalar(norm * norm, 18.0, eps) {
+    float fnm = m.frobeniusNorm();
+    if !approxScalar(fnm * fnm, 18.0, eps) {
         printf("FAIL frobeniusNorm\n");
         return false;
     }
 
-    // Non-square trace/det and shape mismatch checks.
-    Matrix rect = Matrix(2, 3);
+    zx_matrix::Matrix rect = zx_matrix::Matrix(2, 3);
     rect.set(0, 0, 5.0);
     rect.set(1, 1, 7.0);
     if rect.isSquare() || rect.trace() != 0.0 || rect.det() != 0.0 {
         printf("FAIL rect trace/det\n");
         return false;
     }
-    if rect.copyFrom(&eye) || rect.addInPlace(&eye) || rect.subInPlace(&eye) || rect.approxEqual(&eye, eps) {
+    if rect.copyFrom(&eyeM) || rect.addInPlace(&eyeM) || rect.subInPlace(&eyeM) || rect.approxEqual(&eyeM, eps) {
         printf("FAIL shape mismatch checks\n");
         return false;
     }
 
     // mulInto covering both 4-row unrolled path and tail row (5x3 * 3x4 -> 5x4) + transposeFrom.
-    Matrix a = Matrix(5, 3);
-    Matrix b = Matrix(3, 4);
-    Matrix c = Matrix(5, 4);
+    zx_matrix::Matrix a = zx_matrix::Matrix(5, 3);
+    zx_matrix::Matrix b = zx_matrix::Matrix(3, 4);
+    zx_matrix::Matrix c = zx_matrix::Matrix(5, 4);
     int r = 0;
     while r < 5 {
         int k = 0;
@@ -153,7 +131,6 @@ fn testBasicMatrixOps() => bool {
         printf("FAIL mulInto 5x3 * 3x4\n");
         return false;
     }
-    // Row 0: [1,2,3] * b = [14, 20, 26, 32]; Row 4 (tail): [13,14,15] * b = [86, 128, 170, 212]
     if !approxScalar(c.get(0, 0), 14.0, eps) || !approxScalar(c.get(0, 3), 32.0, eps) {
         printf("FAIL mulInto row 0\n");
         return false;
@@ -162,107 +139,333 @@ fn testBasicMatrixOps() => bool {
         printf("FAIL mulInto tail row\n");
         return false;
     }
-
-    Matrix ct = Matrix(4, 5);
-    if !ct.transposeFrom(&c) {
+    zx_matrix::Matrix ct = zx_matrix::Matrix(4, 5);
+    if !ct.transposeFrom(&c) || !approxScalar(ct.get(3, 4), 212.0, eps) || !approxScalar(ct.get(0, 4), 86.0, eps) {
         printf("FAIL transposeFrom\n");
-        return false;
-    }
-    if !approxScalar(ct.get(3, 4), 212.0, eps) || !approxScalar(ct.get(0, 4), 86.0, eps) {
-        printf("FAIL transposeFrom values\n");
         return false;
     }
     return true;
 }
 
-fn testLinearAlgebra() => bool {
+fn testFactoriesAndShape() => bool {
+    float eps = 1e-9;
+
+    *zx_matrix::Matrix z = zx_matrix::zeros(2, 3);
+    *zx_matrix::Matrix o = zx_matrix::ones(2, 3);
+    *zx_matrix::Matrix id = zx_matrix::eye(3);
+    defer freeMat(z);
+    defer freeMat(o);
+    defer freeMat(id);
+
+    if !approxScalar(zx_matrix::sum(z), 0.0, eps) || !approxScalar(zx_matrix::sum(o), 6.0, eps) {
+        printf("FAIL zeros/ones\n");
+        return false;
+    }
+    if !approxScalar(zx_matrix::trace(id), 3.0, eps) || !approxScalar(zx_matrix::det(id), 1.0, eps) {
+        printf("FAIL eye\n");
+        return false;
+    }
+
+    *zx_matrix::Matrix ls = linspace(0.0, 1.0, count: 5);
+    *zx_matrix::Matrix ar = zx_matrix::arange(0.0, 0.5, 2.0);
+    *zx_matrix::Matrix badAr = zx_matrix::arange(0.0, 0.0, 1.0);
+    defer freeMat(ls);
+    defer freeMat(ar);
+    defer freeMat(badAr);
+
+    if ls.rows() != 1 || ls.cols() != 5 || !approxScalar(ls.get(0, 2), 0.5, eps) || !approxScalar(ls.get(0, 4), 1.0, eps) {
+        printf("FAIL linspace\n");
+        return false;
+    }
+    if ar.rows() != 1 || ar.cols() != 5 || !approxScalar(ar.get(0, 3), 1.5, eps) || badAr.rows() != 0 {
+        printf("FAIL arange\n");
+        return false;
+    }
+
+    *zx_matrix::Matrix lit = zx_matrix::fromRows("[1, -2, 3; 4 5.5 6e0]");
+    defer freeMat(lit);
+    if lit.rows() != 2 || lit.cols() != 3 || !approxScalar(lit.get(0, 1), -2.0, eps) || !approxScalar(lit.get(1, 1), 5.5, eps) {
+        printf("FAIL fromRows\n");
+        return false;
+    }
+    // Reject jagged literal and unclosed bracket.
+    match zx_matrix::tryFromRows("[1 2; 3]") {
+        Ok(m) => { delete m; printf("FAIL jagged literal accepted\n"); return false; },
+        Err(e) => {},
+    }
+    match zx_matrix::tryFromRows("[1 2") {
+        Ok(m) => { delete m; printf("FAIL unclosed bracket accepted\n"); return false; },
+        Err(e) => {},
+    }
+
+    *zx_matrix::Matrix dMat = zx_matrix::diag(ar);
+    *zx_matrix::Matrix dVec = zx_matrix::diag(dMat);
+    defer freeMat(dMat);
+    defer freeMat(dVec);
+    if dMat.rows() != 5 || dMat.cols() != 5 || !approxScalar(dMat.get(3, 3), 1.5, eps) || !approxScalar(dMat.get(0, 1), 0.0, eps) {
+        printf("FAIL diag(vec)\n");
+        return false;
+    }
+    if dVec.rows() != 5 || dVec.cols() != 1 || !approxScalar(dVec.get(4, 0), 2.0, eps) {
+        printf("FAIL diag(mat)\n");
+        return false;
+    }
+
+    zx_matrix::Matrix resh = zx_matrix::Matrix(3, 2);
+    zx_matrix::Matrix sub = zx_matrix::Matrix(2, 2);
+    zx_matrix::Matrix hc = zx_matrix::Matrix(2, 6);
+    zx_matrix::Matrix vc = zx_matrix::Matrix(4, 3);
+    if !lit.reshapeInto(&resh) || !approxScalar(resh.get(2, 1), 6.0, eps) {
+        printf("FAIL reshapeInto\n");
+        return false;
+    }
+    if !lit.sliceInto(0, 2, 1, 3, &sub) || !approxScalar(sub.get(0, 0), -2.0, eps) || !approxScalar(sub.get(1, 1), 6.0, eps) {
+        printf("FAIL sliceInto\n");
+        return false;
+    }
+    if lit.sliceInto(0, 2, 1, 3, lit) {
+        printf("FAIL sliceInto alias accepted\n");
+        return false;
+    }
+    if !zx_matrix::hcatInto(lit, o, &hc) || !approxScalar(hc.get(0, 3), 1.0, eps) {
+        printf("FAIL hcatInto\n");
+        return false;
+    }
+    if !zx_matrix::vcatInto(lit, o, &vc) || !approxScalar(vc.get(2, 2), 1.0, eps) {
+        printf("FAIL vcatInto\n");
+        return false;
+    }
+    return true;
+}
+
+fn testElemBroadcastReduceNorms() => bool {
+    float eps = 1e-9;
+
+    *zx_matrix::Matrix a = zx_matrix::fromRows("[1, 4; 9, 16]");
+    *zx_matrix::Matrix b = zx_matrix::fromRows("[2, 2; 3, 4]");
+    *zx_matrix::Matrix work = zx_matrix::zeros(2, 2);
+    defer freeMat(a);
+    defer freeMat(b);
+    defer freeMat(work);
+
+    work.copyFrom(a);
+    if !work.elemSqrtInPlace() || !approxScalar(work.get(1, 1), 4.0, eps) {
+        printf("FAIL elemSqrtInPlace\n");
+        return false;
+    }
+    if !work.elemPowIntInPlace(2) || !work.approxEqual(a, eps) {
+        printf("FAIL elemPowIntInPlace\n");
+        return false;
+    }
+    if !work.hadamardInPlace(b) || !approxScalar(work.get(1, 1), 64.0, eps) {
+        printf("FAIL hadamardInPlace\n");
+        return false;
+    }
+    if !work.elemDivInPlace(b) || !work.approxEqual(a, eps) {
+        printf("FAIL elemDivInPlace\n");
+        return false;
+    }
+    *zx_matrix::Matrix withZero = zx_matrix::fromRows("[1, 0; 2, 3]");
+    defer freeMat(withZero);
+    if work.elemDivInPlace(withZero) || !work.approxEqual(a, eps) {
+        printf("FAIL elemDivInPlace zero guard mutated matrix\n");
+        return false;
+    }
+
+    // Broadcasting rowVec and colVec.
+    *zx_matrix::Matrix rv = zx_matrix::fromRows("[10, 20]");
+    *zx_matrix::Matrix cv = zx_matrix::fromRows("[1; 2]");
+    defer freeMat(rv);
+    defer freeMat(cv);
+    work.addScalar(1.0);
+    if !work.addRowVecInPlace(rv) || !work.addColVecInPlace(cv) {
+        printf("FAIL broadcast add\n");
+        return false;
+    }
+    // (0,0): 1+1+10+1=13; (1,1): 16+1+20+2=39
+    if !approxScalar(work.get(0, 0), 13.0, eps) || !approxScalar(work.get(1, 1), 39.0, eps) {
+        printf("FAIL broadcast values\n");
+        return false;
+    }
+
+    // Reductions & named parameter axis.
+    *zx_matrix::Matrix colSum = zx_matrix::zeros(1, 2);
+    *zx_matrix::Matrix rowMean = zx_matrix::zeros(2, 1);
+    defer freeMat(colSum);
+    defer freeMat(rowMean);
+    if !sumInto(a, colSum, axis: 0) || !approxScalar(colSum.get(0, 0), 10.0, eps) || !approxScalar(colSum.get(0, 1), 20.0, eps) {
+        printf("FAIL sumInto axis:0\n");
+        return false;
+    }
+    if !meanInto(a, rowMean, axis: 1) || !approxScalar(rowMean.get(0, 0), 2.5, eps) || !approxScalar(rowMean.get(1, 0), 12.5, eps) {
+        printf("FAIL meanInto axis:1\n");
+        return false;
+    }
+    if !approxScalar(a.minVal(), 1.0, eps) || !approxScalar(a.maxVal(), 16.0, eps) || !approxScalar(zx_matrix::mean(a), 7.5, eps) {
+        printf("FAIL min/max/mean\n");
+        return false;
+    }
+    if !approxScalar(a.norm1(), 20.0, eps) || !approxScalar(a.normInf(), 25.0, eps) {
+        printf("FAIL norm1/normInf\n");
+        return false;
+    }
+
+    // dot, cross, outer.
+    *zx_matrix::Matrix u = zx_matrix::fromRows("[1, 2, 3]");
+    *zx_matrix::Matrix v = zx_matrix::fromRows("[4, 5, 6]");
+    *zx_matrix::Matrix cr = zx_matrix::zeros(1, 3);
+    *zx_matrix::Matrix out = zx_matrix::zeros(3, 3);
+    defer freeMat(u);
+    defer freeMat(v);
+    defer freeMat(cr);
+    defer freeMat(out);
+    if !approxScalar(u.dot(v), 32.0, eps) {
+        printf("FAIL dot\n");
+        return false;
+    }
+    if !zx_matrix::crossInto(u, v, cr) || !approxScalar(cr.get(0, 0), -3.0, eps) || !approxScalar(cr.get(0, 1), 6.0, eps) || !approxScalar(cr.get(0, 2), -3.0, eps) {
+        printf("FAIL crossInto\n");
+        return false;
+    }
+    if !zx_matrix::outerInto(u, v, out) || !approxScalar(out.get(2, 2), 18.0, eps) {
+        printf("FAIL outerInto\n");
+        return false;
+    }
+    return true;
+}
+
+fn testLinearAlgebraAndDecomps() => bool {
     float eps = 1e-9;
 
     // 3x3 matrix requiring row swap during pivoting; det = 1.0.
-    // A = [[0, 2, 1], [1, -2, -3], [-1, 1, 2]]
-    Matrix a = Matrix(3, 3);
-    a.set(0, 0, 0.0); a.set(0, 1, 2.0); a.set(0, 2, 1.0);
-    a.set(1, 0, 1.0); a.set(1, 1, -2.0); a.set(1, 2, -3.0);
-    a.set(2, 0, -1.0); a.set(2, 1, 1.0); a.set(2, 2, 2.0);
-
-    float d = a.det();
-    if !approxScalar(d, 1.0, eps) {
-        printf("FAIL det expected 1.0\n");
+    *zx_matrix::Matrix a = zx_matrix::fromRows("[0, 2, 1; 1, -2, -3; -1, 1, 2]");
+    defer freeMat(a);
+    if !approxScalar(zx_matrix::det(a), 1.0, eps) {
+        printf("FAIL det\n");
         return false;
     }
 
-    // Solve A * x = rhs with 2 RHS columns.
-    // Column 0: x0 = [1, 2, 3] => rhs0 = [7, -12, 7]
-    // Column 1: x1 = [2, -1, 0] => rhs1 = [-2, 4, -3]
-    Matrix rhs = Matrix(3, 2);
-    rhs.set(0, 0, 7.0); rhs.set(0, 1, -2.0);
-    rhs.set(1, 0, -12.0); rhs.set(1, 1, 4.0);
-    rhs.set(2, 0, 7.0); rhs.set(2, 1, -3.0);
-
-    Matrix x = Matrix(3, 2);
-    Matrix xExp = Matrix(3, 2);
-    xExp.set(0, 0, 1.0); xExp.set(0, 1, 2.0);
-    xExp.set(1, 0, 2.0); xExp.set(1, 1, -1.0);
-    xExp.set(2, 0, 3.0); xExp.set(2, 1, 0.0);
-
-    if !a.solveInto(&rhs, &x) {
+    *zx_matrix::Matrix rhs = zx_matrix::fromRows("[7, -2; -12, 4; 7, -3]");
+    *zx_matrix::Matrix x = zx_matrix::zeros(3, 2);
+    *zx_matrix::Matrix xExp = zx_matrix::fromRows("[1, 2; 2, -1; 3, 0]");
+    defer freeMat(rhs);
+    defer freeMat(x);
+    defer freeMat(xExp);
+    if !zx_matrix::solveInto(a, rhs, x) || !x.approxEqual(xExp, eps) {
         printf("FAIL solveInto\n");
         return false;
     }
-    if !x.approxEqual(&xExp, eps) {
-        printf("FAIL solveInto result mismatch\n");
+
+    *zx_matrix::Matrix sqRhs = zx_matrix::eye(3);
+    *zx_matrix::Matrix sqOut = zx_matrix::zeros(3, 3);
+    defer freeMat(sqRhs);
+    defer freeMat(sqOut);
+    if a.solveInto(sqRhs, a) || a.solveInto(sqRhs, sqRhs) || a.inverseInto(a) {
+        printf("FAIL aliasing rejection\n");
         return false;
     }
 
-    // Verify aliasing rejection on solveInto and inverseInto.
-    Matrix sqRhs = Matrix(3, 3);
-    sqRhs.setIdentity();
-    Matrix sqOut = Matrix(3, 3);
-    if a.solveInto(&sqRhs, &a) || a.solveInto(&sqRhs, &sqRhs) {
-        printf("FAIL solveInto alias not rejected\n");
-        return false;
-    }
-    if a.inverseInto(&a) {
-        printf("FAIL inverseInto alias not rejected\n");
-        return false;
-    }
-
-    // Verify inverseInto: A * A^-1 ≈ I.
-    Matrix inv = Matrix(3, 3);
-    if !a.inverseInto(&inv) {
+    *zx_matrix::Matrix inv = zx_matrix::zeros(3, 3);
+    *zx_matrix::Matrix prod = zx_matrix::zeros(3, 3);
+    defer freeMat(inv);
+    defer freeMat(prod);
+    if !zx_matrix::invInto(a, inv) || !zx_matrix::matMulInto(a, inv, prod) || !prod.approxEqual(sqRhs, eps) {
         printf("FAIL inverseInto\n");
         return false;
     }
-    Matrix prod = Matrix(3, 3);
-    Matrix eye = Matrix(3, 3);
-    eye.setIdentity();
-    if !prod.mulInto(&a, &inv) || !prod.approxEqual(&eye, eps) {
-        printf("FAIL A * A^-1 != I\n");
+
+    // LU decomposition: P * A == L * U, L unit lower triangular, U upper triangular.
+    *zx_matrix::Matrix l = zx_matrix::zeros(3, 3);
+    *zx_matrix::Matrix u = zx_matrix::zeros(3, 3);
+    *zx_matrix::Matrix p = zx_matrix::zeros(3, 3);
+    *zx_matrix::Matrix pa = zx_matrix::zeros(3, 3);
+    *zx_matrix::Matrix lu = zx_matrix::zeros(3, 3);
+    defer freeMat(l);
+    defer freeMat(u);
+    defer freeMat(p);
+    defer freeMat(pa);
+    defer freeMat(lu);
+    if !a.luInto(l, u, p) {
+        printf("FAIL luInto\n");
+        return false;
+    }
+    zx_matrix::matMulInto(p, a, pa);
+    zx_matrix::matMulInto(l, u, lu);
+    if !pa.approxEqual(lu, eps) || !approxScalar(l.get(0, 0), 1.0, eps) || !approxScalar(u.get(2, 0), 0.0, eps) {
+        printf("FAIL LU invariant\n");
         return false;
     }
 
-    // Singular matrix (row 2 = row 0 + row 1).
-    Matrix sing = Matrix(3, 3);
-    sing.set(0, 0, 1.0); sing.set(0, 1, 2.0); sing.set(0, 2, 3.0);
-    sing.set(1, 0, 4.0); sing.set(1, 1, 5.0); sing.set(1, 2, 6.0);
-    sing.set(2, 0, 5.0); sing.set(2, 1, 7.0); sing.set(2, 2, 9.0);
-    if !approxScalar(sing.det(), 0.0, eps) {
-        printf("FAIL singular det\n");
+    // Householder QR on tall 4x3 matrix: Q^T * Q == I_4 and Q * R == M.
+    *zx_matrix::Matrix m = zx_matrix::fromRows("[1, -1, 4; 1, 4, -2; 1, 4, 2; 1, -1, 0]");
+    *zx_matrix::Matrix q = zx_matrix::zeros(4, 4);
+    *zx_matrix::Matrix rMat = zx_matrix::zeros(4, 3);
+    *zx_matrix::Matrix qt = zx_matrix::zeros(4, 4);
+    *zx_matrix::Matrix qtq = zx_matrix::zeros(4, 4);
+    *zx_matrix::Matrix qr = zx_matrix::zeros(4, 3);
+    *zx_matrix::Matrix eye4 = zx_matrix::eye(4);
+    defer freeMat(m);
+    defer freeMat(q);
+    defer freeMat(rMat);
+    defer freeMat(qt);
+    defer freeMat(qtq);
+    defer freeMat(qr);
+    defer freeMat(eye4);
+    if !m.qrInto(q, rMat) {
+        printf("FAIL qrInto\n");
         return false;
     }
-    if sing.solveInto(&sqRhs, &sqOut) {
-        printf("FAIL singular solveInto accepted\n");
-        return false;
-    }
-    if sing.inverseInto(&sqOut) {
-        printf("FAIL singular inverseInto accepted\n");
+    zx_matrix::transposeInto(q, qt);
+    zx_matrix::matMulInto(qt, q, qtq);
+    zx_matrix::matMulInto(q, rMat, qr);
+    if !qtq.approxEqual(eye4, eps) || !qr.approxEqual(m, eps) || !approxScalar(rMat.get(3, 2), 0.0, eps) {
+        printf("FAIL QR invariant\n");
         return false;
     }
 
-    // Zero matrix.
-    Matrix zero = Matrix(3, 3);
-    if zero.det() != 0.0 || zero.inverseInto(&sqOut) || zero.solveInto(&sqRhs, &sqOut) {
-        printf("FAIL zero matrix handling\n");
+    // Cholesky on SPD matrix: A = L * L^T; reject non-SPD and asymmetric matrices.
+    *zx_matrix::Matrix spd = zx_matrix::fromRows("[4, 12, -16; 12, 37, -43; -16, -43, 98]");
+    *zx_matrix::Matrix cholL = zx_matrix::zeros(3, 3);
+    *zx_matrix::Matrix cholLt = zx_matrix::zeros(3, 3);
+    *zx_matrix::Matrix cholProd = zx_matrix::zeros(3, 3);
+    defer freeMat(spd);
+    defer freeMat(cholL);
+    defer freeMat(cholLt);
+    defer freeMat(cholProd);
+    if !spd.cholInto(cholL) {
+        printf("FAIL cholInto SPD\n");
+        return false;
+    }
+    zx_matrix::transposeInto(cholL, cholLt);
+    zx_matrix::matMulInto(cholL, cholLt, cholProd);
+    if !cholProd.approxEqual(spd, eps) {
+        printf("FAIL Cholesky invariant\n");
+        return false;
+    }
+    if a.cholInto(sqOut) {
+        printf("FAIL Cholesky accepted non-symmetric\n");
+        return false;
+    }
+    *zx_matrix::Matrix indef = zx_matrix::fromRows("[1, 2; 2, 1]");
+    *zx_matrix::Matrix ch2 = zx_matrix::zeros(2, 2);
+    defer freeMat(indef);
+    defer freeMat(ch2);
+    if indef.cholInto(ch2) {
+        printf("FAIL Cholesky accepted indefinite\n");
+        return false;
+    }
+
+    // Singular and zero matrices.
+    *zx_matrix::Matrix sing = zx_matrix::fromRows("[1, 2, 3; 4, 5, 6; 5, 7, 9]");
+    *zx_matrix::Matrix zero = zx_matrix::zeros(3, 3);
+    defer freeMat(sing);
+    defer freeMat(zero);
+    if !approxScalar(sing.det(), 0.0, eps) || sing.solveInto(sqRhs, sqOut) || sing.inverseInto(sqOut) {
+        printf("FAIL singular handling\n");
+        return false;
+    }
+    if zero.det() != 0.0 || zero.inverseInto(sqOut) || zero.solveInto(sqRhs, sqOut) || zero.cholInto(sqOut) {
+        printf("FAIL zero handling\n");
         return false;
     }
     return true;
@@ -271,7 +474,9 @@ fn testLinearAlgebra() => bool {
 fn main() => int {
     if !testComplex() { return 1; }
     if !testBasicMatrixOps() { return 2; }
-    if !testLinearAlgebra() { return 3; }
+    if !testFactoriesAndShape() { return 3; }
+    if !testElemBroadcastReduceNorms() { return 4; }
+    if !testLinearAlgebraAndDecomps() { return 5; }
     printf("matrix: OK\n");
     return 0;
 }

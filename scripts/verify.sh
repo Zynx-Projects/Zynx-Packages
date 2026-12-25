@@ -238,9 +238,12 @@ EOF
     bf_flags=()
     if [[ "$zynxc_ver" == *"0.6.0-alpha.1"* ]]; then
       bf_flags+=(--allow-no-aslr --allow-no-gnu-stack)
+    else
+      # Zynx >= 93816f0 validates embedded ZXA1 archives inside ZPX1 `.zp` packages.
+      bf_flags+=("$zp_path")
     fi
     python3 "$verify_binfmt_py" "${bf_flags[@]}" "${built_bins[@]}"
-    echo "[ok] verify_binfmt.py passed for $name consumer binaries"
+    echo "[ok] verify_binfmt.py passed for $name artifacts"
   fi
 
   run_out="$("$host_bin")"
