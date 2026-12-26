@@ -1,0 +1,340 @@
+//! Immediate-mode ImGui-style facade (`ImContext`) built directly atop the exact same
+//! `DisplayList`, `Theme`, `FontMetrics`, and normalized `UiEvent` types as retained-mode `UiContext`.
+
+import "std/math";
+import "./core";
+import "./font";
+import "./display_list";
+
+pub struct ImContext {
+    DisplayList dl;
+    Theme theme;
+    float width;
+    float height;
+    float scale;
+
+    // Cursor stack for simple vertical/horizontal panels
+    float cursorX;
+    float cursorY;
+    float originX;
+    float maxX;
+    float rowH;
+    bool inRow;
+    float spacing;
+
+    // Current frame input snapshot
+    float mouseX;
+    float mouseY;
+    bool mouseDown;
+    bool mousePressed;
+    bool mouseReleased;
+    int lastKey;
+    int lastMods;
+    int lastCodepoint;
+
+    // Cross-frame interaction IDs
+    int hotId;
+    int activeId;
+    int focusedId;
+}
+
+pub fn imContextNew(float width, float height, Theme theme) => ImContext {
+    return ImContext {
+        dl: displayListNew(),
+        theme: theme,
+        width: width,
+        height: height,
+        scale: 1.0,
+        cursorX: 16.0,
+        cursorY: 16.0,
+        originX: 16.0,
+        maxX: width - 16.0,
+        rowH: 0.0,
+        inRow: false,
+        spacing: 8.0,
+        mouseX: -1.0,
+        mouseY: -1.0,
+        mouseDown: false,
+        mousePressed: false,
+        mouseReleased: false,
+        lastKey: KEY_NONE,
+        lastMods: 0,
+        lastCodepoint: 0,
+        hotId: 0,
+        activeId: 0,
+        focusedId: 0,
+    };
+}
+
+pub fn imContextFree(*ImContext im) => void {
+    if im == null { return; }
+    displayListFree(&im.dl);
+}
+
+pub fn imFeedEvent(*ImContext im, UiEvent ev) => void {
+    if im == null { return; }
+    if ev.kind == EV_RESIZE {
+        im.width = ev.a as float;
+        im.height = ev.b as float;
+        if ev.scale > 0.1 { im.scale = ev.scale; }
+    } else if ev.kind == EV_POINTER_MOVE {
+        im.mouseX = ev.x;
+        im.mouseY = ev.y;
+    } else if ev.kind == EV_POINTER_DOWN {
+        im.mouseX = ev.x;
+        im.mouseY = ev.y;
+        if ev.a == BTN_LEFT {
+            im.mouseDown = true;
+            im.mousePressed = true;
+        }
+    } else if ev.kind == EV_POINTER_UP {
+        im.mouseX = ev.x;
+        im.mouseY = ev.y;
+        if ev.a == BTN_LEFT {
+            im.mouseDown = false;
+            im.mouseReleased = true;
+        }
+    } else if ev.kind == EV_KEY_DOWN {
+        im.lastKey = ev.a;
+        im.lastMods = ev.b;
+    } else if ev.kind == EV_TEXT_INPUT {
+        im.lastCodepoint = ev.a;
+    }
+}
+
+pub fn imBegin(*ImContext im, float startX, float startY, float panelW) => void {
+    if im == null { return; }
+    displayListReset(&im.dl);
+    dlClear(&im.dl, im.theme.bg);
+    im.hotId = 0;
+    im.originX = startX;
+    im.cursorX = startX;
+    im.cursorY = startY;
+    im.maxX = startX + (if panelW > 0.0 { panelW } else { maxFloat(im.width - startX * 2.0, 120.0) });
+    im.rowH = 0.0;
+    im.inRow = false;
+}
+
+pub fn imEnd(*ImContext im) => void {
+    if im == null { return; }
+    if im.mouseReleased {
+        im.activeId = 0;
+    }
+    im.mousePressed = false;
+    im.mouseReleased = false;
+    im.lastKey = KEY_NONE;
+    im.lastMods = 0;
+    im.lastCodepoint = 0;
+}
+
+pub fn imBeginRow(*ImContext im) => void {
+    im.inRow = true;
+    im.rowH = 0.0;
+    im.cursorX = im.originX;
+}
+
+pub fn imEndRow(*ImContext im) => void {
+    if im.inRow {
+        im.inRow = false;
+        im.cursorX = im.originX;
+        im.cursorY = im.cursorY + im.rowH + im.spacing;
+        im.rowH = 0.0;
+    }
+}
+
+fn imAdvance(*ImContext im, float w, float h) => Rect {
+    Rect r = rectNew(im.cursorX, im.cursorY, w, h);
+    if im.inRow {
+        im.cursorX = im.cursorX + w + im.spacing;
+        if h > im.rowH { im.rowH = h; }
+    } else {
+        im.cursorY = im.cursorY + h + im.spacing;
+    }
+    return r;
+}
+
+pub fn imHeading(*ImContext im, str text) => void {
+    TextMeasure tm = measureText(text, im.theme.fontSizeLg);
+    Rect r = imAdvance(im, tm.width, tm.height);
+    dlDrawText(&im.dl, r.x, r.y, text, im.theme.fontSizeLg, im.theme.text);
+}
+
+pub fn imLabel(*ImContext im, str text) => void {
+    TextMeasure tm = measureText(text, im.theme.fontSizeMd);
+    Rect r = imAdvance(im, tm.width, tm.height);
+    dlDrawText(&im.dl, r.x, r.y, text, im.theme.fontSizeMd, im.theme.textMuted);
+}
+
+pub fn imSeparator(*ImContext im) => void {
+    float w = maxFloat(im.maxX - im.originX, 20.0);
+    Rect r = imAdvance(im, w, 2.0);
+    dlEtchedDivider(&im.dl, r, im.theme.bevelDark, im.theme.bevelLight);
+}
+
+pub fn imProgressBar(*ImContext im, float value, float minVal, float maxVal, float width) => void {
+    float w = if width > 0.0 { width } else { maxFloat(im.maxX - im.originX, 120.0) };
+    Rect r = imAdvance(im, w, 16.0);
+    float t = clampFloat((value - minVal) / maxFloat(maxVal - minVal, 0.0001), 0.0, 1.0);
+    dlFillRect(&im.dl, r, im.theme.wellBg);
+    dlBevelRect(&im.dl, r, im.theme.bevelDark, im.theme.bevelLight, 1.0);
+    Rect inner = rectInset(r, 2.0, 2.0, 2.0, 2.0);
+    if t > 0.0 {
+        dlFillRect(&im.dl, rectNew(inner.x, inner.y, inner.w * t, inner.h), im.theme.progressFill);
+    }
+}
+
+pub fn imButton(*ImContext im, str label, bool primary) => bool {
+    int id = uiWidgetId(label);
+    TextMeasure tm = measureText(label, im.theme.fontSizeMd);
+    float w = tm.width + im.theme.spaceMd * 2.0 + 8.0;
+    float h = tm.height + im.theme.spaceSm * 2.0 + 2.0;
+    Rect r = imAdvance(im, w, h);
+
+    bool hovered = rectContains(r, im.mouseX, im.mouseY);
+    if hovered {
+        im.hotId = id;
+        if im.mousePressed {
+            im.activeId = id;
+            im.focusedId = id;
+        }
+    }
+    bool pressed = im.activeId == id;
+    bool clicked = hovered && im.mouseReleased && pressed;
+
+    Rect inner = rectInset(r, 1.0, 1.0, 1.0, 1.0);
+    Color outerBorder = if primary { im.theme.accentActive } else { im.theme.border };
+    if pressed {
+        dlFillRect(&im.dl, inner, if primary { im.theme.accentActive } else { im.theme.surfaceActive });
+        dlBevelRect(&im.dl, inner, im.theme.bevelDark, im.theme.bevelLight, 1.0);
+        outerBorder = im.theme.accentActive;
+    } else if hovered {
+        dlFillRect(&im.dl, inner, if primary { im.theme.accentHover } else { im.theme.surfaceHover });
+        dlBevelRect(&im.dl, inner, im.theme.bevelLight, im.theme.border, 1.0);
+        outerBorder = im.theme.accent;
+    } else {
+        if primary {
+            dlFillRectGrad(&im.dl, inner, im.theme.accent, im.theme.accentBot);
+            dlBevelRect(&im.dl, inner, im.theme.accentHover, im.theme.accentActive, 1.0);
+        } else {
+            dlFillRectGrad(&im.dl, inner, im.theme.keycapTop, im.theme.keycapBot);
+            dlBevelRect(&im.dl, inner, im.theme.bevelLight, im.theme.bevelDark, 1.0);
+        }
+    }
+    dlStrokeRect(&im.dl, r, outerBorder, 1.0);
+    Color fg = if primary { im.theme.accentText } else { im.theme.text };
+    float shift = if pressed { 1.0 } else { 0.0 };
+    float ty = r.y + (r.h - fontMetrics(im.theme.fontSizeMd).cellH) * 0.5 + shift;
+    dlDrawText(&im.dl, r.x + (r.w - tm.width) * 0.5 + shift, ty, label, im.theme.fontSizeMd, fg);
+    return clicked;
+}
+
+pub fn imCheckbox(*ImContext im, str label, *bool state) => bool {
+    int id = uiWidgetId(label);
+    float boxSz = 13.0;
+    TextMeasure tm = measureText(label, im.theme.fontSizeMd);
+    float w = boxSz + 7.0 + tm.width;
+    float h = maxFloat(boxSz, tm.height) + 4.0;
+    Rect r = imAdvance(im, w, h);
+
+    bool hovered = rectContains(r, im.mouseX, im.mouseY);
+    if hovered {
+        im.hotId = id;
+        if im.mousePressed {
+            im.activeId = id;
+            im.focusedId = id;
+        }
+    }
+    bool toggled = false;
+    if hovered && im.mouseReleased && im.activeId == id {
+        *state = !(*state);
+        toggled = true;
+    }
+
+    Rect box = rectNew(r.x, r.y + (r.h - boxSz) * 0.5, boxSz, boxSz);
+    dlFillRect(&im.dl, box, if hovered { im.theme.surfaceHover } else { im.theme.wellBg });
+    if hovered {
+        dlStrokeRect(&im.dl, box, im.theme.accent, 1.0);
+    } else {
+        dlBevelRect(&im.dl, box, im.theme.bevelDark, im.theme.bevelLight, 1.0);
+        dlStrokeRect(&im.dl, rectInset(box, 1.0, 1.0, 1.0, 1.0), im.theme.border, 1.0);
+    }
+    if *state {
+        dlDrawLine(&im.dl, box.x + 3.0, box.y + 6.5, box.x + 5.5, box.y + 9.5, im.theme.text, 1.6);
+        dlDrawLine(&im.dl, box.x + 5.5, box.y + 9.5, box.x + 10.5, box.y + 3.5, im.theme.text, 1.6);
+    }
+    float ty = r.y + (r.h - fontMetrics(im.theme.fontSizeMd).cellH) * 0.5;
+    dlDrawText(&im.dl, box.x + boxSz + 7.0, ty, label, im.theme.fontSizeMd, im.theme.text);
+    return toggled;
+}
+
+pub fn imSliderFloat(*ImContext im, str label, *float value, float minVal, float maxVal, float width) => bool {
+    int id = uiWidgetId(label);
+    float w = if width > 0.0 { width } else { maxFloat(im.maxX - im.originX, 120.0) };
+    float h = 26.0;
+    Rect r = imAdvance(im, w, h);
+
+    float thumbW = 10.0;
+    float thumbH = 20.0;
+    float innerX = r.x + thumbW * 0.5;
+    float innerW = maxFloat(r.w - thumbW, 1.0);
+    bool hovered = rectContains(r, im.mouseX, im.mouseY);
+    if hovered {
+        im.hotId = id;
+        if im.mousePressed {
+            im.activeId = id;
+            im.focusedId = id;
+        }
+    }
+    bool changed = false;
+    if im.activeId == id && im.mouseDown {
+        float t = clampFloat((im.mouseX - innerX) / innerW, 0.0, 1.0);
+        float nv = minVal + (maxVal - minVal) * t;
+        if absFloat(nv - *value) > 0.0001 {
+            *value = nv;
+            changed = true;
+        }
+    }
+
+    float norm = clampFloat((*value - minVal) / maxFloat(maxVal - minVal, 0.0001), 0.0, 1.0);
+    float trackH = 4.0;
+    float trackY = r.y + (r.h - trackH) * 0.5 - 2.0;
+    dlFillRect(&im.dl, rectNew(innerX, trackY, innerW, trackH), im.theme.wellBg);
+    dlBevelRect(&im.dl, rectNew(innerX, trackY, innerW, trackH), im.theme.bevelDark, im.theme.bevelLight, 1.0);
+    if norm > 0.0 {
+        dlFillRect(&im.dl, rectNew(innerX + 1.0, trackY + 1.0, maxFloat(innerW * norm - 1.0, 0.0), trackH - 2.0), im.theme.accent);
+    }
+    int ti = 0;
+    while ti <= 4 {
+        float tx = innerX + innerW * ((ti as float) / 4.0);
+        dlFillRect(&im.dl, rectNew(tx, trackY + trackH + 3.0, 1.0, 3.0), im.theme.bevelDark);
+        ti += 1;
+    }
+    float cx = innerX + innerW * norm;
+    float cy = trackY + trackH * 0.5;
+    Rect thumb = rectNew(cx - thumbW * 0.5, cy - thumbH * 0.5, thumbW, thumbH);
+    Rect tin = rectInset(thumb, 1.0, 1.0, 1.0, 1.0);
+    if im.activeId == id {
+        dlFillRect(&im.dl, tin, im.theme.surfaceActive);
+        dlBevelRect(&im.dl, tin, im.theme.bevelDark, im.theme.bevelLight, 1.0);
+        dlStrokeRect(&im.dl, thumb, im.theme.accentActive, 1.0);
+    } else if hovered {
+        dlFillRect(&im.dl, tin, im.theme.surfaceHover);
+        dlBevelRect(&im.dl, tin, im.theme.bevelLight, im.theme.border, 1.0);
+        dlStrokeRect(&im.dl, thumb, im.theme.accent, 1.0);
+    } else {
+        dlFillRectGrad(&im.dl, tin, im.theme.keycapTop, im.theme.keycapBot);
+        dlBevelRect(&im.dl, tin, im.theme.bevelLight, im.theme.bevelDark, 1.0);
+        dlStrokeRect(&im.dl, thumb, im.theme.border, 1.0);
+    }
+    return changed;
+}
+
+pub fn imPanelBox(*ImContext im, Rect box, bool sunken) => void {
+    dlFillRect(&im.dl, box, if sunken { im.theme.wellBg } else { im.theme.surface });
+    if sunken {
+        dlBevelRect(&im.dl, box, im.theme.bevelDark, im.theme.bevelLight, 1.0);
+        dlStrokeRect(&im.dl, rectInset(box, 1.0, 1.0, 1.0, 1.0), im.theme.border, 1.0);
+    } else {
+        dlStrokeRect(&im.dl, box, im.theme.border, 1.0);
+    }
+}

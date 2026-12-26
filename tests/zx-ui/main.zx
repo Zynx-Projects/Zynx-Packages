@@ -1,0 +1,358 @@
+import "std/console";
+import "std/math";
+import "std/mem";
+import "zx-ui" as zx_ui;
+
+fn drawCustomMarker(*DisplayList dl, Rect r, *u8 data) => void {
+    dlFillRect(dl, r, colorHex(0x1E293B, 255));
+    dlFillCircle(dl, r.x + r.w * 0.5, r.y + r.h * 0.5, minFloat(r.w, r.h) * 0.3, colorHex(0x38BDF8, 255));
+    dlDrawLine(dl, r.x + 4.0, r.y + 4.0, r.x + r.w - 4.0, r.y + r.h - 4.0, colorHex(0xF8FAFC, 255), 2.0);
+}
+
+fn buildSampleRetained(*UiContext ctx, int count, bool checked, float sliderVal) => (int, int, int, int, int) {
+    uiBeginTree(ctx);
+    int root = 0;
+    uiNodeSetPadding(ctx, root, edgesAll(12.0));
+    ctx.tree.nodes[root].style.gap = 8.0;
+
+    uiLabel(ctx, "zx-ui Test", ctx.theme.fontSizeLg, ctx.theme.text);
+
+    uiBeginRow(ctx, 8.0, ALIGN_START, ALIGN_CENTER);
+    int btnId = uiButton(ctx, 101, "Inc", true);
+    int chkId = uiCheckbox(ctx, 102, "Enable", checked);
+    uiEndContainer(ctx);
+
+    int sldId = uiSlider(ctx, 103, sliderVal, 0.0, 100.0, 200.0);
+    int inpId = uiTextInput(ctx, 104, "Type...", 200.0);
+
+    int scrId = uiBeginScrollView(ctx, 105, 60.0, 4.0);
+    int li = 0;
+    while li < 8 {
+        uiLabel(ctx, "Item row", ctx.theme.fontSizeSm, ctx.theme.textMuted);
+        li += 1;
+    }
+    uiEndContainer(ctx);
+
+    uiCanvas(ctx, 64.0, 32.0, drawCustomMarker, null);
+    uiLayout(ctx);
+    return (btnId, chkId, sldId, inpId, scrId);
+}
+
+fn testGeometryAndColor() => bool {
+    Rect a = rectNew(10.0, 10.0, 100.0, 50.0);
+    Rect b = rectNew(50.0, 30.0, 100.0, 50.0);
+    Rect inter = rectIntersect(a, b);
+    if inter.x != 50.0 || inter.y != 30.0 || inter.w != 60.0 || inter.h != 30.0 {
+        printf("FAIL rectIntersect\n");
+        return false;
+    }
+    if !rectContains(a, 10.0, 10.0) || rectContains(a, 110.0, 10.0) {
+        printf("FAIL rectContains\n");
+        return false;
+    }
+    Color semi = rgba(200, 100, 50, 128);
+    u32 packed = colorPackPremul(semi);
+    int pa = ((packed as int) >> 24) & 255;
+    int pr = ((packed as int) >> 16) & 255;
+    if pa != 128 || pr != 100 {
+        printf("FAIL colorPackPremul pa={} pr={}\n", pa, pr);
+        return false;
+    }
+    Color mid = colorLerp(rgb(0, 0, 0), rgb(200, 100, 50), 0.5);
+    if (mid.r as int) != 100 || (mid.g as int) != 50 || (mid.b as int) != 25 {
+        printf("FAIL colorLerp\n");
+        return false;
+    }
+    *u8 ubuf = alloc(8);
+    int n = uiEncodeUtf8(0x4E2D, ubuf); // '中'
+    int cp = 0;
+    int nxt = 0;
+    cp, nxt = uiDecodeUtf8(str_from_parts(ubuf, n), 0);
+    free(ubuf);
+    if n != 3 || cp != 0x4E2D || nxt != 3 {
+        printf("FAIL utf8 roundtrip\n");
+        return false;
+    }
+    TextMeasure tm = measureText("AB\nCDEF", 14.0);
+    if tm.lines != 2 || tm.width <= 0.0 || tm.height <= 0.0 {
+        printf("FAIL measureText\n");
+        return false;
+    }
+    return true;
+}
+
+fn testFlexLayout() => bool {
+    UiContext ctx = uiContextNew(320.0, 200.0, themeDark());
+    defer uiContextFree(&ctx);
+    uiBeginTree(&ctx);
+    ctx.tree.nodes[0].style.padding = edgesAll(10.0);
+    ctx.tree.nodes[0].style.gap = 0.0;
+
+    int row = uiBeginRow(&ctx, 10.0, ALIGN_START, ALIGN_STRETCH);
+    uiNodeSetFixedSize(&ctx, row, -1.0, 40.0);
+    int left = uiPanel(&ctx, 0.0, 0.0, rgba(0, 0, 0, 0), rgba(0, 0, 0, 0), 0.0, false);
+    uiEndContainer(&ctx);
+    uiNodeSetFixedSize(&ctx, left, 80.0, 40.0);
+    int mid = uiSpacer(&ctx, 0.0, 0.0, true);
+    uiNodeSetFlex(&ctx, mid, 1.0);
+    int right = uiSpacer(&ctx, 0.0, 0.0, true);
+    uiNodeSetFlex(&ctx, right, 2.0);
+    uiEndContainer(&ctx);
+
+    uiLayout(&ctx);
+    // Available row inner width = 320 - 20 = 300. Gaps = 2 * 10 = 20. Fixed left = 80. Remaining = 200.
+    // mid (flex 1) = 200/3 = 66.67, right (flex 2) = 400/3 = 133.33.
+    Rect lr = ctx.tree.nodes[left].bounds;
+    Rect mr = ctx.tree.nodes[mid].bounds;
+    Rect rr = ctx.tree.nodes[right].bounds;
+    if absFloat(lr.w - 80.0) > 0.5 || absFloat(mr.w - (200.0 / 3.0)) > 0.5 || absFloat(rr.w - (400.0 / 3.0)) > 0.5 {
+        printf("FAIL flex layout\n");
+        return false;
+    }
+    if absFloat(mr.x - 100.0) > 0.5 {
+        printf("FAIL flex position\n");
+        return false;
+    }
+    return true;
+}
+
+fn uiPanel(*UiContext ctx, float pad, float gap, Color bg, Color borderColor, float radius, bool shadow) => int {
+    return uiBeginPanel(ctx, pad, gap, bg, borderColor, radius, shadow);
+}
+
+fn testRetainedEventsAndRender() => bool {
+    UiContext ctx = uiContextNew(320.0, 240.0, themeDark());
+    defer uiContextFree(&ctx);
+    Surface surf = surfaceNew(320, 240);
+    defer surfaceFree(&surf);
+
+    int btnId = 0; int chkId = 0; int sldId = 0; int inpId = 0; int scrId = 0;
+    btnId, chkId, sldId, inpId, scrId = buildSampleRetained(&ctx, 0, false, 20.0);
+    Rect btnR = ctx.tree.nodes[btnId].bounds;
+    Rect chkR = ctx.tree.nodes[chkId].bounds;
+    Rect sldR = ctx.tree.nodes[sldId].bounds;
+    Rect inpR = ctx.tree.nodes[inpId].bounds;
+    Rect scrR = ctx.tree.nodes[scrId].bounds;
+
+    // Click button
+    uiDispatchEvent(&ctx, evPointerMove(btnR.x + btnR.w * 0.5, btnR.y + btnR.h * 0.5));
+    uiDispatchEvent(&ctx, evPointerDown(btnR.x + btnR.w * 0.5, btnR.y + btnR.h * 0.5, BTN_LEFT));
+    uiDispatchEvent(&ctx, evPointerUp(btnR.x + btnR.w * 0.5, btnR.y + btnR.h * 0.5, BTN_LEFT));
+    bool got = false; UiAction act = UiAction { kind: 0, key: 0, boolVal: false, floatVal: 0.0 };
+    got, act = uiPollAction(&ctx);
+    if !got || act.kind != ACTION_CLICK || act.key != 101 {
+        printf("FAIL button click\n");
+        return false;
+    }
+
+    // Toggle checkbox
+    uiDispatchEvent(&ctx, evPointerDown(chkR.x + 8.0, chkR.y + chkR.h * 0.5, BTN_LEFT));
+    uiDispatchEvent(&ctx, evPointerUp(chkR.x + 8.0, chkR.y + chkR.h * 0.5, BTN_LEFT));
+    got, act = uiPollAction(&ctx);
+    if !got || act.kind != ACTION_TOGGLE || act.key != 102 || !act.boolVal {
+        printf("FAIL checkbox toggle\n");
+        return false;
+    }
+
+    // Drag slider beyond right edge (pointer capture test)
+    uiDispatchEvent(&ctx, evPointerDown(sldR.x + 12.0, sldR.y + sldR.h * 0.5, BTN_LEFT));
+    uiDispatchEvent(&ctx, evPointerMove(sldR.x + sldR.w + 50.0, sldR.y + sldR.h * 0.5));
+    uiDispatchEvent(&ctx, evPointerUp(sldR.x + sldR.w + 50.0, sldR.y + sldR.h * 0.5, BTN_LEFT));
+    float lastSlide = -1.0;
+    while true {
+        got, act = uiPollAction(&ctx);
+        if !got { break; }
+        if act.kind == ACTION_SLIDE && act.key == 103 { lastSlide = act.floatVal; }
+    }
+    if absFloat(lastSlide - 100.0) > 0.5 {
+        printf("FAIL slider capture clamp\n");
+        return false;
+    }
+
+    // TextInput typing & backspace
+    uiDispatchEvent(&ctx, evPointerDown(inpR.x + 10.0, inpR.y + inpR.h * 0.5, BTN_LEFT));
+    uiDispatchEvent(&ctx, evPointerUp(inpR.x + 10.0, inpR.y + inpR.h * 0.5, BTN_LEFT));
+    uiDispatchEvent(&ctx, evTextInput(72)); // H
+    uiDispatchEvent(&ctx, evTextInput(105)); // i
+    uiDispatchEvent(&ctx, evTextInput(33)); // !
+    uiDispatchEvent(&ctx, evKeyDown(KEY_BACKSPACE, 0));
+    if uiGetInputText(&ctx, 104) != "Hi" {
+        printf("FAIL textInput value\n");
+        return false;
+    }
+
+    // ScrollView wheel
+    uiDispatchEvent(&ctx, evPointerWheel(scrR.x + 10.0, scrR.y + 10.0, 0.0, -2.0));
+    if ctx.tree.nodes[scrId].scrollY <= 0.0 {
+        printf("FAIL scrollView wheel\n");
+        return false;
+    }
+
+    // Tab focus traversal
+    uiDispatchEvent(&ctx, evKeyDown(KEY_TAB, 0));
+    if ctx.focusedKey == 104 || ctx.focusedKey == 0 {
+        printf("FAIL tab focus cycle\n");
+        return false;
+    }
+
+    // Render determinism check across two frames
+    uiRenderToDisplayList(&ctx);
+    rasterizeDisplayList(&surf, &ctx.dl, 1.0);
+    u64 dlH1 = displayListHash(&ctx.dl);
+    u64 sfH1 = surfaceHash(&surf);
+
+    // Corner pixel should match theme background (0xFF11151C)
+    u32 bgPx = surfaceGetPixel(&surf, 2, 2);
+    if bgPx != colorPackPremul(ctx.theme.bg) {
+        printf("FAIL bg pixel\n");
+        return false;
+    }
+
+    // Re-render identically
+    uiRenderToDisplayList(&ctx);
+    rasterizeDisplayList(&surf, &ctx.dl, 1.0);
+    u64 dlH2 = displayListHash(&ctx.dl);
+    u64 sfH2 = surfaceHash(&surf);
+    if dlH1 != dlH2 || sfH1 != sfH2 || sfH1 == (0 as u64) {
+        printf("FAIL render determinism\n");
+        return false;
+    }
+    return true;
+}
+
+fn testImmediateMode() => bool {
+    ImContext im = imContextNew(320.0, 200.0, themeLight());
+    defer imContextFree(&im);
+    Surface surf = surfaceNew(320, 200);
+    defer surfaceFree(&surf);
+
+    bool flag = false;
+    float sv = 0.25;
+    // Frame 1: draw widgets and learn button rect (starts at x=16, y=16 after heading/sep)
+    imBegin(&im, 16.0, 16.0, 260.0);
+    imHeading(&im, "IM Mode");
+    imButton(&im, "Go", true);
+    imCheckbox(&im, "Opt", &flag);
+    imSliderFloat(&im, "Vol", &sv, 0.0, 1.0, 180.0);
+    imEnd(&im);
+
+    // Locate button coordinates from DisplayList (first CMD_FILL_RECT_GRAD)
+    Rect goRect = rectNew(0.0, 0.0, 0.0, 0.0);
+    int i = 0;
+    while i < im.dl.cmdLen {
+        if im.dl.cmds[i].kind == CMD_FILL_RECT_GRAD {
+            goRect = im.dl.cmds[i].rect;
+            break;
+        }
+        i += 1;
+    }
+    if goRect.w <= 0.0 {
+        printf("FAIL im button emit\n");
+        return false;
+    }
+
+    // Frame 2: pointer down + up inside button (and verify progress bar emits cleanly)
+    imFeedEvent(&im, evPointerDown(goRect.x + 8.0, goRect.y + 8.0, BTN_LEFT));
+    imBegin(&im, 16.0, 16.0, 260.0);
+    imHeading(&im, "IM Mode");
+    bool c1 = imButton(&im, "Go", true);
+    imProgressBar(&im, 0.6, 0.0, 1.0, 180.0);
+    imEnd(&im);
+
+    imFeedEvent(&im, evPointerUp(goRect.x + 8.0, goRect.y + 8.0, BTN_LEFT));
+    imBegin(&im, 16.0, 16.0, 260.0);
+    imHeading(&im, "IM Mode");
+    bool c2 = imButton(&im, "Go", true);
+    imEnd(&im);
+
+    rasterizeDisplayList(&surf, &im.dl, 1.0);
+    if c1 || !c2 || surfaceHash(&surf) == (0 as u64) {
+        printf("FAIL im click\n");
+        return false;
+    }
+    return true;
+}
+
+fn testSafetyEdges() => bool {
+    DisplayList dl = displayListNew();
+    defer displayListFree(&dl);
+    int k = 0;
+    while k < 48 {
+        dlPushClip(&dl, rectNew(0.0, 0.0, 50.0, 50.0));
+        k += 1;
+    }
+    dlFillRect(&dl, rectNew(10.0, 10.0, 20.0, 20.0), rgb(255, 0, 0));
+    dlFillRect(&dl, rectNew(60.0, 10.0, 20.0, 20.0), rgb(0, 255, 0)); // clipped out
+    Surface s = surfaceNew(100, 100);
+    defer surfaceFree(&s);
+    rasterizeDisplayList(&s, &dl, 1.0);
+    if surfaceGetPixel(&s, 15, 15) != colorPackPremul(rgb(255, 0, 0)) {
+        printf("FAIL clip inside\n");
+        return false;
+    }
+    if surfaceGetPixel(&s, 65, 15) != (0 as u32) {
+        printf("FAIL clip outside\n");
+        return false;
+    }
+    surfaceResize(&s, 0, 0);
+    rasterizeDisplayList(&s, &dl, 1.0);
+    return true;
+}
+
+fn testNativeBevelAndPress() => bool {
+    DisplayList dl = displayListNew();
+    defer displayListFree(&dl);
+    Surface s = surfaceNew(120, 60);
+    defer surfaceFree(&s);
+
+    // 1. Vertical gradient monotonicity (top brighter than bottom)
+    dlClear(&dl, rgb(240, 240, 240));
+    dlFillRectGrad(&dl, rectNew(10.0, 10.0, 40.0, 30.0), rgb(245, 245, 245), rgb(200, 200, 200));
+    // 2. Raised bevel (top bright, bottom dark)
+    dlBevelRect(&dl, rectNew(60.0, 10.0, 40.0, 30.0), rgb(255, 255, 255), rgb(120, 120, 120), 1.0);
+    rasterizeDisplayList(&s, &dl, 1.0);
+
+    int topR = ((surfaceGetPixel(&s, 20, 11) as int) >> 16) & 255;
+    int botR = ((surfaceGetPixel(&s, 20, 38) as int) >> 16) & 255;
+    int bvTop = ((surfaceGetPixel(&s, 70, 10) as int) >> 16) & 255;
+    int bvBot = ((surfaceGetPixel(&s, 70, 39) as int) >> 16) & 255;
+    if topR <= botR || bvTop != 255 || bvBot != 120 {
+        printf("FAIL bevel/grad topR={} botR={} bvTop={} bvBot={}\n", topR, botR, bvTop, bvBot);
+        return false;
+    }
+
+    // 3. Retained button pressed state must differ visually from idle (sunken bevel + +1px shift)
+    UiContext ctx = uiContextNew(200.0, 100.0, themeLight());
+    defer uiContextFree(&ctx);
+    Surface bs = surfaceNew(200, 100);
+    defer surfaceFree(&bs);
+    uiBeginTree(&ctx);
+    uiNodeSetPadding(&ctx, 0, edgesAll(10.0));
+    int bid = uiButton(&ctx, 501, "OK", false);
+    uiProgressBar(&ctx, 50.0, 0.0, 100.0, 140.0);
+    uiRenderToDisplayList(&ctx);
+    rasterizeDisplayList(&bs, &ctx.dl, 1.0);
+    u64 hIdle = surfaceHash(&bs);
+
+    Rect br = ctx.tree.nodes[bid].bounds;
+    uiDispatchEvent(&ctx, evPointerDown(br.x + 8.0, br.y + 8.0, BTN_LEFT));
+    uiRenderToDisplayList(&ctx);
+    rasterizeDisplayList(&bs, &ctx.dl, 1.0);
+    u64 hPressed = surfaceHash(&bs);
+    if hIdle == hPressed {
+        printf("FAIL button pressed visual unchanged\n");
+        return false;
+    }
+    return true;
+}
+
+fn main() => int {
+    if !testGeometryAndColor() { return 1; }
+    if !testFlexLayout() { return 2; }
+    if !testRetainedEventsAndRender() { return 3; }
+    if !testImmediateMode() { return 4; }
+    if !testSafetyEdges() { return 5; }
+    if !testNativeBevelAndPress() { return 6; }
+    printf("zx-ui: OK\n");
+    return 0;
+}

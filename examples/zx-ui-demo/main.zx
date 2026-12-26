@@ -1,0 +1,206 @@
+//! Interactive desktop demo for `zx-ui` 0.1.0 styled like a plain native Windows utility window:
+//! - Default light cool gray (`#F0F0F0`) with `#FFFFFF` input/graph/list wells and `#0078D4` accent;
+//! - Crisp 0px corners, 1px raised/sunken/etched bevels, and +1px button click travel;
+//! - Live toggle between Retained mode (`UiContext`) and Immediate mode (`ImContext`), plus Dark/Light.
+
+import "std/console";
+import "std/math";
+import "std/mem";
+import "zx-ui" as zx_ui;
+
+struct DemoState {
+    int count;
+    bool enabled;
+    bool darkTheme;
+    bool useImmediate;
+    float progress;
+}
+
+fn drawGraphCanvas(*DisplayList dl, Rect r, *u8 raw) => void {
+    *DemoState st = raw as *DemoState;
+    bool dark = st.darkTheme;
+    Color bg = if dark { colorHex(0x181818, 255) } else { colorHex(0xFFFFFF, 255) };
+    Color grid = if dark { colorHex(0x2B2B2B, 255) } else { colorHex(0xE6E6E6, 255) };
+    Color lineCol = if st.enabled {
+        if dark { colorHex(0x4CC2FF, 255) } else { colorHex(0x0078D4, 255) }
+    } else {
+        colorHex(0x888888, 255)
+    };
+    Color bDark = if dark { colorHex(0x121212, 255) } else { colorHex(0x7A7A7A, 255) };
+    Color bLight = if dark { colorHex(0x626262, 255) } else { colorHex(0xFFFFFF, 255) };
+    Color innerBorder = if dark { colorHex(0x505050, 255) } else { colorHex(0xADADAD, 255) };
+
+    dlFillRect(dl, r, bg);
+    // Faint Task-Manager-style grid lines
+    float gx = r.x + 24.0;
+    while gx < r.x + r.w - 2.0 {
+        dlFillRect(dl, rectNew(gx, r.y + 2.0, 1.0, maxFloat(r.h - 4.0, 0.0)), grid);
+        gx = gx + 24.0;
+    }
+    float gy = r.y + 20.0;
+    while gy < r.y + r.h - 2.0 {
+        dlFillRect(dl, rectNew(r.x + 2.0, gy, maxFloat(r.w - 4.0, 0.0), 1.0), grid);
+        gy = gy + 20.0;
+    }
+
+    float midY = r.y + r.h * 0.5;
+    float amp = (r.h * 0.34) * (0.15 + 0.85 * (st.progress / 100.0));
+    float freq = 0.045;
+    float prevX = r.x + 8.0;
+    float prevY = midY + sin((prevX - r.x) * freq + (st.count as float) * 0.45) * amp;
+    float x = prevX + 6.0;
+    while x < r.x + r.w - 8.0 {
+        float y = midY + sin((x - r.x) * freq + (st.count as float) * 0.45) * amp;
+        dlDrawLine(dl, prevX, prevY, x, y, lineCol, 1.5);
+        prevX = x;
+        prevY = y;
+        x = x + 6.0;
+    }
+
+    dlBevelRect(dl, r, bDark, bLight, 1.0);
+    dlStrokeRect(dl, rectInset(r, 1.0, 1.0, 1.0, 1.0), innerBorder, 1.0);
+}
+
+fn rebuildRetained(*UiApp app, *DemoState st) => void {
+    app.ui.theme = if st.darkTheme { themeDark() } else { themeLight() };
+    uiBeginTree(&app.ui);
+    uiNodeSetPadding(&app.ui, 0, edgesAll(10.0));
+    app.ui.tree.nodes[0].style.gap = 8.0;
+
+    // Toolbar row
+    uiBeginRow(&app.ui, 8.0, ALIGN_SPACE_BETWEEN, ALIGN_CENTER);
+    uiLabel(&app.ui, "Zynx zx-ui 0.1.0 - Retained", app.ui.theme.fontSizeLg, app.ui.theme.text);
+    uiBeginRow(&app.ui, 6.0, ALIGN_END, ALIGN_CENTER);
+    uiButton(&app.ui, 103, if st.darkTheme { "Light" } else { "Dark" }, false);
+    uiButton(&app.ui, 200, "Immediate", false);
+    uiEndContainer(&app.ui);
+    uiEndContainer(&app.ui);
+
+    uiDivider(&app.ui);
+
+    // Main settings panel
+    uiBeginPanel(&app.ui, 10.0, 8.0, app.ui.theme.surface, app.ui.theme.border, 0.0, false);
+
+    uiBeginRow(&app.ui, 8.0, ALIGN_START, ALIGN_CENTER);
+    uiButton(&app.ui, 101, "Increment", true);
+    uiButton(&app.ui, 102, "Reset", false);
+    str countStr = uiFormatLabelInt("Count: ", st.count);
+    uiLabel(&app.ui, countStr, app.ui.theme.fontSizeMd, app.ui.theme.text);
+    str_free(countStr);
+    uiEndContainer(&app.ui);
+
+    uiCheckbox(&app.ui, 104, "Enable Graph", st.enabled);
+
+    str pctStr = uiFormatLabelInt("Level: ", st.progress as int);
+    uiLabel(&app.ui, pctStr, app.ui.theme.fontSizeSm, app.ui.theme.textMuted);
+    str_free(pctStr);
+    uiSlider(&app.ui, 105, st.progress, 0.0, 100.0, 0.0);
+    uiProgressBar(&app.ui, st.progress, 0.0, 100.0, 0.0);
+
+    uiTextInput(&app.ui, 106, "Notes...", 0.0);
+    uiCanvas(&app.ui, 0.0, 128.0, drawGraphCanvas, st as *u8);
+
+    uiEndContainer(&app.ui);
+
+    // Recessed event list
+    uiBeginScrollView(&app.ui, 107, 108.0, 4.0);
+    int i = 1;
+    while i <= 12 {
+        str line = uiFormatLabelInt("Log entry ", i);
+        uiLabel(&app.ui, line, app.ui.theme.fontSizeSm, app.ui.theme.textMuted);
+        str_free(line);
+        i += 1;
+    }
+    uiEndContainer(&app.ui);
+
+    // Compact sunken status bar strip
+    int sb = uiBeginPanel(&app.ui, 4.0, 0.0, app.ui.theme.bg, app.ui.theme.border, 0.0, false);
+    app.ui.tree.nodes[sb].style.sunken = true;
+    uiLabel(&app.ui, "Ready | Mode: Retained | Pure Zynx Win32", app.ui.theme.fontSizeSm, app.ui.theme.textMuted);
+    uiEndContainer(&app.ui);
+
+    app.ui.dirty = true;
+}
+
+fn renderImmediateFrame(*UiApp app, *DemoState st) => void {
+    app.im.theme = if st.darkTheme { themeDark() } else { themeLight() };
+    imBegin(&app.im, 14.0, 14.0, app.im.width - 28.0);
+    imPanelBox(&app.im, rectNew(10.0, 10.0, maxFloat(app.im.width - 20.0, 120.0), maxFloat(app.im.height - 46.0, 120.0)), false);
+    app.im.originX = 20.0;
+    app.im.cursorX = 20.0;
+    app.im.cursorY = 20.0;
+
+    imHeading(&app.im, "Zynx zx-ui 0.1.0 - Immediate");
+    imLabel(&app.im, "Same DisplayList & plain native Windows rendering.");
+    imSeparator(&app.im);
+
+    imBeginRow(&app.im);
+    if imButton(&app.im, "Increment", true) { st.count += 1; }
+    if imButton(&app.im, "Reset", false) { st.count = 0; }
+    if imButton(&app.im, if st.darkTheme { "Light" } else { "Dark" }, false) { st.darkTheme = !st.darkTheme; }
+    if imButton(&app.im, "Retained", false) {
+        st.useImmediate = false;
+        rebuildRetained(app, st);
+    }
+    imEndRow(&app.im);
+
+    str countStr = uiFormatLabelInt("Count: ", st.count);
+    imLabel(&app.im, countStr);
+    str_free(countStr);
+
+    imCheckbox(&app.im, "Enable Graph", &st.enabled);
+    imSliderFloat(&app.im, "Level", &st.progress, 0.0, 100.0, 320.0);
+    imProgressBar(&app.im, st.progress, 0.0, 100.0, 320.0);
+
+    Rect graphR = rectNew(20.0, app.im.cursorY + 6.0, maxFloat(app.im.width - 40.0, 120.0), 140.0);
+    drawGraphCanvas(&app.im.dl, graphR, st as *u8);
+
+    // Status bar
+    Rect statusR = rectNew(10.0, maxFloat(app.im.height - 28.0, 160.0), maxFloat(app.im.width - 20.0, 120.0), 20.0);
+    imPanelBox(&app.im, statusR, true);
+    dlDrawText(&app.im.dl, statusR.x + 6.0, statusR.y + 4.0, "Ready | Mode: Immediate | Pure Zynx", app.im.theme.fontSizeSm, app.im.theme.textMuted);
+
+    imEnd(&app.im);
+    app.renderImmediateAndPresent();
+}
+
+fn main() => int {
+    WindowConfig cfg = makeWindowConfig("Zynx zx-ui Demo", 700, 540);
+    UiApp app = UiApp(cfg, false, false);
+    DemoState st = DemoState {
+        count: 0,
+        enabled: true,
+        darkTheme: false,
+        useImmediate: false,
+        progress: 65.0,
+    };
+
+    rebuildRetained(&app, &st);
+    app.renderRetainedAndPresent();
+
+    while app.isRunning() {
+        app.pumpEvents(16);
+        if st.useImmediate {
+            renderImmediateFrame(&app, &st);
+        } else {
+            bool changed = false;
+            while true {
+                bool has = false;
+                UiAction act = UiAction { kind: 0, key: 0, boolVal: false, floatVal: 0.0 };
+                has, act = uiPollAction(&app.ui);
+                if !has { break; }
+                if act.kind == ACTION_CLICK && act.key == 101 { st.count += 1; changed = true; }
+                else if act.kind == ACTION_CLICK && act.key == 102 { st.count = 0; changed = true; }
+                else if act.kind == ACTION_CLICK && act.key == 103 { st.darkTheme = !st.darkTheme; changed = true; }
+                else if act.kind == ACTION_CLICK && act.key == 200 { st.useImmediate = true; }
+                else if act.kind == ACTION_TOGGLE && act.key == 104 { st.enabled = act.boolVal; changed = true; }
+                else if act.kind == ACTION_SLIDE && act.key == 105 { st.progress = act.floatVal; changed = true; }
+            }
+            if changed {
+                rebuildRetained(&app, &st);
+            }
+            app.renderRetainedAndPresent();
+        }
+    }
+    return 0;
+}

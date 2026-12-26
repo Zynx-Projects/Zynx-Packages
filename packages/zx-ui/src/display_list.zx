@@ -1,0 +1,293 @@
+//! Reusable flat `DisplayList` command buffer decoupled from both CPU and GPU backends.
+
+import "std/mem";
+import "./core";
+
+pub val int CMD_CLEAR = 1;
+pub val int CMD_FILL_RECT = 2;
+pub val int CMD_STROKE_RECT = 3;
+pub val int CMD_FILL_ROUND_RECT = 4;
+pub val int CMD_STROKE_ROUND_RECT = 5;
+pub val int CMD_FILL_CIRCLE = 6;
+pub val int CMD_DRAW_LINE = 7;
+pub val int CMD_DRAW_TEXT = 8;
+pub val int CMD_DRAW_IMAGE = 9;
+pub val int CMD_PUSH_CLIP = 10;
+pub val int CMD_POP_CLIP = 11;
+pub val int CMD_PUSH_OPACITY = 12;
+pub val int CMD_POP_OPACITY = 13;
+pub val int CMD_SHADOW_ROUND_RECT = 14;
+pub val int CMD_FILL_RECT_GRAD = 15;
+pub val int CMD_BEVEL_RECT = 16;
+
+/// Packed draw command stored in `DisplayList.cmds`.
+pub struct DrawCmd {
+    int kind;
+    Rect rect;
+    Color color;
+    Color color2;
+    float radius;
+    float thickness;
+    float p0;
+    float p1;
+    int textOff;
+    int textLen;
+    *u32 imagePixels;
+    int imageW;
+    int imageH;
+}
+
+/// Flat arena-backed frame command buffer reused across frames with zero per-frame churn.
+pub struct DisplayList {
+    *DrawCmd cmds;
+    int cmdLen;
+    int cmdCap;
+    *u8 textBuf;
+    int textLen;
+    int textCap;
+}
+
+pub fn displayListNew() => DisplayList {
+    return DisplayList {
+        cmds: null,
+        cmdLen: 0,
+        cmdCap: 0,
+        textBuf: null,
+        textLen: 0,
+        textCap: 0,
+    };
+}
+
+pub fn displayListFree(*DisplayList dl) => void {
+    if dl == null { return; }
+    if dl.cmds != null {
+        free(dl.cmds as *u8);
+        dl.cmds = null;
+    }
+    if dl.textBuf != null {
+        free(dl.textBuf);
+        dl.textBuf = null;
+    }
+    dl.cmdLen = 0;
+    dl.cmdCap = 0;
+    dl.textLen = 0;
+    dl.textCap = 0;
+}
+
+pub fn displayListReset(*DisplayList dl) => void {
+    if dl == null { return; }
+    dl.cmdLen = 0;
+    dl.textLen = 0;
+}
+
+fn dlPushCmd(*DisplayList dl, DrawCmd cmd) => void {
+    if dl.cmdLen >= dl.cmdCap {
+        int ncap = if dl.cmdCap == 0 { 128 } else { dl.cmdCap * 2 };
+        *u8 next = if dl.cmds == null {
+            alloc(ncap * sizeof(DrawCmd))
+        } else {
+            realloc_bytes(dl.cmds as *u8, ncap * sizeof(DrawCmd))
+        };
+        if next == null { return; }
+        dl.cmds = next as *DrawCmd;
+        dl.cmdCap = ncap;
+    }
+    dl.cmds[dl.cmdLen] = cmd;
+    dl.cmdLen += 1;
+}
+
+fn dlStoreText(*DisplayList dl, str text) => (int, int) {
+    if text.len <= 0 {
+        return (0, 0);
+    }
+    int need = dl.textLen + text.len;
+    if need > dl.textCap {
+        int ncap = if dl.textCap == 0 { 512 } else { dl.textCap };
+        while ncap < need { ncap = ncap * 2; }
+        *u8 next = if dl.textBuf == null {
+            alloc(ncap)
+        } else {
+            realloc_bytes(dl.textBuf, ncap)
+        };
+        if next == null { return (0, 0); }
+        dl.textBuf = next;
+        dl.textCap = ncap;
+    }
+    int off = dl.textLen;
+    copy_bytes(&dl.textBuf[off], text.ptr, text.len);
+    dl.textLen = need;
+    return (off, text.len);
+}
+
+pub fn dlGetText(*DisplayList dl, int off, int len) => str {
+    if dl == null || dl.textBuf == null || len <= 0 || off < 0 || off + len > dl.textLen {
+        return "";
+    }
+    return str_from_parts(&dl.textBuf[off], len);
+}
+
+pub fn dlClear(*DisplayList dl, Color color) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_CLEAR, rect: rectNew(0.0, 0.0, 0.0, 0.0), color: color, color2: rgba(0, 0, 0, 0),
+        radius: 0.0, thickness: 0.0, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+pub fn dlFillRect(*DisplayList dl, Rect r, Color color) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_FILL_RECT, rect: r, color: color, color2: rgba(0, 0, 0, 0),
+        radius: 0.0, thickness: 0.0, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+/// Fills an axis-aligned rectangle with a subtle vertical linear gradient (`top` -> `bottom`).
+pub fn dlFillRectGrad(*DisplayList dl, Rect r, Color top, Color bottom) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_FILL_RECT_GRAD, rect: r, color: top, color2: bottom,
+        radius: 0.0, thickness: 0.0, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+/// Draws a crisp Win32-style 4-edge bevel rectangle (`topLeft` on top/left, `botRight` on bottom/right).
+pub fn dlBevelRect(*DisplayList dl, Rect r, Color topLeft, Color botRight, float thickness) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_BEVEL_RECT, rect: r, color: topLeft, color2: botRight,
+        radius: 0.0, thickness: thickness, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+/// Draws a classic 2px etched horizontal divider (`dark` on top, `light` underneath).
+pub fn dlEtchedDivider(*DisplayList dl, Rect r, Color dark, Color light) => void {
+    dlFillRect(dl, rectNew(r.x, r.y, r.w, 1.0), dark);
+    dlFillRect(dl, rectNew(r.x, r.y + 1.0, r.w, 1.0), light);
+}
+
+pub fn dlStrokeRect(*DisplayList dl, Rect r, Color color, float thickness) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_STROKE_RECT, rect: r, color: color, color2: rgba(0, 0, 0, 0),
+        radius: 0.0, thickness: thickness, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+pub fn dlFillRoundRect(*DisplayList dl, Rect r, float radius, Color color) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_FILL_ROUND_RECT, rect: r, color: color, color2: rgba(0, 0, 0, 0),
+        radius: radius, thickness: 0.0, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+pub fn dlStrokeRoundRect(*DisplayList dl, Rect r, float radius, Color color, float thickness) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_STROKE_ROUND_RECT, rect: r, color: color, color2: rgba(0, 0, 0, 0),
+        radius: radius, thickness: thickness, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+pub fn dlShadowRoundRect(*DisplayList dl, Rect r, float radius, float spread, Color color) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_SHADOW_ROUND_RECT, rect: r, color: color, color2: rgba(0, 0, 0, 0),
+        radius: radius, thickness: spread, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+pub fn dlFillCircle(*DisplayList dl, float cx, float cy, float radius, Color color) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_FILL_CIRCLE, rect: rectNew(cx - radius, cy - radius, radius * 2.0, radius * 2.0), color: color, color2: rgba(0, 0, 0, 0),
+        radius: radius, thickness: 0.0, p0: cx, p1: cy,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+pub fn dlDrawLine(*DisplayList dl, float x0, float y0, float x1, float y1, Color color, float thickness) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_DRAW_LINE, rect: rectNew(x0, y0, x1, y1), color: color, color2: rgba(0, 0, 0, 0),
+        radius: 0.0, thickness: thickness, p0: x0, p1: y0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+pub fn dlDrawText(*DisplayList dl, float x, float y, str text, float fontSize, Color color) => void {
+    int off = 0;
+    int len = 0;
+    off, len = dlStoreText(dl, text);
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_DRAW_TEXT, rect: rectNew(x, y, 0.0, 0.0), color: color, color2: rgba(0, 0, 0, 0),
+        radius: fontSize, thickness: 0.0, p0: 0.0, p1: 0.0,
+        textOff: off, textLen: len, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+pub fn dlDrawImage(*DisplayList dl, Rect dst, *u32 pixels, int imgW, int imgH) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_DRAW_IMAGE, rect: dst, color: rgba(255, 255, 255, 255), color2: rgba(0, 0, 0, 0),
+        radius: 0.0, thickness: 0.0, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: pixels, imageW: imgW, imageH: imgH,
+    });
+}
+
+pub fn dlPushClip(*DisplayList dl, Rect clip) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_PUSH_CLIP, rect: clip, color: rgba(0, 0, 0, 0), color2: rgba(0, 0, 0, 0),
+        radius: 0.0, thickness: 0.0, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+pub fn dlPopClip(*DisplayList dl) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_POP_CLIP, rect: rectNew(0.0, 0.0, 0.0, 0.0), color: rgba(0, 0, 0, 0), color2: rgba(0, 0, 0, 0),
+        radius: 0.0, thickness: 0.0, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+pub fn dlPushOpacity(*DisplayList dl, float opacity) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_PUSH_OPACITY, rect: rectNew(0.0, 0.0, 0.0, 0.0), color: rgba(0, 0, 0, 0), color2: rgba(0, 0, 0, 0),
+        radius: clampFloat(opacity, 0.0, 1.0), thickness: 0.0, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+pub fn dlPopOpacity(*DisplayList dl) => void {
+    dlPushCmd(dl, DrawCmd {
+        kind: CMD_POP_OPACITY, rect: rectNew(0.0, 0.0, 0.0, 0.0), color: rgba(0, 0, 0, 0), color2: rgba(0, 0, 0, 0),
+        radius: 0.0, thickness: 0.0, p0: 0.0, p1: 0.0,
+        textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
+    });
+}
+
+/// Deterministic FNV-1a hash of the command stream and embedded UTF-8 text buffer.
+pub fn displayListHash(*DisplayList dl) => u64 {
+    u64 h = uiHashInit();
+    if dl == null { return h; }
+    h = uiHashInt(h, dl.cmdLen);
+    int i = 0;
+    while i < dl.cmdLen {
+        DrawCmd c = dl.cmds[i];
+        h = uiHashInt(h, c.kind);
+        h = uiHashFloat(h, c.rect.x);
+        h = uiHashFloat(h, c.rect.y);
+        h = uiHashFloat(h, c.rect.w);
+        h = uiHashFloat(h, c.rect.h);
+        h = uiHashColor(h, c.color);
+        h = uiHashColor(h, c.color2);
+        h = uiHashFloat(h, c.radius);
+        h = uiHashFloat(h, c.thickness);
+        h = uiHashFloat(h, c.p0);
+        h = uiHashFloat(h, c.p1);
+        if c.textLen > 0 {
+            h = uiHashStr(h, dlGetText(dl, c.textOff, c.textLen));
+        }
+        i += 1;
+    }
+    return h;
+}

@@ -1,0 +1,554 @@
+//! Windows x64 Win32 native window backend (`user32.dll` + `gdi32.dll` + `kernel32.dll`).
+//! Dynamically loaded via `std/ffi` (no external C compiler or static CRT import additions).
+//! Uses `@export("c")` for `WNDPROC` and `ffi_call_abi` for 12-arg `CreateWindowExW` / `SetDIBitsToDevice`.
+
+import "std/ffi";
+import "std/mem";
+import "std/os";
+import "std/result";
+import "./core";
+import "./raster";
+import "./platform";
+
+struct Win32State {
+    *u8 user32;
+    *u8 gdi32;
+    *u8 kernel32;
+    *u8 imm32;
+
+    *u8 fnGetModuleHandleW;
+    *u8 fnRegisterClassExW;
+    *u8 fnCreateWindowExW;
+    *u8 fnDestroyWindow;
+    *u8 fnShowWindow;
+    *u8 fnUpdateWindow;
+    *u8 fnDefWindowProcW;
+    *u8 fnPeekMessageW;
+    *u8 fnTranslateMessage;
+    *u8 fnDispatchMessageW;
+    *u8 fnMsgWaitForMultipleObjects;
+    *u8 fnLoadCursorW;
+    *u8 fnGetClientRect;
+    *u8 fnAdjustWindowRectEx;
+    *u8 fnSetWindowTextW;
+    *u8 fnBeginPaint;
+    *u8 fnEndPaint;
+    *u8 fnGetDC;
+    *u8 fnReleaseDC;
+    *u8 fnSetDIBitsToDevice;
+    *u8 fnSetCapture;
+    *u8 fnReleaseCapture;
+    *u8 fnScreenToClient;
+    *u8 fnGetKeyState;
+    *u8 fnGetDpiForWindow;
+    *u8 fnSetProcessDpiAwarenessContext;
+    *u8 fnInvalidateRect;
+    *u8 fnImmGetContext;
+    *u8 fnImmReleaseContext;
+    *u8 fnImmSetCompositionWindow;
+
+    int hwnd;
+    int highSurrogate;
+    *u32 lastPixels;
+    int lastW;
+    int lastH;
+    bool classRegistered;
+    *PlatformWindow owner;
+}
+
+// Active Win32 backend instance for the `@export("c")` WndProc trampoline (single window MVP).
+*Win32State g_win32_active = null;
+
+fn w32WriteU16(*u8 buf, int off, int v) => void {
+    buf[off] = (v & 255) as u8;
+    buf[off + 1] = ((v >> 8) & 255) as u8;
+}
+
+fn w32WriteU32(*u8 buf, int off, int v) => void {
+    buf[off] = (v & 255) as u8;
+    buf[off + 1] = ((v >> 8) & 255) as u8;
+    buf[off + 2] = ((v >> 16) & 255) as u8;
+    buf[off + 3] = ((v >> 24) & 255) as u8;
+}
+
+fn w32WriteI64(*u8 buf, int off, int v) => void {
+    int k = 0;
+    while k < 8 {
+        buf[off + k] = ((v >> (k * 8)) & 255) as u8;
+        k += 1;
+    }
+}
+
+fn w32ReadI32(*u8 buf, int off) => int {
+    int u = (buf[off] as int)
+          | ((buf[off + 1] as int) << 8)
+          | ((buf[off + 2] as int) << 16)
+          | ((buf[off + 3] as int) << 24);
+    if (u & 0x80000000) != 0 {
+        return u - 0x100000000;
+    }
+    return u;
+}
+
+fn w32SignExt16(int v) => int {
+    int u = v & 0xFFFF;
+    if (u & 0x8000) != 0 {
+        return u - 0x10000;
+    }
+    return u;
+}
+
+/// Converts UTF-8 string into null-terminated UTF-16LE buffer (caller frees).
+fn w32Utf8ToUtf16(str s) => *u8 {
+    int cap = (s.len + 2) * 2;
+    *u8 out = allocZeroed<u8>(cap);
+    if out == null { return null; }
+    int pos = 0;
+    int w = 0;
+    while pos < s.len {
+        int cp = 0;
+        int next = pos;
+        cp, next = uiDecodeUtf8(s, pos);
+        pos = next;
+        if cp <= 0xFFFF {
+            w32WriteU16(out, w, cp);
+            w += 2;
+        } else if cp <= 0x10FFFF {
+            int adj = cp - 0x10000;
+            w32WriteU16(out, w, 0xD800 + (adj >> 10));
+            w32WriteU16(out, w + 2, 0xDC00 + (adj & 0x3FF));
+            w += 4;
+        }
+    }
+    w32WriteU16(out, w, 0);
+    return out;
+}
+
+fn w32ReadMods(*Win32State st) => int {
+    int mods = 0;
+    if st.fnGetKeyState != null {
+        if (ffiCall1(st.fnGetKeyState, 0x10) & 0x8000) != 0 { mods = mods | MOD_SHIFT; }
+        if (ffiCall1(st.fnGetKeyState, 0x11) & 0x8000) != 0 { mods = mods | MOD_CTRL; }
+        if (ffiCall1(st.fnGetKeyState, 0x12) & 0x8000) != 0 { mods = mods | MOD_ALT; }
+    }
+    return mods;
+}
+
+fn w32MapVk(int vk) => int {
+    if vk == 0x09 { return KEY_TAB; }
+    if vk == 0x0D { return KEY_ENTER; }
+    if vk == 0x20 { return KEY_SPACE; }
+    if vk == 0x08 { return KEY_BACKSPACE; }
+    if vk == 0x2E { return KEY_DELETE; }
+    if vk == 0x25 { return KEY_LEFT; }
+    if vk == 0x27 { return KEY_RIGHT; }
+    if vk == 0x26 { return KEY_UP; }
+    if vk == 0x28 { return KEY_DOWN; }
+    if vk == 0x24 { return KEY_HOME; }
+    if vk == 0x23 { return KEY_END; }
+    if vk == 0x1B { return KEY_ESCAPE; }
+    if vk == 0x21 { return KEY_PAGE_UP; }
+    if vk == 0x22 { return KEY_PAGE_DOWN; }
+    if vk == 65 { return KEY_A; }
+    if vk == 67 { return KEY_C; }
+    if vk == 86 { return KEY_V; }
+    if vk == 88 { return KEY_X; }
+    return KEY_NONE;
+}
+
+fn w32BlitPixels(*Win32State st, int hdc, *u32 pixels, int w, int h) => void {
+    if st == null || hdc == 0 || pixels == null || w <= 0 || h <= 0 { return; }
+    *u8 bmi = allocZeroed<u8>(40);
+    if bmi == null { return; }
+    w32WriteU32(bmi, 0, 40);
+    w32WriteU32(bmi, 4, w);
+    w32WriteU32(bmi, 8, 0 - h); // negative height = top-down DIB
+    w32WriteU16(bmi, 12, 1);
+    w32WriteU16(bmi, 14, 32);
+    w32WriteU32(bmi, 16, 0); // BI_RGB
+
+    *int args = allocArray<int>(12);
+    args[0] = hdc;
+    args[1] = 0;
+    args[2] = 0;
+    args[3] = w;
+    args[4] = h;
+    args[5] = 0;
+    args[6] = 0;
+    args[7] = 0;
+    args[8] = h;
+    args[9] = pixels as int;
+    args[10] = bmi as int;
+    args[11] = 0; // DIB_RGB_COLORS
+    ffi_call_abi(st.fnSetDIBitsToDevice, args, null, 12);
+    free(args as *u8);
+    free(bmi);
+}
+
+fn w32QueryScale(*Win32State st, int hwnd) => float {
+    if st.fnGetDpiForWindow == null || hwnd == 0 {
+        return 1.0;
+    }
+    int dpi = ffiCall1(st.fnGetDpiForWindow, hwnd);
+    if dpi <= 0 { return 1.0; }
+    return (dpi as float) / 96.0;
+}
+
+/// Win32 `WNDPROC` callback using Zynx's `@export("c")` ABI wrapper.
+@export("c") pub fn zxUiWin32WndProc(int hwnd, int msg, int wParam, int lParam) => int {
+    *Win32State st = g_win32_active;
+    if st == null || st.fnDefWindowProcW == null {
+        return 0;
+    }
+    *PlatformWindow win = st.owner;
+    if win == null {
+        return ffiCall4(st.fnDefWindowProcW, hwnd, msg, wParam, lParam);
+    }
+
+    if msg == 0x0014 { // WM_ERASEBKGND
+        return 1;
+    }
+    if msg == 0x0010 { // WM_CLOSE
+        eventQueuePush(&win.events, evCloseRequested());
+        return 0;
+    }
+    if msg == 0x0002 { // WM_DESTROY
+        win.open = false;
+        return 0;
+    }
+    if msg == 0x000F { // WM_PAINT
+        *u8 ps = allocZeroed<u8>(80);
+        int hdc = ffiCall2(st.fnBeginPaint, hwnd, ps as int);
+        if hdc != 0 && st.lastPixels != null && st.lastW > 0 && st.lastH > 0 {
+            w32BlitPixels(st, hdc, st.lastPixels, st.lastW, st.lastH);
+        }
+        ffiCall2(st.fnEndPaint, hwnd, ps as int);
+        free(ps);
+        return 0;
+    }
+    if msg == 0x0005 { // WM_SIZE
+        int pw = lParam & 0xFFFF;
+        int ph = (lParam >> 16) & 0xFFFF;
+        float sc = w32QueryScale(st, hwnd);
+        win.scale = sc;
+        win.width = (pw as float / sc) as int;
+        win.height = (ph as float / sc) as int;
+        if win.width < 1 { win.width = 1; }
+        if win.height < 1 { win.height = 1; }
+        eventQueuePush(&win.events, evResize(win.width, win.height, sc));
+        return 0;
+    }
+    if msg == 0x02E0 { // WM_DPICHANGED
+        int dpiX = wParam & 0xFFFF;
+        if dpiX > 0 {
+            win.scale = (dpiX as float) / 96.0;
+            eventQueuePush(&win.events, evResize(win.width, win.height, win.scale));
+        }
+        return 0;
+    }
+    if msg == 0x0007 { // WM_SETFOCUS
+        eventQueuePush(&win.events, evFocusChanged(true));
+        return 0;
+    }
+    if msg == 0x0008 { // WM_KILLFOCUS
+        eventQueuePush(&win.events, evFocusChanged(false));
+        return 0;
+    }
+    if msg == 0x0200 { // WM_MOUSEMOVE
+        float x = (w32SignExt16(lParam) as float) / win.scale;
+        float y = (w32SignExt16(lParam >> 16) as float) / win.scale;
+        eventQueuePush(&win.events, evPointerMove(x, y));
+        return 0;
+    }
+    if msg == 0x0201 { // WM_LBUTTONDOWN
+        if st.fnSetCapture != null { ffiCall1(st.fnSetCapture, hwnd); }
+        float x = (w32SignExt16(lParam) as float) / win.scale;
+        float y = (w32SignExt16(lParam >> 16) as float) / win.scale;
+        eventQueuePush(&win.events, evPointerDown(x, y, BTN_LEFT));
+        return 0;
+    }
+    if msg == 0x0202 { // WM_LBUTTONUP
+        if st.fnReleaseCapture != null { ffiCall0(st.fnReleaseCapture); }
+        float x = (w32SignExt16(lParam) as float) / win.scale;
+        float y = (w32SignExt16(lParam >> 16) as float) / win.scale;
+        eventQueuePush(&win.events, evPointerUp(x, y, BTN_LEFT));
+        return 0;
+    }
+    if msg == 0x0204 { // WM_RBUTTONDOWN
+        float x = (w32SignExt16(lParam) as float) / win.scale;
+        float y = (w32SignExt16(lParam >> 16) as float) / win.scale;
+        eventQueuePush(&win.events, evPointerDown(x, y, BTN_RIGHT));
+        return 0;
+    }
+    if msg == 0x0205 { // WM_RBUTTONUP
+        float x = (w32SignExt16(lParam) as float) / win.scale;
+        float y = (w32SignExt16(lParam >> 16) as float) / win.scale;
+        eventQueuePush(&win.events, evPointerUp(x, y, BTN_RIGHT));
+        return 0;
+    }
+    if msg == 0x020A { // WM_MOUSEWHEEL
+        int delta = w32SignExt16(wParam >> 16);
+        *u8 pt = allocZeroed<u8>(8);
+        w32WriteU32(pt, 0, w32SignExt16(lParam));
+        w32WriteU32(pt, 4, w32SignExt16(lParam >> 16));
+        if st.fnScreenToClient != null { ffiCall2(st.fnScreenToClient, hwnd, pt as int); }
+        float x = (w32ReadI32(pt, 0) as float) / win.scale;
+        float y = (w32ReadI32(pt, 4) as float) / win.scale;
+        free(pt);
+        eventQueuePush(&win.events, evPointerWheel(x, y, 0.0, (delta as float) / 120.0));
+        return 0;
+    }
+    if msg == 0x02A3 { // WM_MOUSELEAVE
+        eventQueuePush(&win.events, evPointerLeave());
+        return 0;
+    }
+    if msg == 0x0100 { // WM_KEYDOWN
+        int k = w32MapVk(wParam);
+        if k != KEY_NONE {
+            eventQueuePush(&win.events, evKeyDown(k, w32ReadMods(st)));
+        }
+        return 0;
+    }
+    if msg == 0x0101 { // WM_KEYUP
+        int k = w32MapVk(wParam);
+        if k != KEY_NONE {
+            eventQueuePush(&win.events, evKeyUp(k, w32ReadMods(st)));
+        }
+        return 0;
+    }
+    if msg == 0x0102 { // WM_CHAR
+        int ch = wParam & 0xFFFF;
+        if ch >= 0xD800 && ch <= 0xDBFF {
+            st.highSurrogate = ch;
+            return 0;
+        }
+        int cp = ch;
+        if ch >= 0xDC00 && ch <= 0xDFFF && st.highSurrogate != 0 {
+            cp = 0x10000 + ((st.highSurrogate - 0xD800) << 10) + (ch - 0xDC00);
+            st.highSurrogate = 0;
+        } else {
+            st.highSurrogate = 0;
+        }
+        if cp >= 32 && cp != 127 {
+            eventQueuePush(&win.events, evTextInput(cp));
+        }
+        return 0;
+    }
+    return ffiCall4(st.fnDefWindowProcW, hwnd, msg, wParam, lParam);
+}
+
+fn w32Poll(*PlatformWindow w, int timeoutMs) => void {
+    *Win32State st = w.nativeState as *Win32State;
+    if st == null { return; }
+    if timeoutMs > 0 && st.fnMsgWaitForMultipleObjects != null {
+        ffiCall5(st.fnMsgWaitForMultipleObjects, 0, 0, 0, timeoutMs, 0x04FF);
+    }
+    *u8 msgBuf = allocZeroed<u8>(48);
+    if msgBuf == null { return; }
+    int limit = 128;
+    while limit > 0 {
+        int got = ffiCall5(st.fnPeekMessageW, msgBuf as int, 0, 0, 0, 1); // PM_REMOVE = 1
+        if got == 0 { break; }
+        ffiCall1(st.fnTranslateMessage, msgBuf as int);
+        ffiCall1(st.fnDispatchMessageW, msgBuf as int);
+        limit -= 1;
+    }
+    free(msgBuf);
+}
+
+fn w32Present(*PlatformWindow w, *Surface s) => void {
+    *Win32State st = w.nativeState as *Win32State;
+    if st == null || st.hwnd == 0 || s == null || s.pixels == null { return; }
+    st.lastPixels = s.pixels;
+    st.lastW = s.width;
+    st.lastH = s.height;
+    int hdc = ffiCall1(st.fnGetDC, st.hwnd);
+    if hdc != 0 {
+        w32BlitPixels(st, hdc, s.pixels, s.width, s.height);
+        ffiCall2(st.fnReleaseDC, st.hwnd, hdc);
+    }
+    surfaceClearDirty(s);
+}
+
+fn w32SetTitle(*PlatformWindow w, str title) => void {
+    *Win32State st = w.nativeState as *Win32State;
+    if st == null || st.hwnd == 0 || st.fnSetWindowTextW == null { return; }
+    *u8 wtitle = w32Utf8ToUtf16(title);
+    if wtitle != null {
+        ffiCall2(st.fnSetWindowTextW, st.hwnd, wtitle as int);
+        free(wtitle);
+    }
+}
+
+fn w32SetImeRect(*PlatformWindow w, Rect r) => void {
+    *Win32State st = w.nativeState as *Win32State;
+    if st == null || st.hwnd == 0 || st.fnImmGetContext == null || st.fnImmSetCompositionWindow == null {
+        return;
+    }
+    int himc = ffiCall1(st.fnImmGetContext, st.hwnd);
+    if himc == 0 { return; }
+    *u8 cf = allocZeroed<u8>(32); // COMPOSITIONFORM
+    w32WriteU32(cf, 0, 0x0002); // CFS_POINT
+    w32WriteU32(cf, 4, (r.x * w.scale) as int);
+    w32WriteU32(cf, 8, (r.y * w.scale) as int);
+    ffiCall2(st.fnImmSetCompositionWindow, himc, cf as int);
+    free(cf);
+    if st.fnImmReleaseContext != null {
+        ffiCall2(st.fnImmReleaseContext, st.hwnd, himc);
+    }
+}
+
+fn w32Close(*PlatformWindow w) => void {
+    *Win32State st = w.nativeState as *Win32State;
+    if st == null { return; }
+    if st.hwnd != 0 && st.fnDestroyWindow != null {
+        ffiCall1(st.fnDestroyWindow, st.hwnd);
+        st.hwnd = 0;
+    }
+    if g_win32_active == st {
+        g_win32_active = null;
+    }
+    free(st as *u8);
+    w.nativeState = null;
+}
+
+pub fn win32OpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
+    if os_id() != OS_WINDOWS {
+        return Result::Err(UiError::PlatformUnavailable("win32 backend requires Windows x64"));
+    }
+    *Win32State st = allocZeroed<Win32State>(1);
+    if st == null {
+        return Result::Err(UiError::OutOfMemory);
+    }
+    st.user32 = openLib("user32.dll");
+    st.gdi32 = openLib("gdi32.dll");
+    st.kernel32 = openLib("kernel32.dll");
+    st.imm32 = openLib("imm32.dll");
+    if st.user32 == null || st.gdi32 == null || st.kernel32 == null {
+        free(st as *u8);
+        return Result::Err(UiError::WindowCreateFailed("failed to load user32/gdi32/kernel32"));
+    }
+
+    st.fnGetModuleHandleW = loadSym(st.kernel32, "GetModuleHandleW");
+    st.fnRegisterClassExW = loadSym(st.user32, "RegisterClassExW");
+    st.fnCreateWindowExW = loadSym(st.user32, "CreateWindowExW");
+    st.fnDestroyWindow = loadSym(st.user32, "DestroyWindow");
+    st.fnShowWindow = loadSym(st.user32, "ShowWindow");
+    st.fnUpdateWindow = loadSym(st.user32, "UpdateWindow");
+    st.fnDefWindowProcW = loadSym(st.user32, "DefWindowProcW");
+    st.fnPeekMessageW = loadSym(st.user32, "PeekMessageW");
+    st.fnTranslateMessage = loadSym(st.user32, "TranslateMessage");
+    st.fnDispatchMessageW = loadSym(st.user32, "DispatchMessageW");
+    st.fnMsgWaitForMultipleObjects = loadSym(st.user32, "MsgWaitForMultipleObjects");
+    st.fnLoadCursorW = loadSym(st.user32, "LoadCursorW");
+    st.fnGetClientRect = loadSym(st.user32, "GetClientRect");
+    st.fnAdjustWindowRectEx = loadSym(st.user32, "AdjustWindowRectEx");
+    st.fnSetWindowTextW = loadSym(st.user32, "SetWindowTextW");
+    st.fnBeginPaint = loadSym(st.user32, "BeginPaint");
+    st.fnEndPaint = loadSym(st.user32, "EndPaint");
+    st.fnGetDC = loadSym(st.user32, "GetDC");
+    st.fnReleaseDC = loadSym(st.user32, "ReleaseDC");
+    st.fnSetDIBitsToDevice = loadSym(st.gdi32, "SetDIBitsToDevice");
+    st.fnSetCapture = loadSym(st.user32, "SetCapture");
+    st.fnReleaseCapture = loadSym(st.user32, "ReleaseCapture");
+    st.fnScreenToClient = loadSym(st.user32, "ScreenToClient");
+    st.fnGetKeyState = loadSym(st.user32, "GetKeyState");
+    st.fnGetDpiForWindow = loadSym(st.user32, "GetDpiForWindow");
+    st.fnSetProcessDpiAwarenessContext = loadSym(st.user32, "SetProcessDpiAwarenessContext");
+    st.fnInvalidateRect = loadSym(st.user32, "InvalidateRect");
+    if st.imm32 != null {
+        st.fnImmGetContext = loadSym(st.imm32, "ImmGetContext");
+        st.fnImmReleaseContext = loadSym(st.imm32, "ImmReleaseContext");
+        st.fnImmSetCompositionWindow = loadSym(st.imm32, "ImmSetCompositionWindow");
+    }
+
+    if st.fnGetModuleHandleW == null || st.fnRegisterClassExW == null || st.fnCreateWindowExW == null
+        || st.fnDefWindowProcW == null || st.fnSetDIBitsToDevice == null {
+        free(st as *u8);
+        return Result::Err(UiError::WindowCreateFailed("missing required Win32 symbols"));
+    }
+
+    if st.fnSetProcessDpiAwarenessContext != null {
+        ffiCall1(st.fnSetProcessDpiAwarenessContext, -4); // PER_MONITOR_AWARE_V2
+    }
+
+    int hinst = ffiCall1(st.fnGetModuleHandleW, 0);
+    *u8 classNameW = w32Utf8ToUtf16("ZynxUiWindowClass");
+    *u8 titleW = w32Utf8ToUtf16(cfg.title);
+    int hcursor = if st.fnLoadCursorW != null { ffiCall2(st.fnLoadCursorW, 0, 32512) } else { 0 };
+
+    *u8 wc = allocZeroed<u8>(80);
+    w32WriteU32(wc, 0, 80); // cbSize
+    w32WriteU32(wc, 4, 3);  // CS_HREDRAW | CS_VREDRAW
+    fn(int, int, int, int) => int procFn = zxUiWin32WndProc;
+    w32WriteI64(wc, 8, procFn as int);
+    w32WriteI64(wc, 24, hinst);
+    w32WriteI64(wc, 40, hcursor);
+    w32WriteI64(wc, 64, classNameW as int);
+
+    *PlatformWindow win = allocZeroed<PlatformWindow>(1);
+    *win = PlatformWindow {
+        kind: BACKEND_WIN32,
+        width: cfg.width,
+        height: cfg.height,
+        scale: 1.0,
+        open: true,
+        events: eventQueueNew(),
+        nativeState: st as *u8,
+        closeFn: w32Close,
+        presentFn: w32Present,
+        pollFn: w32Poll,
+        setTitleFn: w32SetTitle,
+        setImeRectFn: w32SetImeRect,
+    };
+    st.owner = win;
+    g_win32_active = st;
+
+    ffiCall1(st.fnRegisterClassExW, wc as int);
+    free(wc);
+
+    int style = if cfg.resizable { 0x00CF0000 } else { 0x00CA0000 }; // WS_OVERLAPPEDWINDOW vs non-resizable
+    *u8 rc = allocZeroed<u8>(16);
+    w32WriteU32(rc, 0, 0);
+    w32WriteU32(rc, 4, 0);
+    w32WriteU32(rc, 8, cfg.width);
+    w32WriteU32(rc, 12, cfg.height);
+    if st.fnAdjustWindowRectEx != null {
+        ffiCall4(st.fnAdjustWindowRectEx, rc as int, style, 0, 0);
+    }
+    int winW = w32ReadI32(rc, 8) - w32ReadI32(rc, 0);
+    int winH = w32ReadI32(rc, 12) - w32ReadI32(rc, 4);
+    free(rc);
+
+    *int args = allocArray<int>(12);
+    args[0] = 0; // dwExStyle
+    args[1] = classNameW as int;
+    args[2] = titleW as int;
+    args[3] = style;
+    args[4] = -2147483648; // CW_USEDEFAULT
+    args[5] = -2147483648;
+    args[6] = winW;
+    args[7] = winH;
+    args[8] = 0; // hWndParent
+    args[9] = 0; // hMenu
+    args[10] = hinst;
+    args[11] = 0; // lpParam
+    int hwnd = ffi_call_abi(st.fnCreateWindowExW, args, null, 12);
+    free(args as *u8);
+    free(classNameW);
+    free(titleW);
+
+    if hwnd == 0 {
+        g_win32_active = null;
+        eventQueueFree(&win.events);
+        free(win as *u8);
+        free(st as *u8);
+        return Result::Err(UiError::WindowCreateFailed("CreateWindowExW returned NULL"));
+    }
+
+    st.hwnd = hwnd;
+    win.scale = w32QueryScale(st, hwnd);
+    if st.fnShowWindow != null { ffiCall2(st.fnShowWindow, hwnd, 5); } // SW_SHOW
+    if st.fnUpdateWindow != null { ffiCall1(st.fnUpdateWindow, hwnd); }
+    return Result::Ok(win);
+}

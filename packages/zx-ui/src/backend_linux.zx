@@ -1,0 +1,664 @@
+//! Linux x64 static ELF64 pure-Zynx window backend (`linux_syscall6`, zero `dlopen`, zero C libs).
+//! Connects directly over `AF_UNIX` to:
+//! 1. Wayland compositor (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`) using `wl_shm` shared memory (`memfd_create`);
+//! 2. X11 fallback (`/tmp/.X11-unix/X<n>`) using raw X11 wire protocol + `PutImage` (`ZPixmap`).
+//!
+//! Runtime note: live Linux desktop verification is pending on a Linux x64 Wayland/X11 host;
+//! this module is cross-compiled and format-verified on Windows as part of the package build.
+
+import "std/mem";
+import "std/os";
+import "std/result";
+import "./core";
+import "./raster";
+import "./platform";
+
+// Linux x86-64 syscall numbers
+val int LIN_SYS_READ = 0;
+val int LIN_SYS_WRITE = 1;
+val int LIN_SYS_CLOSE = 3;
+val int LIN_SYS_POLL = 7;
+val int LIN_SYS_MMAP = 9;
+val int LIN_SYS_MUNMAP = 11;
+val int LIN_SYS_SOCKET = 41;
+val int LIN_SYS_CONNECT = 42;
+val int LIN_SYS_SENDMSG = 46;
+val int LIN_SYS_FTRUNCATE = 77;
+val int LIN_SYS_MEMFD_CREATE = 319;
+
+val int LIN_AF_UNIX = 1;
+val int LIN_SOCK_STREAM = 1;
+val int LIN_PROT_READ_WRITE = 3;
+val int LIN_MAP_SHARED = 1;
+val int LIN_SOL_SOCKET = 1;
+val int LIN_SCM_RIGHTS = 1;
+val int LIN_POLLIN = 1;
+
+struct LinuxState {
+    int mode; // BACKEND_WAYLAND or BACKEND_X11
+    int sockFd;
+    int shmFd;
+    *u8 shmMap;
+    int shmSize;
+    int nextId;
+
+    // Wayland object IDs
+    int wlRegistry;
+    int wlCompositor;
+    int wlShm;
+    int xdgWmBase;
+    int wlSeat;
+    int wlSurface;
+    int xdgSurface;
+    int xdgToplevel;
+    int wlPool;
+    int wlBuffer;
+    int wlPointer;
+    int wlKeyboard;
+    bool configured;
+
+    // X11 IDs
+    int xResBase;
+    int xRootWin;
+    int xRootVisual;
+    int xWin;
+    int xGc;
+    int xRootDepth;
+
+    int curW;
+    int curH;
+    *PlatformWindow owner;
+}
+
+fn linWriteU32(*u8 b, int off, int v) => void {
+    b[off] = (v & 255) as u8;
+    b[off + 1] = ((v >> 8) & 255) as u8;
+    b[off + 2] = ((v >> 16) & 255) as u8;
+    b[off + 3] = ((v >> 24) & 255) as u8;
+}
+
+fn linWriteU16(*u8 b, int off, int v) => void {
+    b[off] = (v & 255) as u8;
+    b[off + 1] = ((v >> 8) & 255) as u8;
+}
+
+fn linReadU32(*u8 b, int off) => int {
+    return (b[off] as int)
+         | ((b[off + 1] as int) << 8)
+         | ((b[off + 2] as int) << 16)
+         | ((b[off + 3] as int) << 24);
+}
+
+fn linConnectUnix(str path) => int {
+    if path.len == 0 || path.len >= 107 { return -1; }
+    int fd = linux_syscall6(LIN_SYS_SOCKET, LIN_AF_UNIX, LIN_SOCK_STREAM, 0, 0, 0, 0);
+    if fd < 0 { return -1; }
+    *u8 addr = allocZeroed<u8>(110);
+    linWriteU16(addr, 0, LIN_AF_UNIX);
+    copy_bytes(&addr[2], path.ptr, path.len);
+    addr[2 + path.len] = 0;
+    int rc = linux_syscall6(LIN_SYS_CONNECT, fd, addr as int, 2 + path.len + 1, 0, 0, 0);
+    free(addr);
+    if rc < 0 {
+        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        return -1;
+    }
+    return fd;
+}
+
+fn linSendAll(int fd, *u8 data, int len) => bool {
+    int sent = 0;
+    while sent < len {
+        int n = linux_syscall6(LIN_SYS_WRITE, fd, (&data[sent]) as int, len - sent, 0, 0, 0);
+        if n <= 0 { return false; }
+        sent += n;
+    }
+    return true;
+}
+
+// Wayland wire message encoder helpers
+fn wlPad4(int n) => int => (n + 3) & (~3);
+
+fn wlSendMsg(int fd, int objId, int opcode, *u8 payload, int payLen) => bool {
+    int total = 8 + payLen;
+    *u8 pkt = allocZeroed<u8>(total);
+    linWriteU32(pkt, 0, objId);
+    linWriteU32(pkt, 4, (total << 16) | (opcode & 0xFFFF));
+    if payLen > 0 && payload != null {
+        copy_bytes(&pkt[8], payload, payLen);
+    }
+    bool ok = linSendAll(fd, pkt, total);
+    free(pkt);
+    return ok;
+}
+
+fn wlSendMsgWithFd(int fd, int objId, int opcode, *u8 payload, int payLen, int passFd) => bool {
+    int total = 8 + payLen;
+    *u8 pkt = allocZeroed<u8>(total);
+    linWriteU32(pkt, 0, objId);
+    linWriteU32(pkt, 4, (total << 16) | (opcode & 0xFFFF));
+    if payLen > 0 && payload != null {
+        copy_bytes(&pkt[8], payload, payLen);
+    }
+    // struct iovec (16B), cmsg buffer (24B: len=20, level=SOL_SOCKET, type=SCM_RIGHTS, fd), struct msghdr (56B)
+    *u8 iov = allocZeroed<u8>(16);
+    linWriteU32(iov, 0, (pkt as int) & 0xFFFFFFFF);
+    linWriteU32(iov, 4, ((pkt as int) >> 32) & 0xFFFFFFFF);
+    linWriteU32(iov, 8, total);
+
+    *u8 cmsg = allocZeroed<u8>(24);
+    linWriteU32(cmsg, 0, 20);
+    linWriteU32(cmsg, 8, LIN_SOL_SOCKET);
+    linWriteU32(cmsg, 12, LIN_SCM_RIGHTS);
+    linWriteU32(cmsg, 16, passFd);
+
+    *u8 hdr = allocZeroed<u8>(56);
+    linWriteU32(hdr, 16, (iov as int) & 0xFFFFFFFF);
+    linWriteU32(hdr, 20, ((iov as int) >> 32) & 0xFFFFFFFF);
+    linWriteU32(hdr, 24, 1); // msg_iovlen
+    linWriteU32(hdr, 32, (cmsg as int) & 0xFFFFFFFF);
+    linWriteU32(hdr, 36, ((cmsg as int) >> 32) & 0xFFFFFFFF);
+    linWriteU32(hdr, 40, 24); // msg_controllen
+
+    int rc = linux_syscall6(LIN_SYS_SENDMSG, fd, hdr as int, 0, 0, 0, 0);
+    free(hdr);
+    free(cmsg);
+    free(iov);
+    free(pkt);
+    return rc == total;
+}
+
+fn wlAllocId(*LinuxState st) => int {
+    int id = st.nextId;
+    st.nextId += 1;
+    return id;
+}
+
+fn wlBindRegistry(*LinuxState st, int name, str iface, int version) => int {
+    int id = wlAllocId(st);
+    int slen = iface.len + 1;
+    int padded = wlPad4(slen);
+    int plen = 4 + 4 + padded + 4 + 4;
+    *u8 pay = allocZeroed<u8>(plen);
+    linWriteU32(pay, 0, name);
+    linWriteU32(pay, 4, slen);
+    copy_bytes(&pay[8], iface.ptr, iface.len);
+    linWriteU32(pay, 8 + padded, version);
+    linWriteU32(pay, 12 + padded, id);
+    wlSendMsg(st.sockFd, st.wlRegistry, 0, pay, plen);
+    free(pay);
+    return id;
+}
+
+fn wlCreateShmBuffer(*LinuxState st, int w, int h) => bool {
+    int bytes = w * h * 4;
+    if bytes <= 0 { return false; }
+    if st.shmMap != null && st.shmSize > 0 {
+        linux_syscall6(LIN_SYS_MUNMAP, st.shmMap as int, st.shmSize, 0, 0, 0, 0);
+        st.shmMap = null;
+        st.shmSize = 0;
+    }
+    if st.shmFd >= 0 {
+        linux_syscall6(LIN_SYS_CLOSE, st.shmFd, 0, 0, 0, 0, 0);
+        st.shmFd = -1;
+    }
+    str mname = "zx-ui-shm";
+    int mfd = linux_syscall6(LIN_SYS_MEMFD_CREATE, mname.ptr as int, 0, 0, 0, 0, 0);
+    if mfd < 0 { return false; }
+    if linux_syscall6(LIN_SYS_FTRUNCATE, mfd, bytes, 0, 0, 0, 0) < 0 {
+        linux_syscall6(LIN_SYS_CLOSE, mfd, 0, 0, 0, 0, 0);
+        return false;
+    }
+    int mapAddr = linux_syscall6(LIN_SYS_MMAP, 0, bytes, LIN_PROT_READ_WRITE, LIN_MAP_SHARED, mfd, 0);
+    if mapAddr < 0 && mapAddr >= -4095 {
+        linux_syscall6(LIN_SYS_CLOSE, mfd, 0, 0, 0, 0, 0);
+        return false;
+    }
+    st.shmFd = mfd;
+    st.shmMap = mapAddr as *u8;
+    st.shmSize = bytes;
+
+    st.wlPool = wlAllocId(st);
+    *u8 poolPay = allocZeroed<u8>(8);
+    linWriteU32(poolPay, 0, st.wlPool);
+    linWriteU32(poolPay, 4, bytes);
+    bool okPool = wlSendMsgWithFd(st.sockFd, st.wlShm, 0, poolPay, 8, mfd);
+    free(poolPay);
+    if !okPool { return false; }
+
+    st.wlBuffer = wlAllocId(st);
+    *u8 bufPay = allocZeroed<u8>(24);
+    linWriteU32(bufPay, 0, st.wlBuffer);
+    linWriteU32(bufPay, 4, 0); // offset
+    linWriteU32(bufPay, 8, w);
+    linWriteU32(bufPay, 12, h);
+    linWriteU32(bufPay, 16, w * 4);
+    linWriteU32(bufPay, 20, 0); // WL_SHM_FORMAT_ARGB8888
+    bool okBuf = wlSendMsg(st.sockFd, st.wlPool, 0, bufPay, 24);
+    free(bufPay);
+    st.curW = w;
+    st.curH = h;
+    return okBuf;
+}
+
+fn wlProcessPacket(*LinuxState st, int objId, int opcode, *u8 pay, int payLen) => void {
+    *PlatformWindow win = st.owner;
+    if objId == st.wlRegistry && opcode == 0 && payLen >= 12 {
+        // wl_registry.global(name, interface_str, version)
+        int name = linReadU32(pay, 0);
+        int slen = linReadU32(pay, 4);
+        if slen > 1 && 8 + slen <= payLen {
+            str iface = str_from_parts(&pay[8], slen - 1);
+            if iface == "wl_compositor" && st.wlCompositor == 0 {
+                st.wlCompositor = wlBindRegistry(st, name, iface, 4);
+            } else if iface == "wl_shm" && st.wlShm == 0 {
+                st.wlShm = wlBindRegistry(st, name, iface, 1);
+            } else if iface == "xdg_wm_base" && st.xdgWmBase == 0 {
+                st.xdgWmBase = wlBindRegistry(st, name, iface, 1);
+            } else if iface == "wl_seat" && st.wlSeat == 0 {
+                st.wlSeat = wlBindRegistry(st, name, iface, 5);
+            }
+        }
+    } else if objId == st.xdgWmBase && opcode == 0 && payLen >= 4 {
+        // xdg_wm_base.ping(serial) -> pong(serial)
+        wlSendMsg(st.sockFd, st.xdgWmBase, 3, pay, 4);
+    } else if objId == st.xdgSurface && opcode == 0 && payLen >= 4 {
+        // xdg_surface.configure(serial) -> ack_configure(serial)
+        wlSendMsg(st.sockFd, st.xdgSurface, 4, pay, 4);
+        st.configured = true;
+    } else if objId == st.xdgToplevel && opcode == 0 && payLen >= 8 {
+        int nw = linReadU32(pay, 0);
+        int nh = linReadU32(pay, 4);
+        if nw > 0 && nh > 0 && win != null && (nw != win.width || nh != win.height) {
+            win.width = nw;
+            win.height = nh;
+            eventQueuePush(&win.events, evResize(nw, nh, win.scale));
+        }
+    } else if objId == st.xdgToplevel && opcode == 1 && win != null {
+        // xdg_toplevel.close
+        eventQueuePush(&win.events, evCloseRequested());
+    } else if objId == st.wlPointer && win != null {
+        if opcode == 0 && payLen >= 20 { // enter
+            float px = (linReadU32(pay, 12) as float) / 256.0;
+            float py = (linReadU32(pay, 16) as float) / 256.0;
+            eventQueuePush(&win.events, evPointerMove(px, py));
+        } else if opcode == 1 { // leave
+            eventQueuePush(&win.events, evPointerLeave());
+        } else if opcode == 2 && payLen >= 12 { // motion
+            float px = (linReadU32(pay, 4) as float) / 256.0;
+            float py = (linReadU32(pay, 8) as float) / 256.0;
+            eventQueuePush(&win.events, evPointerMove(px, py));
+        } else if opcode == 3 && payLen >= 16 { // button
+            int btn = linReadU32(pay, 8);
+            int state = linReadU32(pay, 12);
+            int mapped = if btn == 272 { BTN_LEFT } else if btn == 273 { BTN_RIGHT } else { BTN_MIDDLE };
+            if state != 0 {
+                eventQueuePush(&win.events, evPointerDown(0.0, 0.0, mapped));
+            } else {
+                eventQueuePush(&win.events, evPointerUp(0.0, 0.0, mapped));
+            }
+        }
+    } else if objId == st.wlKeyboard && opcode == 3 && payLen >= 16 && win != null {
+        // wl_keyboard.key(serial, time, evdev_key, state)
+        int key = linReadU32(pay, 8);
+        int state = linReadU32(pay, 12);
+        int mapped = KEY_NONE;
+        if key == 15 { mapped = KEY_TAB; }
+        else if key == 28 { mapped = KEY_ENTER; }
+        else if key == 57 { mapped = KEY_SPACE; }
+        else if key == 14 { mapped = KEY_BACKSPACE; }
+        else if key == 111 { mapped = KEY_DELETE; }
+        else if key == 105 { mapped = KEY_LEFT; }
+        else if key == 106 { mapped = KEY_RIGHT; }
+        else if key == 103 { mapped = KEY_UP; }
+        else if key == 108 { mapped = KEY_DOWN; }
+        else if key == 1 { mapped = KEY_ESCAPE; }
+        if mapped != KEY_NONE {
+            if state != 0 { eventQueuePush(&win.events, evKeyDown(mapped, 0)); }
+            else { eventQueuePush(&win.events, evKeyUp(mapped, 0)); }
+        }
+    }
+}
+
+fn linPoll(*PlatformWindow w, int timeoutMs) => void {
+    *LinuxState st = w.nativeState as *LinuxState;
+    if st == null || st.sockFd < 0 { return; }
+    *u8 pfd = allocZeroed<u8>(8);
+    linWriteU32(pfd, 0, st.sockFd);
+    linWriteU16(pfd, 4, LIN_POLLIN);
+    int ready = linux_syscall6(LIN_SYS_POLL, pfd as int, 1, timeoutMs, 0, 0, 0);
+    free(pfd);
+    if ready <= 0 { return; }
+
+    *u8 buf = alloc(4096);
+    int n = linux_syscall6(LIN_SYS_READ, st.sockFd, buf as int, 4096, 0, 0, 0);
+    if n <= 0 {
+        free(buf);
+        w.open = false;
+        return;
+    }
+    if st.mode == BACKEND_WAYLAND {
+        int off = 0;
+        while off + 8 <= n {
+            int oid = linReadU32(buf, off);
+            int word = linReadU32(buf, off + 4);
+            int size = (word >> 16) & 0xFFFF;
+            int op = word & 0xFFFF;
+            if size < 8 || off + size > n { break; }
+            wlProcessPacket(st, oid, op, &buf[off + 8], size - 8);
+            off += size;
+        }
+    } else if st.mode == BACKEND_X11 {
+        int off = 0;
+        while off + 32 <= n {
+            int evType = (buf[off] as int) & 0x7F;
+            if evType == 6 { // MotionNotify
+                int x = (buf[off + 24] as int) | ((buf[off + 25] as int) << 8);
+                int y = (buf[off + 26] as int) | ((buf[off + 27] as int) << 8);
+                eventQueuePush(&w.events, evPointerMove(x as float, y as float));
+            } else if evType == 4 || evType == 5 { // ButtonPress / Release
+                int x = (buf[off + 24] as int) | ((buf[off + 25] as int) << 8);
+                int y = (buf[off + 26] as int) | ((buf[off + 27] as int) << 8);
+                if evType == 4 { eventQueuePush(&w.events, evPointerDown(x as float, y as float, BTN_LEFT)); }
+                else { eventQueuePush(&w.events, evPointerUp(x as float, y as float, BTN_LEFT)); }
+            } else if evType == 22 { // ConfigureNotify
+                int nw = (buf[off + 20] as int) | ((buf[off + 21] as int) << 8);
+                int nh = (buf[off + 22] as int) | ((buf[off + 23] as int) << 8);
+                if nw > 0 && nh > 0 && (nw != w.width || nh != w.height) {
+                    w.width = nw;
+                    w.height = nh;
+                    eventQueuePush(&w.events, evResize(nw, nh, w.scale));
+                }
+            }
+            off += 32;
+        }
+    }
+    free(buf);
+}
+
+fn linPresent(*PlatformWindow w, *Surface s) => void {
+    *LinuxState st = w.nativeState as *LinuxState;
+    if st == null || s == null || s.pixels == null || s.width <= 0 || s.height <= 0 { return; }
+    if st.mode == BACKEND_WAYLAND {
+        if st.wlBuffer == 0 || s.width != st.curW || s.height != st.curH {
+            if !wlCreateShmBuffer(st, s.width, s.height) { return; }
+        }
+        int bytes = s.width * s.height * 4;
+        if st.shmMap != null && bytes <= st.shmSize {
+            copy_bytes(st.shmMap, s.pixels as *u8, bytes);
+            *u8 att = allocZeroed<u8>(12);
+            linWriteU32(att, 0, st.wlBuffer);
+            wlSendMsg(st.sockFd, st.wlSurface, 1, att, 12); // attach
+            free(att);
+            *u8 dmg = allocZeroed<u8>(16);
+            linWriteU32(dmg, 8, s.width);
+            linWriteU32(dmg, 12, s.height);
+            wlSendMsg(st.sockFd, st.wlSurface, 9, dmg, 16); // damage_buffer
+            free(dmg);
+            wlSendMsg(st.sockFd, st.wlSurface, 6, null, 0); // commit
+        }
+    } else if st.mode == BACKEND_X11 {
+        // Chunked X11 PutImage (opcode 72, ZPixmap=2) keeping each request well below 64 KiB.
+        int maxRows = 65536 / (s.width * 4);
+        if maxRows < 1 { maxRows = 1; }
+        int y = 0;
+        while y < s.height {
+            int rows = if y + maxRows <= s.height { maxRows } else { s.height - y };
+            int dataBytes = rows * s.width * 4;
+            int totalBytes = 24 + dataBytes;
+            *u8 req = allocZeroed<u8>(totalBytes);
+            req[0] = 72; // PutImage
+            req[1] = 2;  // ZPixmap
+            linWriteU16(req, 2, totalBytes / 4);
+            linWriteU32(req, 4, st.xWin);
+            linWriteU32(req, 8, st.xGc);
+            linWriteU16(req, 12, s.width);
+            linWriteU16(req, 14, rows);
+            linWriteU16(req, 16, 0);
+            linWriteU16(req, 18, y);
+            req[20] = 0; // left-pad
+            req[21] = st.xRootDepth as u8;
+            copy_bytes(&req[24], (&s.pixels[y * s.width]) as *u8, dataBytes);
+            linSendAll(st.sockFd, req, totalBytes);
+            free(req);
+            y += rows;
+        }
+    }
+    surfaceClearDirty(s);
+}
+
+fn linSetTitle(*PlatformWindow w, str title) => void {
+    *LinuxState st = w.nativeState as *LinuxState;
+    if st == null || st.mode != BACKEND_WAYLAND || st.xdgToplevel == 0 { return; }
+    int slen = title.len + 1;
+    int padded = wlPad4(slen);
+    *u8 pay = allocZeroed<u8>(4 + padded);
+    linWriteU32(pay, 0, slen);
+    copy_bytes(&pay[4], title.ptr, title.len);
+    wlSendMsg(st.sockFd, st.xdgToplevel, 2, pay, 4 + padded); // set_title
+    free(pay);
+}
+
+fn linClose(*PlatformWindow w) => void {
+    *LinuxState st = w.nativeState as *LinuxState;
+    if st == null { return; }
+    if st.shmMap != null && st.shmSize > 0 {
+        linux_syscall6(LIN_SYS_MUNMAP, st.shmMap as int, st.shmSize, 0, 0, 0, 0);
+    }
+    if st.shmFd >= 0 { linux_syscall6(LIN_SYS_CLOSE, st.shmFd, 0, 0, 0, 0, 0); }
+    if st.sockFd >= 0 { linux_syscall6(LIN_SYS_CLOSE, st.sockFd, 0, 0, 0, 0, 0); }
+    free(st as *u8);
+    w.nativeState = null;
+}
+
+fn linJoinPath(str a, str b) => str {
+    if a.len == 0 { return b; }
+    *u8 buf = allocZeroed<u8>(a.len + b.len + 2);
+    copy_bytes(buf, a.ptr, a.len);
+    int w = a.len;
+    if a[a.len - 1] != 47 {
+        buf[w] = 47;
+        w += 1;
+    }
+    copy_bytes(&buf[w], b.ptr, b.len);
+    w += b.len;
+    return str_from_parts(buf, w);
+}
+
+fn linOpenWayland(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
+    str xdgDir = env_get("XDG_RUNTIME_DIR");
+    str disp = env_get("WAYLAND_DISPLAY");
+    if xdgDir.len == 0 || disp.len == 0 {
+        return Result::Err(UiError::PlatformUnavailable("WAYLAND_DISPLAY or XDG_RUNTIME_DIR not set"));
+    }
+    str sockPath = linJoinPath(xdgDir, disp);
+    int fd = linConnectUnix(sockPath);
+    str_free(sockPath);
+    if fd < 0 {
+        return Result::Err(UiError::PlatformUnavailable("failed to connect to Wayland socket"));
+    }
+
+    *LinuxState st = allocZeroed<LinuxState>(1);
+    st.mode = BACKEND_WAYLAND;
+    st.sockFd = fd;
+    st.shmFd = -1;
+    st.nextId = 2;
+
+    *PlatformWindow win = allocZeroed<PlatformWindow>(1);
+    *win = PlatformWindow {
+        kind: BACKEND_WAYLAND,
+        width: cfg.width,
+        height: cfg.height,
+        scale: 1.0,
+        open: true,
+        events: eventQueueNew(),
+        nativeState: st as *u8,
+        closeFn: linClose,
+        presentFn: linPresent,
+        pollFn: linPoll,
+        setTitleFn: linSetTitle,
+        setImeRectFn: null,
+    };
+    st.owner = win;
+
+    st.wlRegistry = wlAllocId(st);
+    *u8 regPay = allocZeroed<u8>(4);
+    linWriteU32(regPay, 0, st.wlRegistry);
+    wlSendMsg(fd, 1, 1, regPay, 4); // wl_display.get_registry
+    free(regPay);
+
+    int rounds = 0;
+    while rounds < 8 && (st.wlCompositor == 0 || st.wlShm == 0 || st.xdgWmBase == 0) {
+        linPoll(win, 200);
+        rounds += 1;
+    }
+    if st.wlCompositor == 0 || st.wlShm == 0 || st.xdgWmBase == 0 {
+        platformWindowClose(win);
+        free(win as *u8);
+        return Result::Err(UiError::WindowCreateFailed("missing Wayland compositor/shm/xdg_wm_base globals"));
+    }
+
+    st.wlSurface = wlAllocId(st);
+    *u8 sfPay = allocZeroed<u8>(4);
+    linWriteU32(sfPay, 0, st.wlSurface);
+    wlSendMsg(fd, st.wlCompositor, 0, sfPay, 4); // create_surface
+    free(sfPay);
+
+    st.xdgSurface = wlAllocId(st);
+    *u8 xsPay = allocZeroed<u8>(8);
+    linWriteU32(xsPay, 0, st.xdgSurface);
+    linWriteU32(xsPay, 4, st.wlSurface);
+    wlSendMsg(fd, st.xdgWmBase, 2, xsPay, 8); // get_xdg_surface
+    free(xsPay);
+
+    st.xdgToplevel = wlAllocId(st);
+    *u8 xtPay = allocZeroed<u8>(4);
+    linWriteU32(xtPay, 0, st.xdgToplevel);
+    wlSendMsg(fd, st.xdgSurface, 1, xtPay, 4); // get_toplevel
+    free(xtPay);
+
+    linSetTitle(win, cfg.title);
+    wlSendMsg(fd, st.wlSurface, 6, null, 0); // initial empty commit to trigger configure
+    wlCreateShmBuffer(st, cfg.width, cfg.height);
+    return Result::Ok(win);
+}
+
+fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
+    str disp = env_get("DISPLAY");
+    if disp.len < 2 || disp[0] != 58 {
+        return Result::Err(UiError::PlatformUnavailable("DISPLAY not set for X11 fallback"));
+    }
+    str num = str_from_parts(&disp.ptr[1], disp.len - 1);
+    int dot = 0;
+    while dot < num.len && num[dot] != 46 { dot += 1; }
+    str dnum = str_from_parts(num.ptr, dot);
+    *u8 spBuf = allocZeroed<u8>(32 + dnum.len);
+    str prefix = "/tmp/.X11-unix/X";
+    copy_bytes(spBuf, prefix.ptr, prefix.len);
+    copy_bytes(&spBuf[prefix.len], dnum.ptr, dnum.len);
+    str xPath = str_from_parts(spBuf, prefix.len + dnum.len);
+    int fd = linConnectUnix(xPath);
+    free(spBuf);
+    if fd < 0 {
+        return Result::Err(UiError::PlatformUnavailable("failed to connect to X11 Unix socket"));
+    }
+
+    *u8 hello = allocZeroed<u8>(12);
+    hello[0] = 108; // 'l' little-endian
+    linWriteU16(hello, 2, 11); // protocol major 11
+    linWriteU16(hello, 4, 0);  // protocol minor 0
+    linSendAll(fd, hello, 12);
+    free(hello);
+
+    *u8 hdr = allocZeroed<u8>(8);
+    int hn = linux_syscall6(LIN_SYS_READ, fd, hdr as int, 8, 0, 0, 0);
+    if hn < 8 || hdr[0] != 1 {
+        free(hdr);
+        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        return Result::Err(UiError::WindowCreateFailed("X11 connection setup rejected"));
+    }
+    int bodyLen = ((hdr[6] as int) | ((hdr[7] as int) << 8)) * 4;
+    free(hdr);
+    *u8 setup = allocZeroed<u8>(bodyLen);
+    linux_syscall6(LIN_SYS_READ, fd, setup as int, bodyLen, 0, 0, 0);
+    int resBase = linReadU32(setup, 4);
+    int vendorLen = (setup[16] as int) | ((setup[17] as int) << 8);
+    int numFormats = setup[21] as int;
+    int off = 32 + wlPad4(vendorLen) + numFormats * 8;
+    int rootWin = if off + 24 <= bodyLen { linReadU32(setup, off) } else { 0 };
+    int rootDepth = if off + 39 <= bodyLen { setup[off + 38] as int } else { 24 };
+    int rootVisual = if off + 36 <= bodyLen { linReadU32(setup, off + 32) } else { 0 };
+    free(setup);
+
+    *LinuxState st = allocZeroed<LinuxState>(1);
+    st.mode = BACKEND_X11;
+    st.sockFd = fd;
+    st.shmFd = -1;
+    st.xResBase = resBase;
+    st.xRootWin = rootWin;
+    st.xRootDepth = rootDepth;
+    st.xRootVisual = rootVisual;
+    st.xWin = resBase + 1;
+    st.xGc = resBase + 2;
+
+    // CreateWindow (opcode 1, 36 bytes incl. EventMask attribute)
+    *u8 cw = allocZeroed<u8>(36);
+    cw[0] = 1;
+    cw[1] = rootDepth as u8;
+    linWriteU16(cw, 2, 9);
+    linWriteU32(cw, 4, st.xWin);
+    linWriteU32(cw, 8, rootWin);
+    linWriteU16(cw, 16, cfg.width);
+    linWriteU16(cw, 18, cfg.height);
+    linWriteU16(cw, 22, 1); // InputOutput
+    linWriteU32(cw, 24, rootVisual);
+    linWriteU32(cw, 28, 0x00000800); // CWEventMask
+    linWriteU32(cw, 32, 0x0002804D); // Exposure | StructureNotify | PointerMotion | ButtonPress/Release | KeyPress/Release
+    linSendAll(fd, cw, 36);
+    free(cw);
+
+    // CreateGC (opcode 55, 16 bytes)
+    *u8 gc = allocZeroed<u8>(16);
+    gc[0] = 55;
+    linWriteU16(gc, 2, 4);
+    linWriteU32(gc, 4, st.xGc);
+    linWriteU32(gc, 8, st.xWin);
+    linSendAll(fd, gc, 16);
+    free(gc);
+
+    // MapWindow (opcode 8, 8 bytes)
+    *u8 mw = allocZeroed<u8>(8);
+    mw[0] = 8;
+    linWriteU16(mw, 2, 2);
+    linWriteU32(mw, 4, st.xWin);
+    linSendAll(fd, mw, 8);
+    free(mw);
+
+    *PlatformWindow win = allocZeroed<PlatformWindow>(1);
+    *win = PlatformWindow {
+        kind: BACKEND_X11,
+        width: cfg.width,
+        height: cfg.height,
+        scale: 1.0,
+        open: true,
+        events: eventQueueNew(),
+        nativeState: st as *u8,
+        closeFn: linClose,
+        presentFn: linPresent,
+        pollFn: linPoll,
+        setTitleFn: linSetTitle,
+        setImeRectFn: null,
+    };
+    st.owner = win;
+    return Result::Ok(win);
+}
+
+pub fn linuxOpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
+    if os_id() != OS_LINUX {
+        return Result::Err(UiError::PlatformUnavailable("linux backend requires Linux x64"));
+    }
+    match linOpenWayland(cfg) {
+        Ok(w) => Result::Ok(w),
+        Err(e) => linOpenX11(cfg),
+    }
+}

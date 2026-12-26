@@ -1,0 +1,154 @@
+//! Official Zynx Cross-Platform General-Purpose UI Library (`zx-ui` 0.1.0).
+//!
+//! Pure-Zynx multi-module package with `src/lib.zx` as the default entry point.
+//! Provides BOTH:
+//! - **Retained-mode declarative widget tree** (`UiContext`: flat arena `NodeId`, two-pass Flex layout,
+//!   hit-test, focus ring, pointer capture, dirty-flag idle sleep);
+//! - **Immediate-mode ImGui-style facade** (`ImContext`: `imBegin`/`imButton`/`imCheckbox`/`imSliderFloat`);
+//! both emitting the exact same reusable `DisplayList` into a deterministic pure-Zynx `ARGB8888`
+//! software rasterizer (`Surface`), presented by native platform backends:
+//! - Windows x64: Win32 (`user32.dll` / `gdi32.dll` via `std/ffi` + `@export("c")` WndProc + `ffi_call_abi`);
+//! - Linux x64: static ELF64 pure-Zynx `AF_UNIX` Wayland (`wl_shm`) with X11 wire protocol fallback;
+//! - macOS ARM64: AppKit / CoreGraphics (`objc_msgSend` via `ffi_call_abi` / `ffi_call_abi_f64`).
+
+import "std/mem";
+import "std/os";
+import "std/result";
+import "./core";
+import "./font";
+import "./display_list";
+import "./raster";
+import "./layout";
+import "./widgets";
+import "./immediate";
+import "./platform";
+import "./backend_win32";
+import "./backend_linux";
+import "./backend_macos";
+
+/// Opens a native OS window matching the current target platform (`os_id()`).
+pub fn openNativeWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
+    int oid = os_id();
+    if oid == OS_WINDOWS {
+        return win32OpenWindow(cfg);
+    }
+    if oid == OS_LINUX {
+        return linuxOpenWindow(cfg);
+    }
+    if oid == OS_MACOS {
+        return macosOpenWindow(cfg);
+    }
+    return Result::Err(UiError::PlatformUnavailable("unsupported operating system"));
+}
+
+/// High-level RAII application shell owning the active window, software surface,
+/// retained-mode `UiContext`, and optional immediate-mode `ImContext`.
+pub class UiApp {
+    pub *PlatformWindow window;
+    pub Surface surface;
+    pub UiContext ui;
+    pub ImContext im;
+    pub bool ownsWindow;
+
+    pub UiApp(WindowConfig cfg, bool darkTheme, bool headless) {
+        Theme th = if darkTheme { themeDark() } else { themeLight() };
+        this.ownsWindow = true;
+        if headless {
+            *PlatformWindow hw = allocZeroed<PlatformWindow>(1);
+            *hw = platformWindowHeadless(cfg.width, cfg.height, 1.0);
+            this.window = hw;
+        } else {
+            match openNativeWindow(cfg) {
+                Ok(w) => { this.window = w; },
+                Err(e) => {
+                    *PlatformWindow hw = allocZeroed<PlatformWindow>(1);
+                    *hw = platformWindowHeadless(cfg.width, cfg.height, 1.0);
+                    this.window = hw;
+                },
+            }
+        }
+        float sc = if this.window != null { this.window.scale } else { 1.0 };
+        int pw = ((cfg.width as float) * sc) as int;
+        int ph = ((cfg.height as float) * sc) as int;
+        this.surface = surfaceNew(if pw < 1 { 1 } else { pw }, if ph < 1 { 1 } else { ph });
+        this.ui = uiContextNew(cfg.width as float, cfg.height as float, th);
+        this.ui.scale = sc;
+        this.im = imContextNew(cfg.width as float, cfg.height as float, th);
+        this.im.scale = sc;
+    }
+
+    ~UiApp() {
+        uiContextFree(&this.ui);
+        imContextFree(&this.im);
+        surfaceFree(&this.surface);
+        if this.ownsWindow && this.window != null {
+            platformWindowClose(this.window);
+            free(this.window as *u8);
+            this.window = null;
+        }
+    }
+
+    /// Returns `true` while the host window has not closed or requested exit.
+    pub fn isRunning() => bool {
+        return this.window != null && this.window.open && !this.ui.shouldClose;
+    }
+
+    /// Syncs `Surface` pixel dimensions to the current logical window size and DPI scale.
+    pub fn syncSurface() => void {
+        if this.window == null { return; }
+        float sc = if this.window.scale <= 0.1 { 1.0 } else { this.window.scale };
+        int pw = ((this.ui.width) * sc) as int;
+        int ph = ((this.ui.height) * sc) as int;
+        if pw < 1 { pw = 1; }
+        if ph < 1 { ph = 1; }
+        if pw != this.surface.width || ph != this.surface.height {
+            surfaceResize(&this.surface, pw, ph);
+            this.ui.dirty = true;
+        }
+    }
+
+    /// Waits up to `timeoutMs` for OS events and routes them into both `ui` and `im`.
+    pub fn pumpEvents(int timeoutMs) => void {
+        if this.window == null { return; }
+        platformWindowPoll(this.window, timeoutMs);
+        while true {
+            bool has = false;
+            UiEvent ev = evTick(0);
+            has, ev = platformWindowPopEvent(this.window);
+            if !has { break; }
+            uiDispatchEvent(&this.ui, ev);
+            imFeedEvent(&this.im, ev);
+        }
+        this.syncSurface();
+    }
+
+    /// Rasterizes retained-mode `UiContext` onto `surface` and presents it if dirty.
+    pub fn renderRetainedAndPresent() => void {
+        if !this.ui.dirty { return; }
+        uiRenderToDisplayList(&this.ui);
+        this.syncSurface();
+        rasterizeDisplayList(&this.surface, &this.ui.dl, this.ui.scale);
+        if this.ui.imeDirty && this.window != null {
+            platformWindowSetImeRect(this.window, this.ui.imeRect);
+            this.ui.imeDirty = false;
+        }
+        platformWindowPresent(this.window, &this.surface);
+        this.ui.dirty = false;
+    }
+
+    /// Rasterizes immediate-mode `ImContext.dl` onto `surface` and presents it.
+    pub fn renderImmediateAndPresent() => void {
+        this.syncSurface();
+        rasterizeDisplayList(&this.surface, &this.im.dl, this.im.scale);
+        platformWindowPresent(this.window, &this.surface);
+    }
+}
+
+/// Qualified umbrella helper returning the built-in dark theme.
+pub fn defaultDarkTheme() => Theme => themeDark();
+
+/// Qualified umbrella helper returning the built-in light theme.
+pub fn defaultLightTheme() => Theme => themeLight();
+
+/// Qualified umbrella helper creating a standard window configuration.
+pub fn makeWindowConfig(str title, int width, int height) => WindowConfig => windowConfigDefault(title, width, height);

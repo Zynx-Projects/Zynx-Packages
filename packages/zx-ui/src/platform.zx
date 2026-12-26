@@ -1,0 +1,155 @@
+//! Cross-platform window abstraction (`WindowConfig`, `PlatformWindow`, `HeadlessBackend`)
+//! and `os_id()` backend dispatch.
+
+import "std/mem";
+import "std/os";
+import "std/result";
+import "./core";
+import "./raster";
+
+pub val int BACKEND_NONE = 0;
+pub val int BACKEND_HEADLESS = 1;
+pub val int BACKEND_WIN32 = 2;
+pub val int BACKEND_WAYLAND = 3;
+pub val int BACKEND_X11 = 4;
+pub val int BACKEND_MACOS = 5;
+
+pub struct WindowConfig {
+    str title;
+    int width;
+    int height;
+    int minWidth;
+    int minHeight;
+    bool resizable;
+}
+
+pub fn windowConfigDefault(str title, int width, int height) => WindowConfig {
+    return WindowConfig {
+        title: title,
+        width: if width < 64 { 64 } else { width },
+        height: if height < 64 { 64 } else { height },
+        minWidth: 240,
+        minHeight: 160,
+        resizable: true,
+    };
+}
+
+/// Shared FIFO event queue filled by native window backends or headless test injection.
+pub struct UiEventQueue {
+    *UiEvent data;
+    int len;
+    int cap;
+}
+
+pub fn eventQueueNew() => UiEventQueue {
+    return UiEventQueue { data: null, len: 0, cap: 0 };
+}
+
+pub fn eventQueueFree(*UiEventQueue q) => void {
+    if q == null { return; }
+    if q.data != null {
+        free(q.data as *u8);
+        q.data = null;
+    }
+    q.len = 0;
+    q.cap = 0;
+}
+
+pub fn eventQueuePush(*UiEventQueue q, UiEvent ev) => void {
+    if q == null { return; }
+    if q.len >= q.cap {
+        int ncap = if q.cap == 0 { 64 } else { q.cap * 2 };
+        *u8 next = if q.data == null { alloc(ncap * sizeof(UiEvent)) } else { realloc_bytes(q.data as *u8, ncap * sizeof(UiEvent)) };
+        if next == null { return; }
+        q.data = next as *UiEvent;
+        q.cap = ncap;
+    }
+    q.data[q.len] = ev;
+    q.len += 1;
+}
+
+pub fn eventQueuePop(*UiEventQueue q) => (bool, UiEvent) {
+    if q == null || q.len <= 0 {
+        return (false, evTick(0));
+    }
+    UiEvent first = q.data[0];
+    int i = 1;
+    while i < q.len {
+        q.data[i - 1] = q.data[i];
+        i += 1;
+    }
+    q.len -= 1;
+    return (true, first);
+}
+
+/// Generic handle holding active backend state and normalized event queue.
+pub struct PlatformWindow {
+    int kind;
+    int width;
+    int height;
+    float scale;
+    bool open;
+    UiEventQueue events;
+    *u8 nativeState;
+    fn(*PlatformWindow) => void closeFn;
+    fn(*PlatformWindow, *Surface) => void presentFn;
+    fn(*PlatformWindow, int) => void pollFn;
+    fn(*PlatformWindow, str) => void setTitleFn;
+    fn(*PlatformWindow, Rect) => void setImeRectFn;
+}
+
+pub fn platformWindowHeadless(int width, int height, float scale) => PlatformWindow {
+    return PlatformWindow {
+        kind: BACKEND_HEADLESS,
+        width: width,
+        height: height,
+        scale: if scale <= 0.1 { 1.0 } else { scale },
+        open: true,
+        events: eventQueueNew(),
+        nativeState: null,
+        closeFn: null,
+        presentFn: null,
+        pollFn: null,
+        setTitleFn: null,
+        setImeRectFn: null,
+    };
+}
+
+pub fn platformWindowClose(*PlatformWindow w) => void {
+    if w == null { return; }
+    if w.open && w.closeFn != null {
+        fn(*PlatformWindow) => void cf = w.closeFn;
+        cf(w);
+    }
+    w.open = false;
+    eventQueueFree(&w.events);
+}
+
+pub fn platformWindowPoll(*PlatformWindow w, int timeoutMs) => void {
+    if w == null || !w.open || w.pollFn == null { return; }
+    fn(*PlatformWindow, int) => void pf = w.pollFn;
+    pf(w, timeoutMs);
+}
+
+pub fn platformWindowPopEvent(*PlatformWindow w) => (bool, UiEvent) {
+    if w == null { return (false, evTick(0)); }
+    return eventQueuePop(&w.events);
+}
+
+pub fn platformWindowPresent(*PlatformWindow w, *Surface s) => void {
+    if w == null || !w.open || s == null || w.presentFn == null { return; }
+    fn(*PlatformWindow, *Surface) => void pf = w.presentFn;
+    pf(w, s);
+}
+
+pub fn platformWindowSetTitle(*PlatformWindow w, str title) => void {
+    if w == null || !w.open || w.setTitleFn == null { return; }
+    fn(*PlatformWindow, str) => void sf = w.setTitleFn;
+    sf(w, title);
+}
+
+pub fn platformWindowSetImeRect(*PlatformWindow w, Rect r) => void {
+    if w == null || !w.open || w.setImeRectFn == null { return; }
+    fn(*PlatformWindow, Rect) => void sf = w.setImeRectFn;
+    sf(w, r);
+}

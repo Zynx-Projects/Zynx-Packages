@@ -1,0 +1,1126 @@
+//! Retained-mode declarative widget builder, input/hit-test/focus router, and `DisplayList` emitter.
+//! Supports `Panel`, `Row`, `Column`, `Stack`, `Label`, `Button`, `Checkbox`, `Slider`, `TextInput`,
+//! `ScrollView`, `Divider`, `Spacer`, and `CustomCanvas`.
+
+import "std/math";
+import "std/mem";
+import "./core";
+import "./font";
+import "./display_list";
+import "./layout";
+
+pub val int ACTION_NONE = 0;
+pub val int ACTION_CLICK = 1;
+pub val int ACTION_TOGGLE = 2;
+pub val int ACTION_SLIDE = 3;
+pub val int ACTION_TEXT_CHANGE = 4;
+pub val int ACTION_SUBMIT = 5;
+
+pub struct UiAction {
+    int kind;
+    int key;
+    bool boolVal;
+    float floatVal;
+}
+
+pub struct TextInputState {
+    int key;
+    *u8 buf;
+    int len;
+    int cap;
+    int cursor;
+    str preedit;
+    int preeditCursor;
+}
+
+pub struct ScrollState {
+    int key;
+    float scrollY;
+}
+
+pub struct UiContext {
+    NodeTree tree;
+    DisplayList dl;
+    Theme theme;
+    float width;
+    float height;
+    float scale;
+    bool dirty;
+    bool shouldClose;
+    bool windowFocused;
+
+    // Input & interaction tracking
+    float pointerX;
+    float pointerY;
+    bool pointerDown;
+    int hotKey;          // hovered widget key
+    int activeKey;       // pressed / dragged widget key
+    int focusedKey;      // keyboard-focused widget key
+    bool imeDirty;
+    Rect imeRect;
+
+    // Persistent widget states across frames
+    *TextInputState inputs;
+    int inputsLen;
+    int inputsCap;
+    *ScrollState scrolls;
+    int scrollsLen;
+    int scrollsCap;
+
+    // Emitted actions polled by app loop
+    *UiAction actions;
+    int actionsLen;
+    int actionsCap;
+
+    // Builder parent stack
+    *int stack;
+    int stackLen;
+    int stackCap;
+}
+
+pub fn uiContextNew(float width, float height, Theme theme) => UiContext {
+    return UiContext {
+        tree: nodeTreeNew(),
+        dl: displayListNew(),
+        theme: theme,
+        width: width,
+        height: height,
+        scale: 1.0,
+        dirty: true,
+        shouldClose: false,
+        windowFocused: true,
+        pointerX: -1.0,
+        pointerY: -1.0,
+        pointerDown: false,
+        hotKey: 0,
+        activeKey: 0,
+        focusedKey: 0,
+        imeDirty: false,
+        imeRect: rectNew(0.0, 0.0, 0.0, 0.0),
+        inputs: null,
+        inputsLen: 0,
+        inputsCap: 0,
+        scrolls: null,
+        scrollsLen: 0,
+        scrollsCap: 0,
+        actions: null,
+        actionsLen: 0,
+        actionsCap: 0,
+        stack: null,
+        stackLen: 0,
+        stackCap: 0,
+    };
+}
+
+pub fn uiContextFree(*UiContext ctx) => void {
+    if ctx == null { return; }
+    nodeTreeFree(&ctx.tree);
+    displayListFree(&ctx.dl);
+    int i = 0;
+    while i < ctx.inputsLen {
+        if ctx.inputs[i].buf != null {
+            free(ctx.inputs[i].buf);
+        }
+        i += 1;
+    }
+    if ctx.inputs != null { free(ctx.inputs as *u8); ctx.inputs = null; }
+    if ctx.scrolls != null { free(ctx.scrolls as *u8); ctx.scrolls = null; }
+    if ctx.actions != null { free(ctx.actions as *u8); ctx.actions = null; }
+    if ctx.stack != null { free(ctx.stack as *u8); ctx.stack = null; }
+    ctx.inputsLen = 0;
+    ctx.scrollsLen = 0;
+    ctx.actionsLen = 0;
+    ctx.stackLen = 0;
+}
+
+fn uiPushAction(*UiContext ctx, UiAction act) => void {
+    if ctx.actionsLen >= ctx.actionsCap {
+        int ncap = if ctx.actionsCap == 0 { 16 } else { ctx.actionsCap * 2 };
+        *u8 next = if ctx.actions == null { alloc(ncap * sizeof(UiAction)) } else { realloc_bytes(ctx.actions as *u8, ncap * sizeof(UiAction)) };
+        if next == null { return; }
+        ctx.actions = next as *UiAction;
+        ctx.actionsCap = ncap;
+    }
+    ctx.actions[ctx.actionsLen] = act;
+    ctx.actionsLen += 1;
+    ctx.dirty = true;
+}
+
+pub fn uiPollAction(*UiContext ctx) => (bool, UiAction) {
+    UiAction empty = UiAction { kind: ACTION_NONE, key: 0, boolVal: false, floatVal: 0.0 };
+    if ctx == null || ctx.actionsLen <= 0 {
+        return (false, empty);
+    }
+    UiAction first = ctx.actions[0];
+    int i = 1;
+    while i < ctx.actionsLen {
+        ctx.actions[i - 1] = ctx.actions[i];
+        i += 1;
+    }
+    ctx.actionsLen -= 1;
+    return (true, first);
+}
+
+fn uiFindOrCreateInput(*UiContext ctx, int key, str initial) => int {
+    int i = 0;
+    while i < ctx.inputsLen {
+        if ctx.inputs[i].key == key {
+            return i;
+        }
+        i += 1;
+    }
+    if ctx.inputsLen >= ctx.inputsCap {
+        int ncap = if ctx.inputsCap == 0 { 8 } else { ctx.inputsCap * 2 };
+        *u8 next = if ctx.inputs == null { alloc(ncap * sizeof(TextInputState)) } else { realloc_bytes(ctx.inputs as *u8, ncap * sizeof(TextInputState)) };
+        if next == null { return -1; }
+        ctx.inputs = next as *TextInputState;
+        ctx.inputsCap = ncap;
+    }
+    int cap = if initial.len + 64 > 256 { initial.len + 64 } else { 256 };
+    *u8 buf = allocZeroed<u8>(cap);
+    if initial.len > 0 {
+        copy_bytes(buf, initial.ptr, initial.len);
+    }
+    int idx = ctx.inputsLen;
+    ctx.inputs[idx] = TextInputState {
+        key: key,
+        buf: buf,
+        len: initial.len,
+        cap: cap,
+        cursor: initial.len,
+        preedit: "",
+        preeditCursor: 0,
+    };
+    ctx.inputsLen += 1;
+    return idx;
+}
+
+pub fn uiGetInputText(*UiContext ctx, int key) => str {
+    if ctx == null { return ""; }
+    int i = 0;
+    while i < ctx.inputsLen {
+        if ctx.inputs[i].key == key {
+            return str_from_parts(ctx.inputs[i].buf, ctx.inputs[i].len);
+        }
+        i += 1;
+    }
+    return "";
+}
+
+pub fn uiSetInputText(*UiContext ctx, int key, str value) => void {
+    if ctx == null { return; }
+    int idx = uiFindOrCreateInput(ctx, key, "");
+    if idx < 0 { return; }
+    if value.len + 1 > ctx.inputs[idx].cap {
+        int ncap = value.len + 64;
+        *u8 next = realloc_bytes(ctx.inputs[idx].buf, ncap);
+        if next == null { return; }
+        ctx.inputs[idx].buf = next;
+        ctx.inputs[idx].cap = ncap;
+    }
+    if value.len > 0 { copy_bytes(ctx.inputs[idx].buf, value.ptr, value.len); }
+    ctx.inputs[idx].buf[value.len] = 0;
+    ctx.inputs[idx].len = value.len;
+    ctx.inputs[idx].cursor = value.len;
+    ctx.dirty = true;
+}
+
+fn uiFindOrCreateScroll(*UiContext ctx, int key) => int {
+    int i = 0;
+    while i < ctx.scrollsLen {
+        if ctx.scrolls[i].key == key { return i; }
+        i += 1;
+    }
+    if ctx.scrollsLen >= ctx.scrollsCap {
+        int ncap = if ctx.scrollsCap == 0 { 8 } else { ctx.scrollsCap * 2 };
+        *u8 next = if ctx.scrolls == null { alloc(ncap * sizeof(ScrollState)) } else { realloc_bytes(ctx.scrolls as *u8, ncap * sizeof(ScrollState)) };
+        if next == null { return -1; }
+        ctx.scrolls = next as *ScrollState;
+        ctx.scrollsCap = ncap;
+    }
+    int idx = ctx.scrollsLen;
+    ctx.scrolls[idx] = ScrollState { key: key, scrollY: 0.0 };
+    ctx.scrollsLen += 1;
+    return idx;
+}
+
+fn uiStackPush(*UiContext ctx, int id) => void {
+    if ctx.stackLen >= ctx.stackCap {
+        int ncap = if ctx.stackCap == 0 { 32 } else { ctx.stackCap * 2 };
+        *u8 next = if ctx.stack == null { alloc(ncap * 8) } else { realloc_bytes(ctx.stack as *u8, ncap * 8) };
+        if next == null { return; }
+        ctx.stack = next as *int;
+        ctx.stackCap = ncap;
+    }
+    ctx.stack[ctx.stackLen] = id;
+    ctx.stackLen += 1;
+}
+
+fn uiStackTop(*UiContext ctx) => int {
+    if ctx.stackLen <= 0 { return NODE_NONE; }
+    return ctx.stack[ctx.stackLen - 1];
+}
+
+// =========================================================================
+// Retained-mode Builder API
+// =========================================================================
+
+pub fn uiBeginTree(*UiContext ctx) => int {
+    nodeTreeReset(&ctx.tree);
+    ctx.stackLen = 0;
+    Style rootSt = styleDefault();
+    rootSt.widthSpec = SIZE_FIXED;
+    rootSt.heightSpec = SIZE_FIXED;
+    rootSt.widthVal = ctx.width;
+    rootSt.heightVal = ctx.height;
+    rootSt.bg = ctx.theme.bg;
+    rootSt.fg = ctx.theme.text;
+    rootSt.fontSize = ctx.theme.fontSizeMd;
+    int root = ntAddNode(&ctx.tree, NODE_NONE, NODE_PANEL, 0, rootSt, "");
+    uiStackPush(ctx, root);
+    return root;
+}
+
+pub fn uiEndContainer(*UiContext ctx) => void {
+    if ctx.stackLen > 1 {
+        ctx.stackLen -= 1;
+    }
+}
+
+pub fn uiBeginPanel(*UiContext ctx, float pad, float gap, Color bg, Color borderColor, float radius, bool shadow) => int {
+    Style st = styleDefault();
+    st.padding = edgesAll(pad);
+    st.gap = gap;
+    st.bg = bg;
+    st.borderColor = borderColor;
+    st.borderWidth = if borderColor.a > 0 { ctx.theme.borderWidth } else { 0.0 };
+    st.radius = radius;
+    st.shadow = shadow;
+    st.crossAlign = ALIGN_STRETCH;
+    int id = ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_PANEL, 0, st, "");
+    uiStackPush(ctx, id);
+    return id;
+}
+
+pub fn uiBeginRow(*UiContext ctx, float gap, int mainAlign, int crossAlign) => int {
+    Style st = styleDefault();
+    st.gap = gap;
+    st.mainAlign = mainAlign;
+    st.crossAlign = crossAlign;
+    st.widthSpec = SIZE_FILL;
+    int id = ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_ROW, 0, st, "");
+    uiStackPush(ctx, id);
+    return id;
+}
+
+pub fn uiBeginColumn(*UiContext ctx, float gap, int mainAlign, int crossAlign) => int {
+    Style st = styleDefault();
+    st.gap = gap;
+    st.mainAlign = mainAlign;
+    st.crossAlign = crossAlign;
+    st.widthSpec = SIZE_FILL;
+    int id = ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_COLUMN, 0, st, "");
+    uiStackPush(ctx, id);
+    return id;
+}
+
+pub fn uiBeginStack(*UiContext ctx, int mainAlign, int crossAlign) => int {
+    Style st = styleDefault();
+    st.mainAlign = mainAlign;
+    st.crossAlign = crossAlign;
+    int id = ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_STACK, 0, st, "");
+    uiStackPush(ctx, id);
+    return id;
+}
+
+pub fn uiBeginScrollView(*UiContext ctx, int key, float height, float gap) => int {
+    Style st = styleDefault();
+    st.widthSpec = SIZE_FILL;
+    st.heightSpec = if height > 0.0 { SIZE_FIXED } else { SIZE_FLEX };
+    st.heightVal = height;
+    st.gap = gap;
+    st.padding = edgesAll(ctx.theme.spaceSm);
+    st.bg = ctx.theme.wellBg;
+    st.borderColor = ctx.theme.border;
+    st.borderWidth = ctx.theme.borderWidth;
+    st.radius = 0.0;
+    st.clip = true;
+    st.sunken = true;
+    int id = ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_SCROLL_VIEW, key, st, "");
+    int si = uiFindOrCreateScroll(ctx, key);
+    if si >= 0 {
+        ctx.tree.nodes[id].scrollY = ctx.scrolls[si].scrollY;
+    }
+    uiStackPush(ctx, id);
+    return id;
+}
+
+pub fn uiProgressBar(*UiContext ctx, float value, float minVal, float maxVal, float width) => int {
+    Style st = styleDefault();
+    st.widthSpec = if width > 0.0 { SIZE_FIXED } else { SIZE_FILL };
+    st.widthVal = width;
+    st.heightSpec = SIZE_FIXED;
+    st.heightVal = 16.0;
+    st.bg = ctx.theme.wellBg;
+    st.borderColor = ctx.theme.border;
+    st.borderWidth = 1.0;
+    st.sunken = true;
+    int id = ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_PROGRESS, 0, st, "");
+    if id >= 0 {
+        ctx.tree.nodes[id].value = clampFloat(value, minVal, maxVal);
+        ctx.tree.nodes[id].minValue = minVal;
+        ctx.tree.nodes[id].maxValue = if maxVal <= minVal { minVal + 1.0 } else { maxVal };
+    }
+    return id;
+}
+
+pub fn uiLabel(*UiContext ctx, str text, float fontSize, Color color) => int {
+    Style st = styleDefault();
+    st.fontSize = if fontSize > 0.0 { fontSize } else { ctx.theme.fontSizeMd };
+    st.fg = color;
+    return ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_LABEL, 0, st, text);
+}
+
+pub fn uiButton(*UiContext ctx, int key, str text, bool primary) => int {
+    Style st = styleDefault();
+    st.padding = edgesXY(ctx.theme.spaceMd + 4.0, ctx.theme.spaceSm);
+    st.fontSize = ctx.theme.fontSizeMd;
+    st.radius = 0.0;
+    st.focusable = true;
+    if primary {
+        st.bg = ctx.theme.accent;
+        st.fg = ctx.theme.accentText;
+        st.borderColor = ctx.theme.accentActive;
+        st.borderWidth = 1.0;
+    } else {
+        st.bg = ctx.theme.keycapTop;
+        st.fg = ctx.theme.text;
+        st.borderColor = ctx.theme.border;
+        st.borderWidth = 1.0;
+    }
+    return ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_BUTTON, key, st, text);
+}
+
+pub fn uiCheckbox(*UiContext ctx, int key, str label, bool checked) => int {
+    Style st = styleDefault();
+    st.padding = edgesXY(2.0, 4.0);
+    st.fontSize = ctx.theme.fontSizeMd;
+    st.fg = ctx.theme.text;
+    st.focusable = true;
+    int id = ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_CHECKBOX, key, st, label);
+    if id >= 0 {
+        ctx.tree.nodes[id].checked = checked;
+    }
+    return id;
+}
+
+pub fn uiSlider(*UiContext ctx, int key, float value, float minVal, float maxVal, float width) => int {
+    Style st = styleDefault();
+    st.widthSpec = if width > 0.0 { SIZE_FIXED } else { SIZE_FILL };
+    st.widthVal = width;
+    st.heightSpec = SIZE_FIXED;
+    st.heightVal = 26.0;
+    st.minW = 80.0;
+    st.focusable = true;
+    int id = ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_SLIDER, key, st, "");
+    if id >= 0 {
+        ctx.tree.nodes[id].value = clampFloat(value, minVal, maxVal);
+        ctx.tree.nodes[id].minValue = minVal;
+        ctx.tree.nodes[id].maxValue = if maxVal <= minVal { minVal + 1.0 } else { maxVal };
+    }
+    return id;
+}
+
+pub fn uiTextInput(*UiContext ctx, int key, str placeholder, float width) => int {
+    uiFindOrCreateInput(ctx, key, "");
+    Style st = styleDefault();
+    st.widthSpec = if width > 0.0 { SIZE_FIXED } else { SIZE_FILL };
+    st.widthVal = width;
+    st.padding = edgesXY(ctx.theme.spaceSm, 5.0);
+    st.fontSize = ctx.theme.fontSizeMd;
+    st.bg = ctx.theme.wellBg;
+    st.fg = ctx.theme.text;
+    st.borderColor = ctx.theme.border;
+    st.borderWidth = 1.0;
+    st.radius = 0.0;
+    st.clip = true;
+    st.focusable = true;
+    st.sunken = true;
+    return ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_TEXT_INPUT, key, st, placeholder);
+}
+
+pub fn uiDivider(*UiContext ctx) => int {
+    Style st = styleDefault();
+    st.widthSpec = SIZE_FILL;
+    st.heightSpec = SIZE_FIXED;
+    st.heightVal = 2.0;
+    st.bg = ctx.theme.border;
+    return ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_DIVIDER, 0, st, "");
+}
+
+pub fn uiSpacer(*UiContext ctx, float w, float h, bool flex) => int {
+    Style st = styleDefault();
+    if flex {
+        st.widthSpec = SIZE_FLEX;
+        st.heightSpec = SIZE_FLEX;
+        st.flexWeight = 1.0;
+    } else {
+        st.widthSpec = SIZE_FIXED;
+        st.heightSpec = SIZE_FIXED;
+        st.widthVal = w;
+        st.heightVal = h;
+    }
+    return ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_SPACER, 0, st, "");
+}
+
+pub fn uiCanvas(*UiContext ctx, float w, float h, fn(*DisplayList, Rect, *u8) => void drawFn, *u8 userData) => int {
+    Style st = styleDefault();
+    st.widthSpec = if w > 0.0 { SIZE_FIXED } else { SIZE_FILL };
+    st.heightSpec = if h > 0.0 { SIZE_FIXED } else { SIZE_FIX_OR_WRAP(h) };
+    st.widthVal = w;
+    st.heightVal = h;
+    st.clip = true;
+    int id = ntAddNode(&ctx.tree, uiStackTop(ctx), NODE_CANVAS, 0, st, "");
+    if id >= 0 {
+        ctx.tree.nodes[id].canvasFn = drawFn;
+        ctx.tree.nodes[id].canvasData = userData;
+    }
+    return id;
+}
+
+fn SIZE_FIX_OR_WRAP(float h) => int => if h > 0.0 { SIZE_FIXED } else { SIZE_WRAP };
+
+/// Adjusts a created node's `widthSpec` / `heightSpec` / `flexWeight` / `padding` after creation.
+pub fn uiNodeSetFixedSize(*UiContext ctx, int id, float w, float h) => void {
+    if ctx == null || id < 0 || id >= ctx.tree.len { return; }
+    if w >= 0.0 {
+        ctx.tree.nodes[id].style.widthSpec = SIZE_FIXED;
+        ctx.tree.nodes[id].style.widthVal = w;
+    }
+    if h >= 0.0 {
+        ctx.tree.nodes[id].style.heightSpec = SIZE_FIXED;
+        ctx.tree.nodes[id].style.heightVal = h;
+    }
+}
+
+pub fn uiNodeSetFlex(*UiContext ctx, int id, float weight) => void {
+    if ctx == null || id < 0 || id >= ctx.tree.len { return; }
+    ctx.tree.nodes[id].style.widthSpec = SIZE_FLEX;
+    ctx.tree.nodes[id].style.flexWeight = maxFloat(weight, 0.01);
+}
+
+pub fn uiNodeSetFlexHeight(*UiContext ctx, int id, float weight) => void {
+    if ctx == null || id < 0 || id >= ctx.tree.len { return; }
+    ctx.tree.nodes[id].style.heightSpec = SIZE_FLEX;
+    ctx.tree.nodes[id].style.flexWeight = maxFloat(weight, 0.01);
+}
+
+pub fn uiNodeSetPadding(*UiContext ctx, int id, Edges pad) => void {
+    if ctx == null || id < 0 || id >= ctx.tree.len { return; }
+    ctx.tree.nodes[id].style.padding = pad;
+}
+
+pub fn uiNodeSetDisabled(*UiContext ctx, int id, bool disabled) => void {
+    if ctx == null || id < 0 || id >= ctx.tree.len { return; }
+    ctx.tree.nodes[id].style.disabled = disabled;
+}
+
+// =========================================================================
+// Layout + Render to DisplayList
+// =========================================================================
+
+pub fn uiLayout(*UiContext ctx) => void {
+    if ctx == null || ctx.tree.len <= 0 { return; }
+    ctx.tree.nodes[0].style.widthSpec = SIZE_FIXED;
+    ctx.tree.nodes[0].style.heightSpec = SIZE_FIXED;
+    ctx.tree.nodes[0].style.widthVal = ctx.width;
+    ctx.tree.nodes[0].style.heightVal = ctx.height;
+    layoutMeasure(&ctx.tree, 0, ctx.width, ctx.height);
+    layoutArrange(&ctx.tree, 0, rectNew(0.0, 0.0, ctx.width, ctx.height));
+}
+
+fn emitNode(*UiContext ctx, int id) => void {
+    if id < 0 || id >= ctx.tree.len { return; }
+    UiNode n = ctx.tree.nodes[id];
+    Style st = n.style;
+    if !st.visible { return; }
+    Rect r = n.bounds;
+    bool isHot = n.key != 0 && ctx.hotKey == n.key;
+    bool isActive = n.key != 0 && ctx.activeKey == n.key;
+    bool isFocused = n.key != 0 && ctx.focusedKey == n.key;
+
+    bool pushedOp = false;
+    if st.opacity < 0.999 {
+        dlPushOpacity(&ctx.dl, st.opacity);
+        pushedOp = true;
+    }
+
+    if st.shadow && r.w > 2.0 && r.h > 2.0 {
+        dlShadowRoundRect(&ctx.dl, rectNew(r.x, r.y + 2.0, r.w, r.h), st.radius, 8.0, ctx.theme.shadow);
+    }
+
+    if n.kind == NODE_PANEL || n.kind == NODE_SCROLL_VIEW {
+        if st.bg.a > 0 {
+            dlFillRect(&ctx.dl, r, st.bg);
+        }
+        if st.sunken || n.kind == NODE_SCROLL_VIEW {
+            dlBevelRect(&ctx.dl, r, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
+            dlStrokeRect(&ctx.dl, rectInset(r, 1.0, 1.0, 1.0, 1.0), st.borderColor, 1.0);
+        } else if st.borderWidth > 0.0 && st.borderColor.a > 0 {
+            dlStrokeRect(&ctx.dl, r, st.borderColor, st.borderWidth);
+        }
+    } else if n.kind == NODE_DIVIDER {
+        dlEtchedDivider(&ctx.dl, r, ctx.theme.bevelDark, ctx.theme.bevelLight);
+    } else if n.kind == NODE_LABEL {
+        str txt = ntGetText(&ctx.tree, n.textOff, n.textLen);
+        dlDrawText(&ctx.dl, r.x + st.padding.left, r.y + st.padding.top, txt, st.fontSize, st.fg);
+    } else if n.kind == NODE_BUTTON {
+        bool isPrimary = st.bg.r == ctx.theme.accent.r && st.bg.g == ctx.theme.accent.g && st.bg.b == ctx.theme.accent.b;
+        Rect inner = rectInset(r, 1.0, 1.0, 1.0, 1.0);
+        Color outerBorder = st.borderColor;
+        if st.disabled {
+            dlFillRect(&ctx.dl, inner, ctx.theme.surfaceAlt);
+        } else if isActive {
+            dlFillRect(&ctx.dl, inner, if isPrimary { ctx.theme.accentActive } else { ctx.theme.surfaceActive });
+            dlBevelRect(&ctx.dl, inner, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
+            outerBorder = ctx.theme.accentActive;
+        } else if isHot {
+            dlFillRect(&ctx.dl, inner, if isPrimary { ctx.theme.accentHover } else { ctx.theme.surfaceHover });
+            dlBevelRect(&ctx.dl, inner, ctx.theme.bevelLight, ctx.theme.border, 1.0);
+            outerBorder = ctx.theme.accent;
+        } else {
+            if isPrimary {
+                dlFillRectGrad(&ctx.dl, inner, ctx.theme.accent, ctx.theme.accentBot);
+                dlBevelRect(&ctx.dl, inner, ctx.theme.accentHover, ctx.theme.accentActive, 1.0);
+                outerBorder = ctx.theme.accentActive;
+            } else {
+                dlFillRectGrad(&ctx.dl, inner, ctx.theme.keycapTop, ctx.theme.keycapBot);
+                dlBevelRect(&ctx.dl, inner, ctx.theme.bevelLight, ctx.theme.bevelDark, 1.0);
+            }
+        }
+        dlStrokeRect(&ctx.dl, r, outerBorder, 1.0);
+        if isFocused && !st.disabled {
+            dlStrokeRect(&ctx.dl, rectInset(r, 3.0, 3.0, 3.0, 3.0), ctx.theme.focusRing, 1.0);
+        }
+        str txt = ntGetText(&ctx.tree, n.textOff, n.textLen);
+        TextMeasure tm = measureText(txt, st.fontSize);
+        float pressShift = if isActive && !st.disabled { 1.0 } else { 0.0 };
+        float tx = r.x + (r.w - tm.width) * 0.5 + pressShift;
+        float ty = r.y + (r.h - fontMetrics(st.fontSize).cellH) * 0.5 + pressShift;
+        Color fg = if st.disabled { ctx.theme.textMuted } else { st.fg };
+        dlDrawText(&ctx.dl, tx, ty, txt, st.fontSize, fg);
+    } else if n.kind == NODE_CHECKBOX {
+        float boxSz = 13.0;
+        Rect box = rectNew(r.x + st.padding.left, r.y + (r.h - boxSz) * 0.5, boxSz, boxSz);
+        dlFillRect(&ctx.dl, box, if isHot { ctx.theme.surfaceHover } else { ctx.theme.wellBg });
+        if isHot || isFocused {
+            dlStrokeRect(&ctx.dl, box, ctx.theme.accent, 1.0);
+        } else {
+            dlBevelRect(&ctx.dl, box, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
+            dlStrokeRect(&ctx.dl, rectInset(box, 1.0, 1.0, 1.0, 1.0), ctx.theme.border, 1.0);
+        }
+        if n.checked {
+            dlDrawLine(&ctx.dl, box.x + 3.0, box.y + 6.5, box.x + 5.5, box.y + 9.5, ctx.theme.text, 1.6);
+            dlDrawLine(&ctx.dl, box.x + 5.5, box.y + 9.5, box.x + 10.5, box.y + 3.5, ctx.theme.text, 1.6);
+        }
+        str txt = ntGetText(&ctx.tree, n.textOff, n.textLen);
+        if txt.len > 0 {
+            float ty = r.y + (r.h - fontMetrics(st.fontSize).cellH) * 0.5;
+            dlDrawText(&ctx.dl, box.x + boxSz + 7.0, ty, txt, st.fontSize, st.fg);
+        }
+    } else if n.kind == NODE_SLIDER {
+        float thumbW = 10.0;
+        float thumbH = 20.0;
+        float innerX = r.x + thumbW * 0.5;
+        float innerW = maxFloat(r.w - thumbW, 1.0);
+        float trackH = 4.0;
+        float trackY = r.y + (r.h - trackH) * 0.5 - 2.0;
+        float t = clampFloat((n.value - n.minValue) / maxFloat(n.maxValue - n.minValue, 0.0001), 0.0, 1.0);
+        dlFillRect(&ctx.dl, rectNew(innerX, trackY, innerW, trackH), ctx.theme.wellBg);
+        dlBevelRect(&ctx.dl, rectNew(innerX, trackY, innerW, trackH), ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
+        if t > 0.0 {
+            dlFillRect(&ctx.dl, rectNew(innerX + 1.0, trackY + 1.0, maxFloat(innerW * t - 1.0, 0.0), trackH - 2.0), ctx.theme.accent);
+        }
+        // Restrained Win32 trackbar ticks beneath channel.
+        int ti = 0;
+        while ti <= 4 {
+            float tx = innerX + innerW * ((ti as float) / 4.0);
+            dlFillRect(&ctx.dl, rectNew(tx, trackY + trackH + 3.0, 1.0, 3.0), ctx.theme.bevelDark);
+            ti += 1;
+        }
+        float cx = innerX + innerW * t;
+        float cy = trackY + trackH * 0.5;
+        Rect thumb = rectNew(cx - thumbW * 0.5, cy - thumbH * 0.5, thumbW, thumbH);
+        Rect tin = rectInset(thumb, 1.0, 1.0, 1.0, 1.0);
+        if isActive {
+            dlFillRect(&ctx.dl, tin, ctx.theme.surfaceActive);
+            dlBevelRect(&ctx.dl, tin, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
+            dlStrokeRect(&ctx.dl, thumb, ctx.theme.accentActive, 1.0);
+        } else if isHot || isFocused {
+            dlFillRect(&ctx.dl, tin, ctx.theme.surfaceHover);
+            dlBevelRect(&ctx.dl, tin, ctx.theme.bevelLight, ctx.theme.border, 1.0);
+            dlStrokeRect(&ctx.dl, thumb, ctx.theme.accent, 1.0);
+        } else {
+            dlFillRectGrad(&ctx.dl, tin, ctx.theme.keycapTop, ctx.theme.keycapBot);
+            dlBevelRect(&ctx.dl, tin, ctx.theme.bevelLight, ctx.theme.bevelDark, 1.0);
+            dlStrokeRect(&ctx.dl, thumb, ctx.theme.border, 1.0);
+        }
+    } else if n.kind == NODE_PROGRESS {
+        float t = clampFloat((n.value - n.minValue) / maxFloat(n.maxValue - n.minValue, 0.0001), 0.0, 1.0);
+        dlFillRect(&ctx.dl, r, ctx.theme.wellBg);
+        dlBevelRect(&ctx.dl, r, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
+        Rect inner = rectInset(r, 2.0, 2.0, 2.0, 2.0);
+        if t > 0.0 {
+            dlFillRect(&ctx.dl, rectNew(inner.x, inner.y, inner.w * t, inner.h), ctx.theme.progressFill);
+        }
+    } else if n.kind == NODE_TEXT_INPUT {
+        dlFillRect(&ctx.dl, r, ctx.theme.wellBg);
+        if isFocused {
+            dlStrokeRect(&ctx.dl, r, ctx.theme.accent, 1.0);
+        } else if isHot {
+            dlStrokeRect(&ctx.dl, r, ctx.theme.textMuted, 1.0);
+        } else {
+            dlBevelRect(&ctx.dl, r, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
+            dlStrokeRect(&ctx.dl, rectInset(r, 1.0, 1.0, 1.0, 1.0), ctx.theme.border, 1.0);
+        }
+        int idx = uiFindOrCreateInput(ctx, n.key, "");
+        str valTxt = if idx >= 0 { str_from_parts(ctx.inputs[idx].buf, ctx.inputs[idx].len) } else { "" };
+        str ph = ntGetText(&ctx.tree, n.textOff, n.textLen);
+        FontMetrics fm = fontMetrics(st.fontSize);
+        float tx = r.x + st.padding.left;
+        float ty = r.y + (r.h - fm.cellH) * 0.5;
+        dlPushClip(&ctx.dl, rectInset(r, 2.0, 2.0, 2.0, 2.0));
+        if valTxt.len > 0 {
+            dlDrawText(&ctx.dl, tx, ty, valTxt, st.fontSize, st.fg);
+        } else if ph.len > 0 {
+            dlDrawText(&ctx.dl, tx, ty, ph, st.fontSize, ctx.theme.textMuted);
+        }
+        if isFocused && idx >= 0 {
+            str before = str_from_parts(ctx.inputs[idx].buf, clampInt(ctx.inputs[idx].cursor, 0, ctx.inputs[idx].len));
+            TextMeasure bm = measureText(before, st.fontSize);
+            float cx = tx + bm.width + 1.0;
+            dlFillRect(&ctx.dl, rectNew(cx, ty - 1.0, 1.0, fm.cellH + 2.0), ctx.theme.text);
+            ctx.imeRect = rectNew(cx, ty, 2.0, fm.cellH);
+            ctx.imeDirty = true;
+        }
+        dlPopClip(&ctx.dl);
+    } else if n.kind == NODE_CANVAS && n.canvasFn != null {
+        dlPushClip(&ctx.dl, r);
+        fn(*DisplayList, Rect, *u8) => void cf = n.canvasFn;
+        cf(&ctx.dl, r, n.canvasData);
+        dlPopClip(&ctx.dl);
+    }
+
+    bool pushedClip = false;
+    if st.clip && n.kind != NODE_TEXT_INPUT && n.kind != NODE_CANVAS {
+        dlPushClip(&ctx.dl, r);
+        pushedClip = true;
+    }
+
+    int child = n.firstChild;
+    while child != NODE_NONE {
+        emitNode(ctx, child);
+        child = ctx.tree.nodes[child].nextSibling;
+    }
+
+    if pushedClip {
+        dlPopClip(&ctx.dl);
+    }
+
+    // Classic flat Windows scrollbar track + rectangular thumb for ScrollView.
+    if n.kind == NODE_SCROLL_VIEW && n.contentH > r.h && r.h > 8.0 {
+        float barW = 14.0;
+        float bx = r.x + r.w - barW - 1.0;
+        float by = r.y + 1.0;
+        float bh = r.h - 2.0;
+        dlFillRect(&ctx.dl, rectNew(bx, by, barW, bh), ctx.theme.bg);
+        dlFillRect(&ctx.dl, rectNew(bx, by, 1.0, bh), ctx.theme.border);
+        float ratio = clampFloat(bh / n.contentH, 0.14, 1.0);
+        float thumbH = maxFloat(bh * ratio, 18.0);
+        float maxScroll = maxFloat(n.contentH - r.h, 1.0);
+        float t = clampFloat(n.scrollY / maxScroll, 0.0, 1.0);
+        float thumbY = by + (bh - thumbH) * t;
+        Rect tb = rectNew(bx + 2.0, thumbY, barW - 3.0, thumbH);
+        dlFillRectGrad(&ctx.dl, tb, ctx.theme.keycapTop, ctx.theme.keycapBot);
+        dlBevelRect(&ctx.dl, tb, ctx.theme.bevelLight, ctx.theme.bevelDark, 1.0);
+        dlStrokeRect(&ctx.dl, tb, ctx.theme.border, 1.0);
+    }
+
+    if pushedOp {
+        dlPopOpacity(&ctx.dl);
+    }
+}
+
+pub fn uiRenderToDisplayList(*UiContext ctx) => void {
+    if ctx == null { return; }
+    uiLayout(ctx);
+    displayListReset(&ctx.dl);
+    dlClear(&ctx.dl, ctx.theme.bg);
+    if ctx.tree.len > 0 {
+        emitNode(ctx, 0);
+    }
+}
+
+// =========================================================================
+// Hit-Testing, Focus Traversal & Event Dispatch
+// =========================================================================
+
+fn hitTestNode(*NodeTree t, int id, float px, float py, Rect clip, bool wantInteractive) => int {
+    if id < 0 || id >= t.len { return NODE_NONE; }
+    UiNode n = t.nodes[id];
+    if !n.style.visible || n.style.disabled { return NODE_NONE; }
+    Rect eff = if n.style.clip { rectIntersect(clip, n.bounds) } else { clip };
+    if n.style.clip && !rectContains(eff, px, py) {
+        return NODE_NONE;
+    }
+
+    // Search children in reverse draw order (collect small sibling stack).
+    int best = NODE_NONE;
+    int child = n.firstChild;
+    while child != NODE_NONE {
+        int sub = hitTestNode(t, child, px, py, eff, wantInteractive);
+        if sub != NODE_NONE {
+            best = sub;
+        }
+        child = t.nodes[child].nextSibling;
+    }
+    if best != NODE_NONE {
+        return best;
+    }
+    if !rectContains(rectIntersect(n.bounds, clip), px, py) {
+        return NODE_NONE;
+    }
+    if wantInteractive {
+        bool interactive = n.kind == NODE_BUTTON || n.kind == NODE_CHECKBOX
+                        || n.kind == NODE_SLIDER || n.kind == NODE_TEXT_INPUT;
+        if interactive && n.key != 0 {
+            return id;
+        }
+        return NODE_NONE;
+    }
+    if n.kind == NODE_SCROLL_VIEW && n.key != 0 {
+        return id;
+    }
+    return NODE_NONE;
+}
+
+fn findNodeByKey(*NodeTree t, int key) => int {
+    if key == 0 { return NODE_NONE; }
+    int i = 0;
+    while i < t.len {
+        if t.nodes[i].key == key { return i; }
+        i += 1;
+    }
+    return NODE_NONE;
+}
+
+fn cycleFocus(*UiContext ctx, bool reverse) => void {
+    int count = 0;
+    int i = 0;
+    while i < ctx.tree.len {
+        UiNode n = ctx.tree.nodes[i];
+        if n.style.visible && !n.style.disabled && n.style.focusable && n.key != 0 {
+            count += 1;
+        }
+        i += 1;
+    }
+    if count == 0 { return; }
+    *int keys = allocArray<int>(count);
+    int w = 0;
+    int curIdx = -1;
+    i = 0;
+    while i < ctx.tree.len {
+        UiNode n = ctx.tree.nodes[i];
+        if n.style.visible && !n.style.disabled && n.style.focusable && n.key != 0 {
+            keys[w] = n.key;
+            if n.key == ctx.focusedKey { curIdx = w; }
+            w += 1;
+        }
+        i += 1;
+    }
+    int nextIdx = 0;
+    if curIdx < 0 {
+        nextIdx = if reverse { count - 1 } else { 0 };
+    } else if reverse {
+        nextIdx = (curIdx + count - 1) % count;
+    } else {
+        nextIdx = (curIdx + 1) % count;
+    }
+    ctx.focusedKey = keys[nextIdx];
+    free(keys as *u8);
+    ctx.dirty = true;
+}
+
+fn updateSliderFromX(*UiContext ctx, int nodeId, float px) => void {
+    if nodeId < 0 || nodeId >= ctx.tree.len { return; }
+    UiNode n = ctx.tree.nodes[nodeId];
+    float thumbR = 8.0;
+    float innerX = n.bounds.x + thumbR;
+    float innerW = maxFloat(n.bounds.w - thumbR * 2.0, 1.0);
+    float t = clampFloat((px - innerX) / innerW, 0.0, 1.0);
+    float nv = n.minValue + (n.maxValue - n.minValue) * t;
+    ctx.tree.nodes[nodeId].value = nv;
+    uiPushAction(ctx, UiAction { kind: ACTION_SLIDE, key: n.key, boolVal: false, floatVal: nv });
+}
+
+fn inputInsertCodepoint(*UiContext ctx, int idx, int cp) => void {
+    if cp < 32 || cp == 127 { return; }
+    *u8 tmp = alloc(8);
+    int nbytes = uiEncodeUtf8(cp, tmp);
+    if nbytes <= 0 { free(tmp); return; }
+    int need = ctx.inputs[idx].len + nbytes + 1;
+    if need > ctx.inputs[idx].cap {
+        int ncap = ctx.inputs[idx].cap * 2;
+        if ncap < need { ncap = need + 32; }
+        *u8 next = realloc_bytes(ctx.inputs[idx].buf, ncap);
+        if next == null { free(tmp); return; }
+        ctx.inputs[idx].buf = next;
+        ctx.inputs[idx].cap = ncap;
+    }
+    int cur = clampInt(ctx.inputs[idx].cursor, 0, ctx.inputs[idx].len);
+    int m = ctx.inputs[idx].len - 1;
+    while m >= cur {
+        ctx.inputs[idx].buf[m + nbytes] = ctx.inputs[idx].buf[m];
+        m -= 1;
+    }
+    int k = 0;
+    while k < nbytes {
+        ctx.inputs[idx].buf[cur + k] = tmp[k];
+        k += 1;
+    }
+    free(tmp);
+    ctx.inputs[idx].len += nbytes;
+    ctx.inputs[idx].cursor = cur + nbytes;
+    ctx.inputs[idx].buf[ctx.inputs[idx].len] = 0;
+    uiPushAction(ctx, UiAction { kind: ACTION_TEXT_CHANGE, key: ctx.inputs[idx].key, boolVal: false, floatVal: 0.0 });
+}
+
+fn inputBackspace(*UiContext ctx, int idx) => void {
+    int cur = ctx.inputs[idx].cursor;
+    if cur <= 0 || ctx.inputs[idx].len <= 0 { return; }
+    int start = cur - 1;
+    // Walk back across UTF-8 continuation bytes (10xxxxxx).
+    while start > 0 && ((ctx.inputs[idx].buf[start] as int) & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    int delLen = cur - start;
+    int i = start;
+    while i + delLen < ctx.inputs[idx].len {
+        ctx.inputs[idx].buf[i] = ctx.inputs[idx].buf[i + delLen];
+        i += 1;
+    }
+    ctx.inputs[idx].len -= delLen;
+    ctx.inputs[idx].cursor = start;
+    ctx.inputs[idx].buf[ctx.inputs[idx].len] = 0;
+    uiPushAction(ctx, UiAction { kind: ACTION_TEXT_CHANGE, key: ctx.inputs[idx].key, boolVal: false, floatVal: 0.0 });
+}
+
+fn inputDelete(*UiContext ctx, int idx) => void {
+    int cur = ctx.inputs[idx].cursor;
+    if cur >= ctx.inputs[idx].len { return; }
+    int next = cur + 1;
+    while next < ctx.inputs[idx].len && ((ctx.inputs[idx].buf[next] as int) & 0xC0) == 0x80 {
+        next += 1;
+    }
+    int delLen = next - cur;
+    int i = cur;
+    while i + delLen < ctx.inputs[idx].len {
+        ctx.inputs[idx].buf[i] = ctx.inputs[idx].buf[i + delLen];
+        i += 1;
+    }
+    ctx.inputs[idx].len -= delLen;
+    ctx.inputs[idx].buf[ctx.inputs[idx].len] = 0;
+    uiPushAction(ctx, UiAction { kind: ACTION_TEXT_CHANGE, key: ctx.inputs[idx].key, boolVal: false, floatVal: 0.0 });
+}
+
+/// Dispatches one normalized `UiEvent` into the retained-mode widget tree.
+pub fn uiDispatchEvent(*UiContext ctx, UiEvent ev) => void {
+    if ctx == null { return; }
+    Rect fullClip = rectNew(0.0, 0.0, ctx.width, ctx.height);
+    if ev.kind == EV_RESIZE {
+        ctx.width = ev.a as float;
+        ctx.height = ev.b as float;
+        if ev.scale > 0.1 { ctx.scale = ev.scale; }
+        ctx.dirty = true;
+    } else if ev.kind == EV_POINTER_MOVE {
+        float px = ev.x;
+        float py = ev.y;
+        ctx.pointerX = px;
+        ctx.pointerY = py;
+        if ctx.activeKey != 0 {
+            int aid = findNodeByKey(&ctx.tree, ctx.activeKey);
+            if aid >= 0 && ctx.tree.nodes[aid].kind == NODE_SLIDER {
+                updateSliderFromX(ctx, aid, px);
+            }
+        } else if ctx.tree.len > 0 {
+            int hid = hitTestNode(&ctx.tree, 0, px, py, fullClip, true);
+            int newHot = if hid >= 0 { ctx.tree.nodes[hid].key } else { 0 };
+            if newHot != ctx.hotKey {
+                ctx.hotKey = newHot;
+                ctx.dirty = true;
+            }
+        }
+    } else if ev.kind == EV_POINTER_LEAVE {
+        if ctx.hotKey != 0 {
+            ctx.hotKey = 0;
+            ctx.dirty = true;
+        }
+    } else if ev.kind == EV_POINTER_DOWN {
+        float px = ev.x;
+        float py = ev.y;
+        int btn = ev.a;
+        ctx.pointerX = px;
+        ctx.pointerY = py;
+        if btn == BTN_LEFT && ctx.tree.len > 0 {
+            ctx.pointerDown = true;
+            int hid = hitTestNode(&ctx.tree, 0, px, py, fullClip, true);
+            if hid >= 0 {
+                UiNode hn = ctx.tree.nodes[hid];
+                ctx.activeKey = hn.key;
+                ctx.focusedKey = if hn.style.focusable { hn.key } else { 0 };
+                ctx.dirty = true;
+                if hn.kind == NODE_SLIDER {
+                    updateSliderFromX(ctx, hid, px);
+                }
+            } else {
+                ctx.activeKey = 0;
+                if ctx.focusedKey != 0 {
+                    ctx.focusedKey = 0;
+                    ctx.dirty = true;
+                }
+            }
+        }
+    } else if ev.kind == EV_POINTER_UP {
+        float px = ev.x;
+        float py = ev.y;
+        int btn = ev.a;
+        ctx.pointerX = px;
+        ctx.pointerY = py;
+        if btn == BTN_LEFT {
+            ctx.pointerDown = false;
+            if ctx.activeKey != 0 && ctx.tree.len > 0 {
+                int hid = hitTestNode(&ctx.tree, 0, px, py, fullClip, true);
+                int releasedKey = if hid >= 0 { ctx.tree.nodes[hid].key } else { 0 };
+                int aid = findNodeByKey(&ctx.tree, ctx.activeKey);
+                if aid >= 0 && releasedKey == ctx.activeKey {
+                    UiNode an = ctx.tree.nodes[aid];
+                    if an.kind == NODE_BUTTON {
+                        uiPushAction(ctx, UiAction { kind: ACTION_CLICK, key: an.key, boolVal: false, floatVal: 0.0 });
+                    } else if an.kind == NODE_CHECKBOX {
+                        bool nv = !an.checked;
+                        ctx.tree.nodes[aid].checked = nv;
+                        uiPushAction(ctx, UiAction { kind: ACTION_TOGGLE, key: an.key, boolVal: nv, floatVal: 0.0 });
+                    }
+                }
+                ctx.activeKey = 0;
+                ctx.dirty = true;
+            }
+        }
+    } else if ev.kind == EV_POINTER_WHEEL {
+        if ctx.tree.len > 0 {
+            int sid = hitTestNode(&ctx.tree, 0, ev.x, ev.y, fullClip, false);
+            if sid >= 0 {
+                UiNode sn = ctx.tree.nodes[sid];
+                int sidx = uiFindOrCreateScroll(ctx, sn.key);
+                if sidx >= 0 {
+                    float maxScroll = maxFloat(sn.contentH - sn.bounds.h, 0.0);
+                    float ny = clampFloat(ctx.scrolls[sidx].scrollY - ev.dy * 36.0, 0.0, maxScroll);
+                    if absFloat(ny - ctx.scrolls[sidx].scrollY) > 0.01 {
+                        ctx.scrolls[sidx].scrollY = ny;
+                        ctx.tree.nodes[sid].scrollY = ny;
+                        ctx.dirty = true;
+                    }
+                }
+            }
+        }
+    } else if ev.kind == EV_KEY_DOWN {
+        int key = ev.a;
+        int mods = ev.b;
+        if key == KEY_TAB {
+            cycleFocus(ctx, (mods & MOD_SHIFT) != 0);
+        } else if ctx.focusedKey != 0 {
+            int fid = findNodeByKey(&ctx.tree, ctx.focusedKey);
+            if fid >= 0 {
+                UiNode fnNode = ctx.tree.nodes[fid];
+                if fnNode.kind == NODE_BUTTON && (key == KEY_ENTER || key == KEY_SPACE) {
+                    uiPushAction(ctx, UiAction { kind: ACTION_CLICK, key: fnNode.key, boolVal: false, floatVal: 0.0 });
+                } else if fnNode.kind == NODE_CHECKBOX && (key == KEY_ENTER || key == KEY_SPACE) {
+                    bool nv = !fnNode.checked;
+                    ctx.tree.nodes[fid].checked = nv;
+                    uiPushAction(ctx, UiAction { kind: ACTION_TOGGLE, key: fnNode.key, boolVal: nv, floatVal: 0.0 });
+                } else if fnNode.kind == NODE_SLIDER {
+                    float step = maxFloat((fnNode.maxValue - fnNode.minValue) * 0.05, 0.01);
+                    if key == KEY_LEFT {
+                        float nv = clampFloat(fnNode.value - step, fnNode.minValue, fnNode.maxValue);
+                        ctx.tree.nodes[fid].value = nv;
+                        uiPushAction(ctx, UiAction { kind: ACTION_SLIDE, key: fnNode.key, boolVal: false, floatVal: nv });
+                    } else if key == KEY_RIGHT {
+                        float nv = clampFloat(fnNode.value + step, fnNode.minValue, fnNode.maxValue);
+                        ctx.tree.nodes[fid].value = nv;
+                        uiPushAction(ctx, UiAction { kind: ACTION_SLIDE, key: fnNode.key, boolVal: false, floatVal: nv });
+                    }
+                } else if fnNode.kind == NODE_TEXT_INPUT {
+                    int idx = uiFindOrCreateInput(ctx, fnNode.key, "");
+                    if idx >= 0 {
+                        if key == KEY_BACKSPACE {
+                            inputBackspace(ctx, idx);
+                        } else if key == KEY_DELETE {
+                            inputDelete(ctx, idx);
+                        } else if key == KEY_LEFT {
+                            int cur = ctx.inputs[idx].cursor;
+                            if cur > 0 {
+                                cur -= 1;
+                                while cur > 0 && ((ctx.inputs[idx].buf[cur] as int) & 0xC0) == 0x80 { cur -= 1; }
+                                ctx.inputs[idx].cursor = cur;
+                                ctx.dirty = true;
+                            }
+                        } else if key == KEY_RIGHT {
+                            int cur = ctx.inputs[idx].cursor;
+                            if cur < ctx.inputs[idx].len {
+                                cur += 1;
+                                while cur < ctx.inputs[idx].len && ((ctx.inputs[idx].buf[cur] as int) & 0xC0) == 0x80 { cur += 1; }
+                                ctx.inputs[idx].cursor = cur;
+                                ctx.dirty = true;
+                            }
+                        } else if key == KEY_HOME {
+                            ctx.inputs[idx].cursor = 0;
+                            ctx.dirty = true;
+                        } else if key == KEY_END {
+                            ctx.inputs[idx].cursor = ctx.inputs[idx].len;
+                            ctx.dirty = true;
+                        } else if key == KEY_ENTER {
+                            uiPushAction(ctx, UiAction { kind: ACTION_SUBMIT, key: fnNode.key, boolVal: false, floatVal: 0.0 });
+                        }
+                    }
+                }
+            }
+        }
+    } else if ev.kind == EV_TEXT_INPUT {
+        if ctx.focusedKey != 0 {
+            int fid = findNodeByKey(&ctx.tree, ctx.focusedKey);
+            if fid >= 0 && ctx.tree.nodes[fid].kind == NODE_TEXT_INPUT {
+                int idx = uiFindOrCreateInput(ctx, ctx.tree.nodes[fid].key, "");
+                if idx >= 0 {
+                    inputInsertCodepoint(ctx, idx, ev.a);
+                }
+            }
+        }
+    } else if ev.kind == EV_IME_PREEDIT {
+        if ctx.focusedKey != 0 {
+            int fid = findNodeByKey(&ctx.tree, ctx.focusedKey);
+            if fid >= 0 && ctx.tree.nodes[fid].kind == NODE_TEXT_INPUT {
+                int idx = uiFindOrCreateInput(ctx, ctx.tree.nodes[fid].key, "");
+                if idx >= 0 {
+                    ctx.inputs[idx].preedit = ev.text;
+                    ctx.inputs[idx].preeditCursor = ev.a;
+                    ctx.dirty = true;
+                }
+            }
+        }
+    } else if ev.kind == EV_FOCUS_CHANGED {
+        ctx.windowFocused = ev.a != 0;
+        ctx.dirty = true;
+    } else if ev.kind == EV_CLOSE_REQUESTED {
+        ctx.shouldClose = true;
+    }
+}

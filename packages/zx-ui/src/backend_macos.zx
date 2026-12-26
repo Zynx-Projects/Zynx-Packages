@@ -1,0 +1,245 @@
+//! macOS ARM64 AppKit / CoreGraphics native window backend (`objc_msgSend` via `std/ffi`).
+//! Uses `ffi_call_abi` to pass `f64` and 4×`f64` `NSRect` HFA arguments directly in `D0..D3`
+//! per Apple Silicon AAPCS64 rules, and `ffi_call_abi_f64` for `backingScaleFactor`.
+//!
+//! Runtime note: live macOS ARM64 desktop verification is pending on an Apple Silicon host;
+//! this module is cross-compiled and format-verified on Windows as part of the package build.
+
+import "std/ffi";
+import "std/mem";
+import "std/os";
+import "std/result";
+import "./core";
+import "./raster";
+import "./platform";
+
+struct MacState {
+    *u8 libObjc;
+    *u8 appKit;
+    *u8 coreGfx;
+    *u8 fnObjcGetClass;
+    *u8 fnSelRegisterName;
+    *u8 fnObjcMsgSend;
+    *u8 fnCGBitmapContextCreate;
+    *u8 fnCGBitmapContextCreateImage;
+    *u8 fnCGContextDrawImage;
+    *u8 fnCGColorSpaceCreateDeviceRGB;
+    *u8 fnCGImageRelease;
+    *u8 fnCGContextRelease;
+    *u8 fnCGColorSpaceRelease;
+
+    int nsApp;
+    int nsWindow;
+    int nsView;
+    int selNextEvent;
+    int selSendEvent;
+    int selSetTitle;
+    int selNeedsDisplay;
+    int selBackingScale;
+    int selType;
+    int selClose;
+    *u32 lastPixels;
+    int lastW;
+    int lastH;
+    *PlatformWindow owner;
+}
+
+fn macF64Bits(float x) => int {
+    float v = x;
+    return *(&v as *int);
+}
+
+fn macCstr(str s) => *u8 {
+    *u8 buf = alloc(s.len + 1);
+    if s.len > 0 { copy_bytes(buf, s.ptr, s.len); }
+    buf[s.len] = 0;
+    return buf;
+}
+
+fn macClass(*MacState st, str name) => int {
+    *u8 cs = macCstr(name);
+    int cls = ffiCall1(st.fnObjcGetClass, cs as int);
+    free(cs);
+    return cls;
+}
+
+fn macSel(*MacState st, str name) => int {
+    *u8 cs = macCstr(name);
+    int sel = ffiCall1(st.fnSelRegisterName, cs as int);
+    free(cs);
+    return sel;
+}
+
+fn macMsg0(*MacState st, int recv, int sel) => int => ffiCall2(st.fnObjcMsgSend, recv, sel);
+fn macMsg1(*MacState st, int recv, int sel, int a0) => int => ffiCall3(st.fnObjcMsgSend, recv, sel, a0);
+
+fn macPoll(*PlatformWindow w, int timeoutMs) => void {
+    *MacState st = w.nativeState as *MacState;
+    if st == null || st.nsApp == 0 { return; }
+    int modeCls = macClass(st, "NSString");
+    int selUtf8 = macSel(st, "stringWithUTF8String:");
+    *u8 modeCstr = macCstr("kCFRunLoopDefaultMode");
+    int nsMode = macMsg1(st, modeCls, selUtf8, modeCstr as int);
+    free(modeCstr);
+
+    int dateCls = macClass(st, "NSDate");
+    int untilDate = if timeoutMs > 0 {
+        int selDate = macSel(st, "dateWithTimeIntervalSinceNow:");
+        *int dargs = allocArray<int>(3);
+        *u8 dkinds = alloc(3);
+        dargs[0] = dateCls; dkinds[0] = 0;
+        dargs[1] = selDate; dkinds[1] = 0;
+        dargs[2] = macF64Bits((timeoutMs as float) / 1000.0); dkinds[2] = 1;
+        int d = ffi_call_abi(st.fnObjcMsgSend, dargs, dkinds, 3);
+        free(dargs as *u8);
+        free(dkinds);
+        d
+    } else {
+        macMsg0(st, dateCls, macSel(st, "distantPast"))
+    };
+
+    *int args = allocArray<int>(6);
+    args[0] = st.nsApp;
+    args[1] = st.selNextEvent;
+    args[2] = -1; // NSEventMaskAny
+    args[3] = untilDate;
+    args[4] = nsMode;
+    args[5] = 1; // dequeue = YES
+    int ev = ffi_call_abi(st.fnObjcMsgSend, args, null, 6);
+    free(args as *u8);
+    if ev != 0 {
+        macMsg1(st, st.nsApp, st.selSendEvent, ev);
+    }
+}
+
+fn macPresent(*PlatformWindow w, *Surface s) => void {
+    *MacState st = w.nativeState as *MacState;
+    if st == null || st.nsView == 0 || s == null || s.pixels == null { return; }
+    st.lastPixels = s.pixels;
+    st.lastW = s.width;
+    st.lastH = s.height;
+    macMsg1(st, st.nsView, st.selNeedsDisplay, 1);
+    surfaceClearDirty(s);
+}
+
+fn macSetTitle(*PlatformWindow w, str title) => void {
+    *MacState st = w.nativeState as *MacState;
+    if st == null || st.nsWindow == 0 { return; }
+    int strCls = macClass(st, "NSString");
+    *u8 cs = macCstr(title);
+    int nsTitle = macMsg1(st, strCls, macSel(st, "stringWithUTF8String:"), cs as int);
+    free(cs);
+    if nsTitle != 0 {
+        macMsg1(st, st.nsWindow, st.selSetTitle, nsTitle);
+    }
+}
+
+fn macClose(*PlatformWindow w) => void {
+    *MacState st = w.nativeState as *MacState;
+    if st == null { return; }
+    if st.nsWindow != 0 {
+        macMsg0(st, st.nsWindow, st.selClose);
+        st.nsWindow = 0;
+    }
+    free(st as *u8);
+    w.nativeState = null;
+}
+
+pub fn macosOpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
+    if os_id() != OS_MACOS {
+        return Result::Err(UiError::PlatformUnavailable("macOS backend requires macOS ARM64"));
+    }
+    *MacState st = allocZeroed<MacState>(1);
+    if st == null { return Result::Err(UiError::OutOfMemory); }
+    st.libObjc = openLib("/usr/lib/libobjc.A.dylib");
+    st.appKit = openLib("/System/Library/Frameworks/AppKit.framework/AppKit");
+    st.coreGfx = openLib("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+    if st.libObjc == null || st.appKit == null || st.coreGfx == null {
+        free(st as *u8);
+        return Result::Err(UiError::WindowCreateFailed("failed to load libobjc/AppKit/CoreGraphics"));
+    }
+
+    st.fnObjcGetClass = loadSym(st.libObjc, "objc_getClass");
+    st.fnSelRegisterName = loadSym(st.libObjc, "sel_registerName");
+    st.fnObjcMsgSend = loadSym(st.libObjc, "objc_msgSend");
+    st.fnCGBitmapContextCreate = loadSym(st.coreGfx, "CGBitmapContextCreate");
+    st.fnCGBitmapContextCreateImage = loadSym(st.coreGfx, "CGBitmapContextCreateImage");
+    st.fnCGContextDrawImage = loadSym(st.coreGfx, "CGContextDrawImage");
+    st.fnCGColorSpaceCreateDeviceRGB = loadSym(st.coreGfx, "CGColorSpaceCreateDeviceRGB");
+    st.fnCGImageRelease = loadSym(st.coreGfx, "CGImageRelease");
+    st.fnCGContextRelease = loadSym(st.coreGfx, "CGContextRelease");
+    st.fnCGColorSpaceRelease = loadSym(st.coreGfx, "CGColorSpaceRelease");
+
+    if st.fnObjcGetClass == null || st.fnSelRegisterName == null || st.fnObjcMsgSend == null {
+        free(st as *u8);
+        return Result::Err(UiError::WindowCreateFailed("missing Objective-C runtime symbols"));
+    }
+
+    int appCls = macClass(st, "NSApplication");
+    st.nsApp = macMsg0(st, appCls, macSel(st, "sharedApplication"));
+    macMsg1(st, st.nsApp, macSel(st, "setActivationPolicy:"), 0);
+
+    st.selNextEvent = macSel(st, "nextEventMatchingMask:untilDate:inMode:dequeue:");
+    st.selSendEvent = macSel(st, "sendEvent:");
+    st.selSetTitle = macSel(st, "setTitle:");
+    st.selNeedsDisplay = macSel(st, "setNeedsDisplay:");
+    st.selBackingScale = macSel(st, "backingScaleFactor");
+    st.selClose = macSel(st, "close");
+
+    // NSWindow initWithContentRect:styleMask:backing:defer: (4 consecutive f64 = NSRect HFA in D0..D3)
+    int winCls = macClass(st, "NSWindow");
+    int winAlloc = macMsg0(st, winCls, macSel(st, "alloc"));
+    int selInit = macSel(st, "initWithContentRect:styleMask:backing:defer:");
+    int styleMask = 1 | 2 | 4 | (if cfg.resizable { 8 } else { 0 }); // Titled | Closable | Miniaturizable | Resizable
+
+    *int args = allocArray<int>(9);
+    *u8 kinds = alloc(9);
+    args[0] = winAlloc; kinds[0] = 0;
+    args[1] = selInit;  kinds[1] = 0;
+    args[2] = macF64Bits(0.0); kinds[2] = 1;
+    args[3] = macF64Bits(0.0); kinds[3] = 1;
+    args[4] = macF64Bits(cfg.width as float); kinds[4] = 1;
+    args[5] = macF64Bits(cfg.height as float); kinds[5] = 1;
+    args[6] = styleMask; kinds[6] = 0;
+    args[7] = 2; // NSBackingStoreBuffered
+    args[8] = 0; // defer = NO
+    st.nsWindow = ffi_call_abi(st.fnObjcMsgSend, args, kinds, 9);
+    free(args as *u8);
+    free(kinds);
+
+    if st.nsWindow == 0 {
+        free(st as *u8);
+        return Result::Err(UiError::WindowCreateFailed("NSWindow init failed"));
+    }
+
+    st.nsView = macMsg0(st, st.nsWindow, macSel(st, "contentView"));
+    *int sargs = allocArray<int>(2);
+    sargs[0] = st.nsWindow;
+    sargs[1] = st.selBackingScale;
+    float scale = ffi_call_abi_f64(st.fnObjcMsgSend, sargs, null, 2);
+    free(sargs as *u8);
+    if scale < 0.5 { scale = 1.0; }
+
+    *PlatformWindow win = allocZeroed<PlatformWindow>(1);
+    *win = PlatformWindow {
+        kind: BACKEND_MACOS,
+        width: cfg.width,
+        height: cfg.height,
+        scale: scale,
+        open: true,
+        events: eventQueueNew(),
+        nativeState: st as *u8,
+        closeFn: macClose,
+        presentFn: macPresent,
+        pollFn: macPoll,
+        setTitleFn: macSetTitle,
+        setImeRectFn: null,
+    };
+    st.owner = win;
+
+    macSetTitle(win, cfg.title);
+    macMsg0(st, st.nsWindow, macSel(st, "center"));
+    macMsg1(st, st.nsWindow, macSel(st, "makeKeyAndOrderFront:"), 0);
+    macMsg1(st, st.nsApp, macSel(st, "activateIgnoringOtherApps:"), 1);
+    return Result::Ok(win);
+}
