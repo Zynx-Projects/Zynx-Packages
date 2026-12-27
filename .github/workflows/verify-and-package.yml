@@ -54,19 +54,96 @@ jobs:
         shell: bash
         env:
           ZYNX_REPO: ${{ vars.ZYNX_REPO || 'Zynx-Projects/Zynx' }}
-          GH_TOKEN: ${{ secrets.gh_token }}
+          GH_TOKEN: ${{ secrets.gh_token || github.token }}
         run: |
           python3 - <<'PY'
           import json
           import os
           import re
-          import sys
           import urllib.error
+          import urllib.parse
           import urllib.request
 
           repo = os.environ["ZYNX_REPO"].strip()
           if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
               raise SystemExit(f"error: invalid ZYNX_REPO {repo!r}")
+
+          tag_re = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+
+          def required_assets_for(ver: str):
+              return [
+                  f"zynx-{ver}-linux-x64.tar.gz",
+                  f"zynx-{ver}-windows-x64.zip",
+                  f"zynx-{ver}-macos-arm64.tar.gz",
+                  "SHA256SUMS.txt",
+              ]
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def resolve_via_redirect(repo_slug: str):
+              opener = urllib.request.build_opener(NoRedirect())
+              latest_url = f"https://github.com/{repo_slug}/releases/latest"
+              req = urllib.request.Request(latest_url, method="HEAD", headers={"User-Agent": "Zynx-Packages-CI"})
+              loc = ""
+              try:
+                  with opener.open(req, timeout=30) as resp:
+                      loc = resp.headers.get("Location", "")
+              except urllib.error.HTTPError as exc:
+                  if exc.code in (301, 302, 303, 307, 308):
+                      loc = exc.headers.get("Location", "")
+                  else:
+                      raise SystemExit(f"error: fallback redirect HTTP {exc.code} for {latest_url}")
+              if not loc:
+                  raise SystemExit(f"error: no redirect Location returned by {latest_url}")
+              resolved = urllib.parse.urljoin(latest_url, loc)
+              m = re.fullmatch(rf"https://github\.com/{re.escape(repo_slug)}/releases/tag/([^/?#]+)", resolved)
+              if not m:
+                  raise SystemExit(f"error: unexpected redirect URL from {latest_url}: {resolved}")
+              tag_name = urllib.parse.unquote(m.group(1))
+              if not tag_re.fullmatch(tag_name):
+                  raise SystemExit(
+                      f"error: latest release tag {tag_name!r} is not a strict stable tag v<MAJOR>.<MINOR>.<PATCH>"
+                  )
+              ver = tag_name[1:]
+              missing = []
+              for name in required_assets_for(ver):
+                  asset_url = f"https://github.com/{repo_slug}/releases/download/{tag_name}/{name}"
+                  areq = urllib.request.Request(asset_url, method="HEAD", headers={"User-Agent": "Zynx-Packages-CI"})
+                  try:
+                      with opener.open(areq, timeout=30) as resp:
+                          if resp.status != 200:
+                              missing.append(name)
+                  except urllib.error.HTTPError as exc:
+                      if exc.code in (301, 302, 303, 307, 308):
+                          aloc = urllib.parse.urljoin(asset_url, exc.headers.get("Location", ""))
+                          host = (urllib.parse.urlparse(aloc).hostname or "").lower()
+                          if not host.endswith(".githubusercontent.com"):
+                              missing.append(name)
+                      elif exc.code == 405:
+                          greq = urllib.request.Request(
+                              asset_url, headers={"User-Agent": "Zynx-Packages-CI", "Range": "bytes=0-0"}
+                          )
+                          try:
+                              with opener.open(greq, timeout=30) as gresp:
+                                  if gresp.status not in (200, 206):
+                                      missing.append(name)
+                          except urllib.error.HTTPError as gexc:
+                              if gexc.code in (301, 302, 303, 307, 308):
+                                  aloc = urllib.parse.urljoin(asset_url, gexc.headers.get("Location", ""))
+                                  host = (urllib.parse.urlparse(aloc).hostname or "").lower()
+                                  if not host.endswith(".githubusercontent.com"):
+                                      missing.append(name)
+                              else:
+                                  missing.append(name)
+                      else:
+                          missing.append(name)
+              if missing:
+                  raise SystemExit(
+                      f"error: Zynx release {repo_slug}@{tag_name} is missing required assets: {', '.join(missing)}"
+                  )
+              return tag_name, ver
 
           api_url = f"https://api.github.com/repos/{repo}/releases/latest"
           headers = {
@@ -78,37 +155,37 @@ jobs:
           if token:
               headers["Authorization"] = f"Bearer {token}"
 
+          tag = ""
+          ver = ""
           req = urllib.request.Request(api_url, headers=headers)
           try:
               with urllib.request.urlopen(req, timeout=30) as resp:
                   data = json.loads(resp.read().decode("utf-8"))
+              if data.get("draft") is not False:
+                  raise SystemExit("error: resolved release is a draft; only stable releases are allowed")
+              if data.get("prerelease") is not False:
+                  raise SystemExit("error: resolved release is a prerelease; only stable releases are allowed")
+              tag = str(data.get("tag_name", "")).strip()
+              if not tag_re.fullmatch(tag):
+                  raise SystemExit(
+                      f"error: latest release tag {tag!r} is not a strict stable tag v<MAJOR>.<MINOR>.<PATCH>"
+                  )
+              ver = tag[1:]
+              present = {str(a.get("name", "")) for a in data.get("assets", [])}
+              missing = [name for name in required_assets_for(ver) if name not in present]
+              if missing:
+                  raise SystemExit(
+                      f"error: Zynx release {repo}@{tag} is missing required assets: {', '.join(missing)}"
+                  )
           except urllib.error.HTTPError as exc:
               body = exc.read().decode("utf-8", errors="replace")
-              raise SystemExit(f"error: GitHub API {exc.code} for {api_url}: {body}")
-
-          if data.get("draft") is not False:
-              raise SystemExit("error: resolved release is a draft; only stable releases are allowed")
-          if data.get("prerelease") is not False:
-              raise SystemExit("error: resolved release is a prerelease; only stable releases are allowed")
-
-          tag = str(data.get("tag_name", "")).strip()
-          if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag):
-              raise SystemExit(
-                  f"error: latest release tag {tag!r} is not a strict stable tag v<MAJOR>.<MINOR>.<PATCH>"
-              )
-          ver = tag[1:]
-          required_assets = [
-              f"zynx-{ver}-linux-x64.tar.gz",
-              f"zynx-{ver}-windows-x64.zip",
-              f"zynx-{ver}-macos-arm64.tar.gz",
-              "SHA256SUMS.txt",
-          ]
-          present = {str(a.get("name", "")) for a in data.get("assets", [])}
-          missing = [name for name in required_assets if name not in present]
-          if missing:
-              raise SystemExit(
-                  f"error: Zynx release {repo}@{tag} is missing required assets: {', '.join(missing)}"
-              )
+              if exc.code in (403, 429):
+                  print(
+                      f"warning: GitHub API {exc.code} for {api_url}; falling back to web /releases/latest redirect"
+                  )
+                  tag, ver = resolve_via_redirect(repo)
+              else:
+                  raise SystemExit(f"error: GitHub API {exc.code} for {api_url}: {body}")
 
           base_url = f"https://github.com/{repo}/releases/download/{tag}"
           binfmt_url = f"https://raw.githubusercontent.com/{repo}/{tag}/scripts/verify_binfmt.py"
