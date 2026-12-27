@@ -132,7 +132,7 @@ bash scripts/verify.sh --zynx-home <zynx-dir> --bin-dir <zynx-dir>
 
 ```bash
 python3 scripts/validate_version.py --version-file VERSION --zynx-version 0.6.0
-python3 scripts/validate_version.py --version-file VERSION --tag V0.0.0 --zynx-version 0.6.0 --check-git-tags
+python3 scripts/validate_version.py --version-file VERSION --tag V0.1.0 --zynx-version 0.6.0 --check-git-tags
 ```
 
 ## CI/CD 与发布
