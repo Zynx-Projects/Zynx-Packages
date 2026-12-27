@@ -1,0 +1,473 @@
+name: Verify & Package (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "Global release tag (V<MAJOR>.<MINOR>.<PATCH>) on tag pushes"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      gh_token:
+        description: "Optional token for GitHub API requests to avoid anonymous rate limits"
+        required: false
+    outputs:
+      global_version:
+        description: "Validated global package-set version (V<MAJOR>.<MINOR>.<PATCH>)"
+        value: ${{ jobs.resolve-toolchain.outputs.global_version }}
+      zynx_tag:
+        description: "Resolved latest stable Zynx release tag"
+        value: ${{ jobs.resolve-toolchain.outputs.zynx_tag }}
+      zynx_version:
+        description: "Resolved latest stable Zynx version without leading 'v'"
+        value: ${{ jobs.resolve-toolchain.outputs.zynx_version }}
+      zynxc_version:
+        description: "Output of zynxc --version"
+        value: ${{ jobs.aggregate-and-index.outputs.zynxc_version }}
+      zxpkg_version:
+        description: "Output of zxpkg --version"
+        value: ${{ jobs.aggregate-and-index.outputs.zxpkg_version }}
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-toolchain:
+    name: Resolve Latest Stable Zynx Release & Validate VERSION
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      global_version: ${{ steps.ver.outputs.global_version }}
+      zynx_repo: ${{ steps.zynx.outputs.zynx_repo }}
+      zynx_tag: ${{ steps.zynx.outputs.zynx_tag }}
+      zynx_version: ${{ steps.zynx.outputs.zynx_version }}
+      release_base_url: ${{ steps.zynx.outputs.release_base_url }}
+      binfmt_url: ${{ steps.zynx.outputs.binfmt_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve latest stable Zynx release & verify required assets
+        id: zynx
+        shell: bash
+        env:
+          ZYNX_REPO: ${{ vars.ZYNX_REPO || 'Zynx-Projects/Zynx' }}
+          GH_TOKEN: ${{ secrets.gh_token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ["ZYNX_REPO"].strip()
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+              raise SystemExit(f"error: invalid ZYNX_REPO {repo!r}")
+
+          api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "Zynx-Packages-CI",
+          }
+          token = os.environ.get("GH_TOKEN", "").strip()
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          req = urllib.request.Request(api_url, headers=headers)
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              body = exc.read().decode("utf-8", errors="replace")
+              raise SystemExit(f"error: GitHub API {exc.code} for {api_url}: {body}")
+
+          if data.get("draft") is not False:
+              raise SystemExit("error: resolved release is a draft; only stable releases are allowed")
+          if data.get("prerelease") is not False:
+              raise SystemExit("error: resolved release is a prerelease; only stable releases are allowed")
+
+          tag = str(data.get("tag_name", "")).strip()
+          if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag):
+              raise SystemExit(
+                  f"error: latest release tag {tag!r} is not a strict stable tag v<MAJOR>.<MINOR>.<PATCH>"
+              )
+          ver = tag[1:]
+          required_assets = [
+              f"zynx-{ver}-linux-x64.tar.gz",
+              f"zynx-{ver}-windows-x64.zip",
+              f"zynx-{ver}-macos-arm64.tar.gz",
+              "SHA256SUMS.txt",
+          ]
+          present = {str(a.get("name", "")) for a in data.get("assets", [])}
+          missing = [name for name in required_assets if name not in present]
+          if missing:
+              raise SystemExit(
+                  f"error: Zynx release {repo}@{tag} is missing required assets: {', '.join(missing)}"
+              )
+
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+          binfmt_url = f"https://raw.githubusercontent.com/{repo}/{tag}/scripts/verify_binfmt.py"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as fh:
+              fh.write(f"zynx_repo={repo}\n")
+              fh.write(f"zynx_tag={tag}\n")
+              fh.write(f"zynx_version={ver}\n")
+              fh.write(f"release_base_url={base_url}\n")
+              fh.write(f"binfmt_url={binfmt_url}\n")
+          print(f"Resolved latest stable Zynx release: {repo}@{tag}")
+          PY
+
+      - name: Validate global VERSION rules against resolved Zynx major version
+        id: ver
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ZYNX_VERSION: ${{ steps.zynx.outputs.zynx_version }}
+        run: |
+          args=(--version-file VERSION --zynx-version "$ZYNX_VERSION" --github-output "$GITHUB_OUTPUT")
+          if [[ -n "$RELEASE_TAG" ]]; then
+            args+=(--tag "$RELEASE_TAG" --check-git-tags)
+          fi
+          python3 scripts/validate_version.py "${args[@]}"
+
+  build-and-verify:
+    name: Build & Verify (${{ matrix.label }})
+    needs: resolve-toolchain
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            is_windows: false
+          - label: windows-x64
+            os: windows-latest
+            archive_ext: zip
+            is_windows: true
+          - label: macos-arm64
+            os: macos-latest
+            archive_ext: tar.gz
+            is_windows: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download, verify SHA-256 & extract Zynx toolchain (POSIX)
+        if: ${{ !matrix.is_windows }}
+        id: tc_posix
+        shell: bash
+        env:
+          TARGET_LABEL: ${{ matrix.label }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          ZYNX_VERSION: ${{ needs.resolve-toolchain.outputs.zynx_version }}
+          RELEASE_BASE_URL: ${{ needs.resolve-toolchain.outputs.release_base_url }}
+          BINFMT_URL: ${{ needs.resolve-toolchain.outputs.binfmt_url }}
+        run: |
+          set -euo pipefail
+          dl_dir="$RUNNER_TEMP/zynx-dl"
+          tc_dir="$RUNNER_TEMP/zynx-toolchain"
+          archive="zynx-${ZYNX_VERSION}-${TARGET_LABEL}.${ARCHIVE_EXT}"
+          rm -rf "$dl_dir" "$tc_dir"
+          mkdir -p "$dl_dir" "$tc_dir/scripts"
+
+          curl --fail --show-error --location --retry 3 --retry-delay 2 \
+            -o "$dl_dir/SHA256SUMS.txt" "$RELEASE_BASE_URL/SHA256SUMS.txt"
+          curl --fail --show-error --location --retry 3 --retry-delay 2 \
+            -o "$dl_dir/$archive" "$RELEASE_BASE_URL/$archive"
+
+          expected="$(awk -v f="$archive" '$2 == f {print tolower($1)}' "$dl_dir/SHA256SUMS.txt" | head -n1)"
+          if [[ -z "$expected" ]]; then
+            echo "error: $archive not listed in SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$dl_dir/$archive" | awk '{print tolower($1)}')"
+          else
+            actual="$(shasum -a 256 "$dl_dir/$archive" | awk '{print tolower($1)}')"
+          fi
+          if [[ "$actual" != "$expected" ]]; then
+            echo "error: SHA-256 mismatch for $archive: expected $expected, got $actual" >&2
+            exit 1
+          fi
+          echo "[ok] Verified SHA-256 for $archive ($actual)"
+
+          tar -xzf "$dl_dir/$archive" --strip-components=1 -C "$tc_dir"
+          chmod +x "$tc_dir/zynxc" "$tc_dir/zxpkg"
+          test -f "$tc_dir/std/std.zm"
+
+          curl --fail --show-error --location --retry 3 --retry-delay 2 \
+            -o "$tc_dir/scripts/verify_binfmt.py" "$BINFMT_URL"
+          test -s "$tc_dir/scripts/verify_binfmt.py"
+
+          zynxc_ver="$("$tc_dir/zynxc" --version | head -n1 | tr -d '\r')"
+          zxpkg_ver="$("$tc_dir/zxpkg" --version | head -n1 | tr -d '\r')"
+          python3 - "$ZYNX_VERSION" "$zynxc_ver" "$zxpkg_ver" <<'PY'
+          import re, sys
+          ver, zc, zp = sys.argv[1], sys.argv[2], sys.argv[3]
+          esc = re.escape(ver)
+          if not re.match(rf"^zynxc {esc}($|\s)", zc):
+              raise SystemExit(f"error: zynxc --version mismatch: {zc!r} (expected {ver})")
+          if not re.match(rf"^zxpkg {esc}($|\s)", zp):
+              raise SystemExit(f"error: zxpkg --version mismatch: {zp!r} (expected {ver})")
+          PY
+          echo "toolchain_dir=$tc_dir" >> "$GITHUB_OUTPUT"
+          echo "zynxc_version=$zynxc_ver" >> "$GITHUB_OUTPUT"
+          echo "zxpkg_version=$zxpkg_ver" >> "$GITHUB_OUTPUT"
+          echo "[ok] $zynxc_ver / $zxpkg_ver"
+
+      - name: Build & verify packages (POSIX)
+        if: ${{ !matrix.is_windows }}
+        shell: bash
+        env:
+          TOOLCHAIN_DIR: ${{ steps.tc_posix.outputs.toolchain_dir }}
+        run: |
+          bash scripts/build.sh --zynx-home "$TOOLCHAIN_DIR" --bin-dir "$TOOLCHAIN_DIR"
+          bash scripts/verify.sh --zynx-home "$TOOLCHAIN_DIR" --bin-dir "$TOOLCHAIN_DIR"
+
+      - name: Write build-meta.json (POSIX)
+        if: ${{ !matrix.is_windows }}
+        shell: bash
+        env:
+          TARGET_LABEL: ${{ matrix.label }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+          GLOBAL_VERSION: ${{ needs.resolve-toolchain.outputs.global_version }}
+          ZYNX_REPO: ${{ needs.resolve-toolchain.outputs.zynx_repo }}
+          ZYNX_TAG: ${{ needs.resolve-toolchain.outputs.zynx_tag }}
+          ZYNX_VERSION: ${{ needs.resolve-toolchain.outputs.zynx_version }}
+          ZYNXC_VERSION: ${{ steps.tc_posix.outputs.zynxc_version }}
+          ZXPKG_VERSION: ${{ steps.tc_posix.outputs.zxpkg_version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          meta = {
+              "target": os.environ["TARGET_LABEL"],
+              "runner_os": os.environ["RUNNER_OS_NAME"],
+              "global_version": os.environ["GLOBAL_VERSION"],
+              "zynx_repo": os.environ["ZYNX_REPO"],
+              "zynx_tag": os.environ["ZYNX_TAG"],
+              "zynx_version": os.environ["ZYNX_VERSION"],
+              "zynxc_version": os.environ["ZYNXC_VERSION"],
+              "zxpkg_version": os.environ["ZXPKG_VERSION"],
+              "commit_sha": os.environ["COMMIT_SHA"],
+          }
+          out = pathlib.Path("dist/build-meta.json")
+          out.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8", newline="\n")
+          PY
+
+      - name: Download, verify SHA-256 & extract Zynx toolchain (Windows)
+        if: matrix.is_windows
+        id: tc_win
+        shell: pwsh
+        env:
+          TARGET_LABEL: ${{ matrix.label }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          ZYNX_VERSION: ${{ needs.resolve-toolchain.outputs.zynx_version }}
+          RELEASE_BASE_URL: ${{ needs.resolve-toolchain.outputs.release_base_url }}
+          BINFMT_URL: ${{ needs.resolve-toolchain.outputs.binfmt_url }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dlDir = Join-Path $env:RUNNER_TEMP "zynx-dl"
+          $tcDir = Join-Path $env:RUNNER_TEMP "zynx-toolchain"
+          $archive = "zynx-$($env:ZYNX_VERSION)-$($env:TARGET_LABEL).$($env:ARCHIVE_EXT)"
+          Remove-Item -Recurse -Force $dlDir, $tcDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $dlDir, (Join-Path $tcDir "scripts") | Out-Null
+
+          curl.exe --fail --show-error --location --retry 3 --retry-delay 2 `
+            -o (Join-Path $dlDir "SHA256SUMS.txt") "$($env:RELEASE_BASE_URL)/SHA256SUMS.txt"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download SHA256SUMS.txt" }
+          curl.exe --fail --show-error --location --retry 3 --retry-delay 2 `
+            -o (Join-Path $dlDir $archive) "$($env:RELEASE_BASE_URL)/$archive"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $archive" }
+
+          $expected = $null
+          foreach ($raw in [System.IO.File]::ReadAllLines((Join-Path $dlDir "SHA256SUMS.txt"))) {
+            $line = $raw.Trim()
+            if ($line.Length -eq 0) { continue }
+            $parts = $line -split '\s+', 2
+            if ($parts.Count -eq 2 -and $parts[1] -eq $archive) {
+              $expected = $parts[0].ToLowerInvariant()
+              break
+            }
+          }
+          if (-not $expected) { throw "$archive not listed in SHA256SUMS.txt" }
+          $actual = (Get-FileHash -Path (Join-Path $dlDir $archive) -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for ${archive}: expected $expected, got $actual"
+          }
+          Write-Host "[ok] Verified SHA-256 for $archive ($actual)"
+
+          Expand-Archive -Path (Join-Path $dlDir $archive) -DestinationPath $tcDir -Force
+          foreach ($req in @("zynxc.exe", "zxpkg.exe", "std/std.zm")) {
+            if (-not (Test-Path (Join-Path $tcDir $req))) {
+              throw "Missing extracted toolchain file: $req"
+            }
+          }
+
+          $binfmtPath = Join-Path $tcDir "scripts/verify_binfmt.py"
+          curl.exe --fail --show-error --location --retry 3 --retry-delay 2 `
+            -o $binfmtPath $env:BINFMT_URL
+          if ($LASTEXITCODE -ne 0 -or (Get-Item $binfmtPath).Length -eq 0) {
+            throw "Failed to download verify_binfmt.py"
+          }
+
+          $zynxcVer = ((& (Join-Path $tcDir "zynxc.exe") --version | Select-Object -First 1) -as [string]).Trim()
+          $zxpkgVer = ((& (Join-Path $tcDir "zxpkg.exe") --version | Select-Object -First 1) -as [string]).Trim()
+          $esc = [regex]::Escape($env:ZYNX_VERSION)
+          if ($zynxcVer -notmatch "^zynxc $esc($|\s)") {
+            throw "zynxc --version mismatch: '$zynxcVer' (expected $($env:ZYNX_VERSION))"
+          }
+          if ($zxpkgVer -notmatch "^zxpkg $esc($|\s)") {
+            throw "zxpkg --version mismatch: '$zxpkgVer' (expected $($env:ZYNX_VERSION))"
+          }
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "toolchain_dir=$tcDir"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zynxc_version=$zynxcVer"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zxpkg_version=$zxpkgVer"
+          Write-Host "[ok] $zynxcVer / $zxpkgVer"
+
+      - name: Build & verify packages (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        env:
+          TOOLCHAIN_DIR: ${{ steps.tc_win.outputs.toolchain_dir }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          pwsh -NoProfile -File scripts/build.ps1 -ZynxHome $env:TOOLCHAIN_DIR -BinDir $env:TOOLCHAIN_DIR
+          if ($LASTEXITCODE -ne 0) { throw "scripts/build.ps1 failed" }
+          pwsh -NoProfile -File scripts/verify.ps1 -ZynxHome $env:TOOLCHAIN_DIR -BinDir $env:TOOLCHAIN_DIR
+          if ($LASTEXITCODE -ne 0) { throw "scripts/verify.ps1 failed" }
+
+      - name: Write build-meta.json (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        env:
+          TARGET_LABEL: ${{ matrix.label }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+          GLOBAL_VERSION: ${{ needs.resolve-toolchain.outputs.global_version }}
+          ZYNX_REPO: ${{ needs.resolve-toolchain.outputs.zynx_repo }}
+          ZYNX_TAG: ${{ needs.resolve-toolchain.outputs.zynx_tag }}
+          ZYNX_VERSION: ${{ needs.resolve-toolchain.outputs.zynx_version }}
+          ZYNXC_VERSION: ${{ steps.tc_win.outputs.zynxc_version }}
+          ZXPKG_VERSION: ${{ steps.tc_win.outputs.zxpkg_version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $meta = [ordered]@{
+            target        = $env:TARGET_LABEL
+            runner_os     = $env:RUNNER_OS_NAME
+            global_version = $env:GLOBAL_VERSION
+            zynx_repo     = $env:ZYNX_REPO
+            zynx_tag      = $env:ZYNX_TAG
+            zynx_version  = $env:ZYNX_VERSION
+            zynxc_version = $env:ZYNXC_VERSION
+            zxpkg_version = $env:ZXPKG_VERSION
+            commit_sha    = $env:COMMIT_SHA
+          }
+          $json = ($meta | ConvertTo-Json) -replace "`r`n", "`n"
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist/build-meta.json"), "$json`n", [System.Text.UTF8Encoding]::new($false))
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.label }}
+          if-no-files-found: error
+          path: |
+            dist/*.zp
+            dist/SHA256SUMS
+            dist/build-meta.json
+
+  aggregate-and-index:
+    name: Cross-Platform Determinism Check & Index Generation
+    needs: [resolve-toolchain, build-and-verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      zynxc_version: ${{ steps.meta.outputs.zynxc_version }}
+      zxpkg_version: ${{ steps.meta.outputs.zxpkg_version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          path: artifacts
+
+      - name: Verify cross-platform .zp byte equality
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref_dir="artifacts/packages-linux-x64"
+          test -d "$ref_dir"
+          for other in windows-x64 macos-arm64; do
+            other_dir="artifacts/packages-${other}"
+            test -d "$other_dir"
+            diff -u "$ref_dir/SHA256SUMS" "$other_dir/SHA256SUMS"
+            ref_files="$(cd "$ref_dir" && find . -maxdepth 1 -type f -name '*.zp' | sort)"
+            other_files="$(cd "$other_dir" && find . -maxdepth 1 -type f -name '*.zp' | sort)"
+            if [[ "$ref_files" != "$other_files" ]]; then
+              echo "error: .zp file set mismatch between linux-x64 and $other" >&2
+              exit 1
+            fi
+            while IFS= read -r f; do
+              [[ -z "$f" ]] && continue
+              cmp "$ref_dir/$f" "$other_dir/$f"
+              echo "[ok] Byte-identical across linux-x64 and ${other}: ${f#./}"
+            done <<< "$ref_files"
+          done
+          rm -rf bundle
+          mkdir -p bundle
+          cp "$ref_dir"/*.zp "$ref_dir/SHA256SUMS" bundle/
+
+      - name: Generate index.json, VERSION_INFO.txt & step summary
+        id: meta
+        shell: bash
+        env:
+          GLOBAL_VERSION: ${{ needs.resolve-toolchain.outputs.global_version }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ZYNX_REPO: ${{ needs.resolve-toolchain.outputs.zynx_repo }}
+          ZYNX_TAG: ${{ needs.resolve-toolchain.outputs.zynx_tag }}
+          ZYNX_VERSION: ${{ needs.resolve-toolchain.outputs.zynx_version }}
+          REPOSITORY: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          commit_time="$(git show -s --format=%cI HEAD)"
+          python3 scripts/generate_index.py \
+            --packages-dir packages \
+            --artifacts-dir bundle \
+            --meta-dir artifacts \
+            --out-index bundle/index.json \
+            --out-version-info bundle/VERSION_INFO.txt \
+            --out-summary "$GITHUB_STEP_SUMMARY" \
+            --global-version "$GLOBAL_VERSION" \
+            --repository "$REPOSITORY" \
+            --ref "$REF_NAME" \
+            --commit "$COMMIT_SHA" \
+            --commit-time "$commit_time" \
+            --release-tag "$RELEASE_TAG" \
+            --zynx-repo "$ZYNX_REPO" \
+            --zynx-tag "$ZYNX_TAG" \
+            --zynx-version "$ZYNX_VERSION"
+          python3 - <<'PY'
+          import json, os, pathlib
+          m = json.loads(pathlib.Path("artifacts/packages-linux-x64/build-meta.json").read_text(encoding="utf-8"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as fh:
+              fh.write(f"zynxc_version={m['zynxc_version']}\n")
+              fh.write(f"zxpkg_version={m['zxpkg_version']}\n")
+          PY
+
+      - name: Upload combined package bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: zynx-packages-bundle
+          if-no-files-found: error
+          path: bundle/*

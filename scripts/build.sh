@@ -3,16 +3,26 @@ set -euo pipefail
 
 PKG_FILTER=""
 ZYNX_HOME="${ZYNX_HOME:-}"
+BIN_DIR="${ZYNX_BIN_DIR:-}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="$REPO_ROOT/dist"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --package) PKG_FILTER="$2"; shift 2 ;;
-    --zynx-home) ZYNX_HOME="$2"; shift 2 ;;
-    --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --package)
+      [[ $# -lt 2 ]] && { echo "Missing value for --package" >&2; exit 2; }
+      PKG_FILTER="$2"; shift 2 ;;
+    --zynx-home)
+      [[ $# -lt 2 ]] && { echo "Missing value for --zynx-home" >&2; exit 2; }
+      ZYNX_HOME="$2"; shift 2 ;;
+    --bin-dir)
+      [[ $# -lt 2 ]] && { echo "Missing value for --bin-dir" >&2; exit 2; }
+      BIN_DIR="$2"; shift 2 ;;
+    --out-dir)
+      [[ $# -lt 2 ]] && { echo "Missing value for --out-dir" >&2; exit 2; }
+      OUT_DIR="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: scripts/build.sh [--package <zx-name>] [--zynx-home <dir>] [--out-dir <dir>]"
+      echo "Usage: scripts/build.sh [--package <zx-name>] [--zynx-home <dir>] [--bin-dir <dir>] [--out-dir <dir>]"
       exit 0
       ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -28,7 +38,15 @@ case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) EXE_SUFFIX=".exe" ;;
 esac
 
-BIN_ROOT="$ZYNX_HOME/target/bootstrap-native"
+LOCAL_TOOLCHAIN="$REPO_ROOT/.toolchain"
+if [[ -n "$BIN_DIR" ]]; then
+  BIN_ROOT="$BIN_DIR"
+elif [[ -f "$LOCAL_TOOLCHAIN/zxpkg$EXE_SUFFIX" && -f "$LOCAL_TOOLCHAIN/zynxc$EXE_SUFFIX" ]]; then
+  BIN_ROOT="$LOCAL_TOOLCHAIN"
+  echo "[info] Using local toolchain override: $BIN_ROOT"
+else
+  BIN_ROOT="$ZYNX_HOME/target/bootstrap-native"
+fi
 ZXPKG="$BIN_ROOT/zxpkg$EXE_SUFFIX"
 ZYNXC="$BIN_ROOT/zynxc$EXE_SUFFIX"
 if [[ ! -f "$ZYNXC" ]]; then

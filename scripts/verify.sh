@@ -3,18 +3,28 @@ set -euo pipefail
 
 PKG_FILTER=""
 ZYNX_HOME="${ZYNX_HOME:-}"
+BIN_DIR="${ZYNX_BIN_DIR:-}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="$REPO_ROOT/dist"
 KEEP_WORK=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --package) PKG_FILTER="$2"; shift 2 ;;
-    --zynx-home) ZYNX_HOME="$2"; shift 2 ;;
-    --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --package)
+      [[ $# -lt 2 ]] && { echo "Missing value for --package" >&2; exit 2; }
+      PKG_FILTER="$2"; shift 2 ;;
+    --zynx-home)
+      [[ $# -lt 2 ]] && { echo "Missing value for --zynx-home" >&2; exit 2; }
+      ZYNX_HOME="$2"; shift 2 ;;
+    --bin-dir)
+      [[ $# -lt 2 ]] && { echo "Missing value for --bin-dir" >&2; exit 2; }
+      BIN_DIR="$2"; shift 2 ;;
+    --out-dir)
+      [[ $# -lt 2 ]] && { echo "Missing value for --out-dir" >&2; exit 2; }
+      OUT_DIR="$2"; shift 2 ;;
     --keep-work) KEEP_WORK=1; shift ;;
     -h|--help)
-      echo "Usage: scripts/verify.sh [--package <zx-name>] [--zynx-home <dir>] [--out-dir <dir>] [--keep-work]"
+      echo "Usage: scripts/verify.sh [--package <zx-name>] [--zynx-home <dir>] [--bin-dir <dir>] [--out-dir <dir>] [--keep-work]"
       exit 0
       ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -32,7 +42,15 @@ case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) HOST_TARGET="windows-x64"; EXE_SUFFIX=".exe" ;;
 esac
 
-BIN_ROOT="$ZYNX_HOME/target/bootstrap-native"
+LOCAL_TOOLCHAIN="$REPO_ROOT/.toolchain"
+if [[ -n "$BIN_DIR" ]]; then
+  BIN_ROOT="$BIN_DIR"
+elif [[ -f "$LOCAL_TOOLCHAIN/zxpkg$EXE_SUFFIX" && -f "$LOCAL_TOOLCHAIN/zynxc$EXE_SUFFIX" ]]; then
+  BIN_ROOT="$LOCAL_TOOLCHAIN"
+  echo "[info] Using local toolchain override: $BIN_ROOT"
+else
+  BIN_ROOT="$ZYNX_HOME/target/bootstrap-native"
+fi
 ZXPKG="$BIN_ROOT/zxpkg$EXE_SUFFIX"
 ZYNXC="$BIN_ROOT/zynxc$EXE_SUFFIX"
 if [[ ! -f "$ZYNXC" ]]; then
@@ -59,6 +77,28 @@ sha256_file() {
   else
     shasum -a 256 "$1" | awk '{print tolower($1)}'
   fi
+}
+
+parse_manifest_field() {
+  local file="$1" field="$2"
+  python3 - "$file" "$field" <<'PY'
+import sys
+path, field = sys.argv[1], sys.argv[2]
+in_sec = False
+for raw in open(path, encoding="utf-8"):
+    line = raw.strip()
+    if not line or line.startswith("#") or line.startswith("//"):
+        continue
+    if line.startswith("["):
+        in_sec = True
+        continue
+    if in_sec or "=" not in line:
+        continue
+    k, v = [p.strip() for p in line.split("=", 1)]
+    if k == field:
+        print(v.strip('"'))
+        break
+PY
 }
 
 verify_zp_layout() {
@@ -154,6 +194,14 @@ trap cleanup EXIT
 PACKAGES_ROOT="$REPO_ROOT/packages"
 PKG_DIRS=()
 if [[ -n "$PKG_FILTER" ]]; then
+  if [[ ! "$PKG_FILTER" =~ ^zx-[A-Za-z0-9._-]+$ ]]; then
+    echo "Invalid package name '$PKG_FILTER': must start with 'zx-'." >&2
+    exit 1
+  fi
+  if [[ ! -d "$PACKAGES_ROOT/$PKG_FILTER" ]]; then
+    echo "Package directory not found: $PACKAGES_ROOT/$PKG_FILTER" >&2
+    exit 1
+  fi
   PKG_DIRS=("$PACKAGES_ROOT/$PKG_FILTER")
 else
   while IFS= read -r d; do
@@ -161,10 +209,19 @@ else
   done < <(find "$PACKAGES_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'zx-*' | sort)
 fi
 
+if [[ ${#PKG_DIRS[@]} -eq 0 ]]; then
+  echo "No zx-* package directories found under $PACKAGES_ROOT." >&2
+  exit 1
+fi
+
 for dir in "${PKG_DIRS[@]}"; do
   mf="$dir/manifest.zm"
-  name="$(python3 -c 'import sys; [print(l.split("=",1)[1].strip().strip("\"")) for l in open(sys.argv[1]) if l.strip().startswith("name")]' "$mf" | head -n1)"
-  version="$(python3 -c 'import sys; [print(l.split("=",1)[1].strip().strip("\"")) for l in open(sys.argv[1]) if l.strip().startswith("version")]' "$mf" | head -n1)"
+  if [[ ! -f "$mf" ]]; then
+    echo "Missing manifest.zm in $dir" >&2
+    exit 1
+  fi
+  name="$(parse_manifest_field "$mf" name)"
+  version="$(parse_manifest_field "$mf" version)"
   zp_name="${name}-${version}.zp"
   zp_path="$OUT_DIR/$zp_name"
 
@@ -197,7 +254,7 @@ for dir in "${PKG_DIRS[@]}"; do
   "$ZXPKG" verify --dir "$consumer"
   list_out="$("$ZXPKG" list --dir "$consumer")"
   echo "$list_out"
-  echo "$list_out" | grep -q "$name" && echo "$list_out" | grep -q "$version" && echo "$list_out" | grep -q " ok"
+  echo "$list_out" | grep -q "$name" && echo "$list_out" | grep -q "$version" && echo "$list_out" | grep -Eq '(^|[[:space:]])ok($|[[:space:]])'
   echo "[ok] zxpkg import/verify/list verified for $name"
 
   lib_dir="$WORK_DIR/libs-$name"
@@ -246,6 +303,7 @@ EOF
     echo "[ok] verify_binfmt.py passed for $name artifacts"
   fi
 
+  chmod +x "$host_bin"
   run_out="$("$host_bin")"
   if [[ -f "$pkg_test_main" && -f "$pkg_test_expected" ]]; then
     if ! python3 - "$pkg_test_expected" "$run_out" "$name" <<'PY'
