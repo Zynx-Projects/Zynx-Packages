@@ -139,8 +139,8 @@ python3 scripts/validate_version.py --version-file VERSION --tag V0.1.0 --zynx-v
 
 仓库采用 GitHub Actions（对齐 `Zynx` 仓库的 Node 24 主版本 Actions）：
 
-- **`.github/workflows/ci.yml`**：在 `push main`、`pull_request`、`workflow_dispatch` 触发，调用可复用工作流并自动上传 `zynx-packages-bundle` Artifact。
-- **`.github/workflows/release.yml`**：在推送 `V*` 全局版本 tag 或 `workflow_dispatch` 触发；推送 `V*` tag 时自动发布正式 GitHub Release（`prerelease: false`）。
+- **`.github/workflows/ci.yml`**：在 `push main`、`push tags: ["V*"]`、`pull_request`、`workflow_dispatch` 触发，调用可复用工作流并自动上传 `zynx-packages-bundle` Artifact（推送 `V*` tag 时同时传入 `release_tag` 以校验版本并写入 `index.json` 的 `download_url`）。
+- **`.github/workflows/release.yml`**：通过 `workflow_run` 监听 `CI` 工作流完成事件，仅当 `V*` tag 的 `CI` **全部通过**后自动触发，复用该次通过的 `CI` 构建产物（无需重复三平台编译）并以 `prerelease: false` 发布正式 GitHub Release（也支持 `workflow_dispatch` 指定 `tag` 补发）。
 - **`.github/workflows/verify-and-package.yml`**：
   1. `resolve-toolchain`：仅通过 GitHub Releases API `releases/latest` 解析 **Zynx 最新正式版**（拒绝草稿与预发布），确认三平台便携包与 `SHA256SUMS.txt` 齐全，并调用 `scripts/validate_version.py` 校验 `VERSION`（含 `MAJOR == zynx_major` 及 tag 递进规则）。
   2. `build-and-verify`：在 `ubuntu-latest`（`linux-x64`）、`windows-latest`（`windows-x64`）、`macos-latest`（`macos-arm64`）上校验便携包 SHA-256、拉取同 tag 的 `scripts/verify_binfmt.py`、执行 `build.*` 与 `verify.*`。
