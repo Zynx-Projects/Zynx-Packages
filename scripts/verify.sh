@@ -259,7 +259,18 @@ for dir in "${PKG_DIRS[@]}"; do
 
   lib_dir="$WORK_DIR/libs-$name"
   mkdir -p "$lib_dir"
-  cp "$zp_path" "$lib_dir/${name}.zp"
+  for cand_dir in "$PACKAGES_ROOT"/zx-*; do
+    [[ -d "$cand_dir" ]] || continue
+    cmf="$cand_dir/manifest.zm"
+    [[ -f "$cmf" ]] || continue
+    cname="$(parse_manifest_field "$cmf" name)"
+    cver="$(parse_manifest_field "$cmf" version)"
+    cand_zp="$OUT_DIR/${cname}-${cver}.zp"
+    if [[ -f "$cand_zp" ]]; then
+      cp -f "$cand_zp" "$lib_dir/${cname}.zp"
+    fi
+  done
+  cp -f "$zp_path" "$lib_dir/${name}.zp"
   alias="$(printf '%s' "$name" | tr -c 'A-Za-z0-9_' '_')"
   main_zx="$consumer/main.zx"
   pkg_test_dir="$REPO_ROOT/tests/$name"

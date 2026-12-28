@@ -7,9 +7,9 @@
 //! - **Immediate-mode ImGui-style facade** (`ImContext`: `imBegin`/`imButton`/`imCheckbox`/`imSliderFloat`);
 //! both emitting the exact same reusable `DisplayList` into a deterministic pure-Zynx `ARGB8888`
 //! software rasterizer (`Surface`), presented by native platform backends:
-//! - Windows x64: Win32 (`user32.dll` / `gdi32.dll` via `std/ffi` + `@export("c")` WndProc + `ffi_call_abi`);
-//! - Linux x64: static ELF64 pure-Zynx `AF_UNIX` Wayland (`wl_shm`) with X11 wire protocol fallback;
-//! - macOS ARM64: AppKit / CoreGraphics (`objc_msgSend` via `ffi_call_abi` / `ffi_call_abi_f64`).
+//! - Windows x64: Win32 (`user32.dll` / `gdi32.dll` via `std/ffi` + `@export("c")` WndProc + `ffi_call_abi`) — **live-verified**;
+//! - Linux x64: static ELF64 pure-Zynx `AF_UNIX` Wayland (`wl_shm`) with X11 wire protocol fallback — **experimental (compile/format-verified only; pending live verification)**;
+//! - macOS ARM64: AppKit / CoreGraphics (`objc_msgSend` via `ffi_call_abi` / `ffi_call_abi_f64`) — **experimental (compile/format-verified only; pending live verification)**.
 
 import "std/mem";
 import "std/os";
@@ -152,3 +152,36 @@ pub fn defaultLightTheme() => Theme => themeLight();
 
 /// Qualified umbrella helper creating a standard window configuration.
 pub fn makeWindowConfig(str title, int width, int height) => WindowConfig => windowConfigDefault(title, width, height);
+
+/// Displays a minimal native status panel (or renders one headless frame when `headless` is `true`).
+/// Matches the CLI fallback signature used with `@bind("zx-ui")`.
+/// Returns rendered pixel count in headless mode, or `0` after the native window closes.
+pub fn presentStatus(str title, str body, bool headless) => int {
+    WindowConfig cfg = windowConfigDefault(title, 420, 160);
+    UiApp app = UiApp(cfg, false, headless);
+    uiBeginTree(&app.ui);
+    uiNodeSetPadding(&app.ui, 0, edgesAll(12.0));
+    app.ui.tree.nodes[0].style.gap = 8.0;
+    uiLabel(&app.ui, title, app.ui.theme.fontSizeLg, app.ui.theme.text);
+    uiLabel(&app.ui, body, app.ui.theme.fontSizeMd, app.ui.theme.textMuted);
+    uiButton(&app.ui, 1, "OK", true);
+    app.ui.dirty = true;
+    app.renderRetainedAndPresent();
+    if headless {
+        return app.surface.width * app.surface.height;
+    }
+    while app.isRunning() {
+        app.pumpEvents(16);
+        bool has = false;
+        UiAction act = UiAction { kind: 0, key: 0, boolVal: false, floatVal: 0.0 };
+        while true {
+            has, act = uiPollAction(&app.ui);
+            if !has { break; }
+            if act.kind == ACTION_CLICK && act.key == 1 {
+                app.ui.shouldClose = true;
+            }
+        }
+        app.renderRetainedAndPresent();
+    }
+    return 0;
+}

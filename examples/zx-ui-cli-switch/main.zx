@@ -1,0 +1,21 @@
+//! Demonstrates optional CLI <-> UI backend switching with `@bind("zx-ui")`.
+//! Build without `-L <dist>` to run the pure CLI fallback; build with `-L <dist>`
+//! (containing `zx-ui.zp`) to bind `zx-ui::presentStatus` with zero source edits.
+
+import "std/console";
+
+fn presentStatus(str title, str body, bool headless) => int {
+    printf("[CLI] %s: %s\n", title, body);
+    return 0;
+}
+
+@bind("zx-ui")
+fn showStatus(str title, str body, bool headless) => int {
+    return presentStatus(title, body, headless);
+}
+
+fn main() => int {
+    int rc = showStatus("Zynx Status", "All checks passed", true);
+    printf("presentStatus_rc=%d\n", rc);
+    return 0;
+}

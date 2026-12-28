@@ -1,9 +1,10 @@
-//! Official Zynx HTTP/1.1 Library (`zx-http` 0.1.0).
-//! Standalone cross-platform `.zp` package built on `std/net`, `std/mem`, and `std/result`.
+//! Official Zynx HTTP/1.1 Library (`zx-http` 0.2.0).
+//! Standalone cross-platform `.zp` package built on `std/net`, `std/mem`, `std/result`, and `zx-dns`.
 //!
-//! Scope & security boundaries (0.1.0):
-//! - Plaintext HTTP/1.1 only (no TLS/HTTPS).
-//! - Direct IPv4 connections only (no DNS resolution; `Host` header may contain a domain name).
+//! Scope & security boundaries (0.2.0):
+//! - Plaintext HTTP/1.1 only (no TLS/HTTPS yet; `zx-tls` follows Tier-2 crypto & X.509).
+//! - Supports both direct IPv4 literals and RFC 1035 hostname resolution via `zx-dns`
+//!   (preserving the original hostname in the `Host` header).
 //! - Enforces header/body size limits, rejects CR/LF/NUL header injection, rejects bare CR and
 //!   conflicting `Transfer-Encoding` + `Content-Length` headers to prevent request smuggling.
 //! - Uses distinct symbol names (`HttpRequest`, `HttpResponse`, `parseRequestLine`) so it does
@@ -12,6 +13,7 @@
 import "std/mem";
 import "std/net";
 import "std/result";
+import "zx-dns" as zx_dns;
 
 /// Maximum accepted HTTP header section length in bytes (16 KiB).
 pub val int HTTP_MAX_HEADER_BYTES = 16384;
@@ -336,7 +338,7 @@ fn httpIsValidVersion(str v) => bool => v == "HTTP/1.1" || v == "HTTP/1.0";
 // Public core types (RAII, pointer-shared to avoid W0205 / E0248)
 // =========================================================================
 
-/// Parsed plaintext `http://` IPv4 URL with RAII ownership.
+/// Parsed plaintext `http://` URL (IPv4 literal or DNS hostname) with RAII ownership.
 ///
 /// # Ownership
 /// - Owns its internal host and target buffers; `~HttpUrl()` frees them automatically.
@@ -348,15 +350,17 @@ pub class HttpUrl {
     private *u8 hostHdrBuf;
     private int hostHdrLen;
     private Ipv4Addr addr;
+    private bool hasIpVal;
     private int portNum;
 
     /// Constructs an owning `HttpUrl`.
-    pub HttpUrl(str host, Ipv4Addr ip, int port, str target) {
+    pub HttpUrl(str host, Ipv4Addr ip, bool hasIp, int port, str target) {
         this.hostBuf = httpDupSlice(host.ptr, host.len);
         this.hostLen = if this.hostBuf != null { host.len } else { 0 };
         this.targetBuf = httpDupSlice(target.ptr, target.len);
         this.targetLen = if this.targetBuf != null { target.len } else { 0 };
         this.addr = ip;
+        this.hasIpVal = hasIp;
         this.portNum = port;
         HttpBuf hb = hbNew();
         hbPushStr(&hb, host);
@@ -380,8 +384,11 @@ pub class HttpUrl {
     /// Returns the host string (borrowed slice valid while this `HttpUrl` is alive).
     pub fn host() => str => if this.hostBuf != null && this.hostLen > 0 { str_from_parts(this.hostBuf, this.hostLen) } else { "" };
 
-    /// Returns the parsed IPv4 address.
+    /// Returns the parsed IPv4 address (`0.0.0.0` when `hasResolvedIp()` is `false`).
     pub fn ip() => Ipv4Addr => this.addr;
+
+    /// Returns `true` when the URL host is an IPv4 literal already parsed into `ip()`.
+    pub fn hasResolvedIp() => bool => this.hasIpVal;
 
     /// Returns the TCP port (`80` when omitted).
     pub fn port() => int => this.portNum;
@@ -684,8 +691,8 @@ pub fn httpStatusReason(int code) => str {
     return "OK";
 }
 
-/// Parses a plaintext `http://` IPv4 URL (`http://127.0.0.1:8080/path?q=1`).
-/// Rejects `https://`, non-IPv4 hostnames (no DNS in `0.1.0`), userinfo, and control characters.
+/// Parses a plaintext `http://` URL (`http://127.0.0.1:8080/path?q=1` or `http://example.com/path`).
+/// Rejects `https://`, invalid hostnames, userinfo, and control characters.
 ///
 /// # Ownership
 /// - On `Ok(u)`, caller owns `u` and must release it with `delete`.
@@ -697,7 +704,7 @@ pub fn parseHttpUrl(str url) => Result<*HttpUrl, HttpError> {
         return Result::Err(HttpError::InvalidUrl("empty or malformed URL"));
     }
     if url.len >= 8 && httpEqIgnoreCase(str_from_parts(url.ptr, 8), "https://") {
-        return Result::Err(HttpError::InvalidUrl("HTTPS/TLS is not supported in zx-http 0.1.0"));
+        return Result::Err(HttpError::InvalidUrl("HTTPS/TLS is not supported in zx-http 0.2.0"));
     }
     if !httpEqIgnoreCase(str_from_parts(url.ptr, 7), "http://") {
         return Result::Err(HttpError::InvalidUrl("URL must start with http://"));
@@ -754,12 +761,19 @@ pub fn parseHttpUrl(str url) => Result<*HttpUrl, HttpError> {
         port = pv;
     }
 
-    Ipv4Addr ip = match parseIpv4(host) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            return Result::Err(HttpError::InvalidUrl("DNS is not supported; use an IPv4 address"));
+    bool hasIp = false;
+    Ipv4Addr ip = Ipv4Addr { a: 0, b: 0, c: 0, d: 0 };
+    match parseIpv4(host) {
+        Ok(parsed) => {
+            ip = parsed;
+            hasIp = true;
         },
-    };
+        Err(e) => {
+            if !zx_dns::isValidDnsName(host) {
+                return Result::Err(HttpError::InvalidUrl("invalid IPv4 address or DNS hostname"));
+            }
+        },
+    }
 
     // Strip #fragment if present.
     int targetEnd = url.len;
@@ -784,7 +798,7 @@ pub fn parseHttpUrl(str url) => Result<*HttpUrl, HttpError> {
             target = ownedQuery;
         }
     }
-    *HttpUrl res = new HttpUrl(host, ip, port, target);
+    *HttpUrl res = new HttpUrl(host, ip, hasIp, port, target);
     if ownedQuery.len > 0 {
         str_free(ownedQuery);
     }
@@ -1445,21 +1459,15 @@ fn httpReadRawMessage(*TcpStream stream, int maxBodyBytes, bool isRequest, str r
 // Blocking IPv4 HTTP/1.1 client
 // =========================================================================
 
-/// Sends an HTTP/1.1 request to a plaintext IPv4 URL and returns the parsed response.
-///
-/// # Ownership
-/// - On `Ok(resp)`, caller owns `resp` and must release it with `delete`.
-///
-/// # Safety
-/// - `extraHeaders`, when non-null, must point to a valid `HttpHeaders`.
-/// - Returned pointer must not be double-freed or used after `delete`.
-pub fn httpRequest(
+fn httpRequestResolved(
     str method,
     str url,
     *HttpHeaders extraHeaders,
     str body,
-    int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS,
-    int maxBodyBytes = HTTP_MAX_BODY_BYTES
+    bool useExplicitDns,
+    DnsConfig dnsCfg,
+    int timeoutMs,
+    int maxBodyBytes
 ) => Result<*HttpResponse, HttpError> {
     *HttpUrl parsed = match parseHttpUrl(url) {
         Ok(u) => u,
@@ -1470,7 +1478,23 @@ pub fn httpRequest(
         Err(e) => { delete parsed; return Result::Err(e); },
     };
     Ipv4Addr ip = parsed.ip();
+    bool hasIp = parsed.hasResolvedIp();
     int port = parsed.port();
+    if !hasIp {
+        Result<Ipv4Addr, DnsError> dnsRes = if useExplicitDns {
+            zx_dns::resolveIpv4WithConfig(parsed.host(), dnsCfg)
+        } else {
+            zx_dns::resolveIpv4(parsed.host(), timeoutMs)
+        };
+        match dnsRes {
+            Ok(resolved) => { ip = resolved; },
+            Err(de) => {
+                delete parsed;
+                str_free(wire);
+                return Result::Err(HttpError::ConnectFailed("DNS resolution failed"));
+            },
+        }
+    }
     delete parsed;
 
     int fd = match tcpConnectTimeout(ip.a, ip.b, ip.c, ip.d, port, timeoutMs) {
@@ -1516,6 +1540,42 @@ pub fn httpRequest(
             return Result::Err(e);
         },
     }
+}
+
+/// Sends an HTTP/1.1 request using an explicit `zx-dns::DnsConfig` when resolving hostnames.
+///
+/// # Ownership
+/// - On `Ok(resp)`, caller owns `resp` and must release it with `delete`.
+pub fn httpRequestWithDns(
+    str method,
+    str url,
+    *HttpHeaders extraHeaders,
+    str body,
+    DnsConfig dnsCfg,
+    int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS,
+    int maxBodyBytes = HTTP_MAX_BODY_BYTES
+) => Result<*HttpResponse, HttpError> {
+    return httpRequestResolved(method, url, extraHeaders, body, true, dnsCfg, timeoutMs, maxBodyBytes);
+}
+
+/// Sends an HTTP/1.1 request to a plaintext IPv4 or DNS URL and returns the parsed response.
+///
+/// # Ownership
+/// - On `Ok(resp)`, caller owns `resp` and must release it with `delete`.
+///
+/// # Safety
+/// - `extraHeaders`, when non-null, must point to a valid `HttpHeaders`.
+/// - Returned pointer must not be double-freed or used after `delete`.
+pub fn httpRequest(
+    str method,
+    str url,
+    *HttpHeaders extraHeaders,
+    str body,
+    int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS,
+    int maxBodyBytes = HTTP_MAX_BODY_BYTES
+) => Result<*HttpResponse, HttpError> {
+    DnsConfig unused = dnsConfigForServer(Ipv4Addr { a: 0, b: 0, c: 0, d: 0 });
+    return httpRequestResolved(method, url, extraHeaders, body, false, unused, timeoutMs, maxBodyBytes);
 }
 
 /// Sends an HTTP/1.1 `GET` request to a plaintext IPv4 URL.

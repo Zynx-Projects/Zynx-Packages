@@ -146,6 +146,21 @@ for dir in "${PKG_DIRS[@]}"; do
     exit 1
   fi
 
+  dep_lib_dir="$WORK_DIR/deps"
+  rm -rf "$dep_lib_dir"
+  mkdir -p "$dep_lib_dir"
+  for cand_dir in "$PACKAGES_ROOT"/zx-*; do
+    [[ -d "$cand_dir" ]] || continue
+    cmf="$cand_dir/manifest.zm"
+    [[ -f "$cmf" ]] || continue
+    cname="$(parse_manifest_field "$cmf" name)"
+    cver="$(parse_manifest_field "$cmf" version)"
+    cand_zp="$OUT_DIR/${cname}-${cver}.zp"
+    if [[ "$cname" != "$name" && -f "$cand_zp" ]]; then
+      cp -f "$cand_zp" "$dep_lib_dir/${cname}.zp"
+    fi
+  done
+
   exports_found=0
   while IFS= read -r exp; do
     [[ -z "$exp" ]] && continue
@@ -158,7 +173,7 @@ for dir in "${PKG_DIRS[@]}"; do
     echo "[check] $name: $exp"
     check_zp="$WORK_DIR/${name}-check.zp"
     rm -f "$check_zp"
-    "$ZYNXC" build --lib=zp --std-dir "$STD_DIR" "$exp_path" -o "$check_zp"
+    "$ZYNXC" build --lib=zp --std-dir "$STD_DIR" -L "$dep_lib_dir" "$exp_path" -o "$check_zp"
     rm -f "$check_zp"
   done < <(parse_manifest_field "$mf" exports)
 

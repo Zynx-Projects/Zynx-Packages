@@ -65,7 +65,18 @@ fn testCodecs() => bool {
         Err(e) => {},
     }
     match zx_http::parseHttpUrl("http://example.com/") {
-        Ok(u) => { delete u; printf("FAIL dns accepted\n"); return false; },
+        Ok(u) => {
+            bool ok = u.host() == "example.com" && u.hostHeader() == "example.com" && !u.hasResolvedIp() && u.port() == 80 && u.target() == "/";
+            delete u;
+            if !ok {
+                printf("FAIL dns url fields\n");
+                return false;
+            }
+        },
+        Err(e) => { printf("FAIL dns url rejected\n"); return false; },
+    }
+    match zx_http::parseHttpUrl("http://bad..host/") {
+        Ok(u) => { delete u; printf("FAIL invalid dns url accepted\n"); return false; },
         Err(e) => {},
     }
     match zx_http::parseHttpUrl("http://127.0.0.1:99999/") {

@@ -20,19 +20,24 @@ Zynx-Packages/
 │   ├── zx-matrix/             # 复数与稠密矩阵库（0.2.0，承接自原 std/math.zx）
 │   │   ├── manifest.zm
 │   │   └── src/lib.zx
-│   ├── zx-http/               # 明文 HTTP/1.1 客户端与单线程服务端库（0.1.0，IPv4 直连）
+│   ├── zx-dns/                # 纯 Zynx RFC 1035 DNS 解析库（0.1.0，UDP/TCP 回退、hosts/resolv.conf）
+│   │   ├── manifest.zm
+│   │   └── src/lib.zx
+│   ├── zx-http/               # 明文 HTTP/1.1 客户端与单线程服务端库（0.2.0，IPv4 + zx-dns 域名解析）
 │   │   ├── manifest.zm
 │   │   └── src/lib.zx
 │   └── zx-ui/                 # 跨平台通用 UI 库（0.1.0，多模块 ZXA1，src/lib.zx 为入口）
 │       ├── manifest.zm
 │       └── src/               # core/font/display_list/raster/layout/widgets/immediate/platform/backend_*
 ├── examples/                  # 交互式桌面示例（不打入 .zp，不阻塞无头测试）
-│   └── zx-ui-demo/            # 保留模式 + 即时模式可切换演示窗口
+│   ├── zx-ui-demo/            # 保留模式 + 即时模式可切换演示窗口
+│   └── zx-ui-cli-switch/      # `@bind("zx-ui")` CLI/UI 双模切换验证示例
 ├── tests/                     # 包外回归测试（不会被 zxpkg pack 打入 .zp）
 │   ├── zx-example/            # main.zx + expected.out
 │   ├── zx-crypto/             # main.zx + expected.out
 │   ├── zx-matrix/             # main.zx + expected.out
-│   ├── zx-http/               # main.zx + expected.out（编解码单测 + 127.0.0.1 回环）
+│   ├── zx-dns/                # main.zx + expected.out（RFC 1035 编解码 + 127.0.0.1 UDP 回环）
+│   ├── zx-http/               # main.zx + expected.out（编解码单测 + DNS URL + 127.0.0.1 回环）
 │   └── zx-ui/                 # main.zx + expected.out（无头布局/事件/软件光栅/双模测试）
 ├── scripts/
 │   ├── build.ps1 / build.sh   # 校验清单与编译，生成 dist/<name>-<version>.zp 与 SHA256SUMS
@@ -61,8 +66,9 @@ Zynx-Packages/
 | `zx-example` | `0.1.0` | 示例 Hello 问候库 | `std/console` |
 | `zx-crypto` | `0.1.0` | 密码学套件（SHA-256/512、HMAC、HKDF、PBKDF2、ChaCha20-Poly1305、Hex/Base64/Base64URL、CSPRNG、常量时间比较/清零；未经独立第三方安全审计） | `std/entropy`, `std/mem`, `std/result`, `std/sync` |
 | `zx-matrix` | `0.2.0` | `Complex` 与 IEEE-754 `f64` 稠密 RAII `Matrix`（含 `zeros`/`ones`/`eye`/`diag`/`linspace`/`arange`/`tryFromRows`/`fromRows`、`reshapeInto`/`sliceInto`/`hcatInto`/`vcatInto`/`swapRows`、逐元素/广播/向量/归约/范数、`det`/`solveInto`/`invInto`/`luInto`/`qrInto`/`cholInto`；不含绘图，推荐使用 `zx_matrix::Matrix` / `zx_matrix::Complex`） | `std/math`, `std/mem`, `std/result` |
-| `zx-http` | `0.1.0` | 明文 HTTP/1.1 编解码（含 `chunked`）、`HttpHeaders`（防 CRLF 注入）、阻塞式 IPv4 客户端与单线程 `HttpServer`（不含 TLS/DNS） | `std/mem`, `std/net`, `std/result` |
-| `zx-ui` | `0.1.0` | 跨平台通用 UI 库（多模块，`src/lib.zx` 为入口，朴素拟态 / Windows 原生工具风）：`0px` 直角 + `1px` 凹凸/蚀刻边线 + 按下 `+1px` 键程、双模 API（保留模式 `UiContext` + 即时模式 `ImContext`）、平坦 Arena Flex 布局、`DisplayList`、纯 Zynx `ARGB8888` 软件光栅器、内置 5×7 ASCII 字体图集、Win32 / Wayland `wl_shm`+X11 / AppKit 后端（Windows 已完成弹窗实测，Linux/macOS 待实机验证） | `std/ffi`, `std/math`, `std/mem`, `std/os`, `std/result` |
+| `zx-dns` | `0.1.0` | 纯 Zynx RFC 1035 DNS 解析器（`A` / `CNAME` 链、`0xC0` 压缩指针防环、UDP 超时重试 + `TC=1` TCP 回退、`hosts` / `ZYNX_DNS_SERVERS` / POSIX `/etc/resolv.conf`；不硬编码公共 DNS） | `std/entropy`, `std/mem`, `std/net`, `std/os`, `std/result`, `std/string` |
+| `zx-http` | `0.2.0` | 明文 HTTP/1.1 编解码（含 `chunked`）、`HttpHeaders`（防 CRLF 注入）、IPv4 + `zx-dns` 域名解析客户端（`httpRequestWithDns`）与单线程 `HttpServer`（暂不含 TLS；`https://` 待 `zx-crypto` Tier-2 / `X.509` / `zx-tls` 落地） | `std/mem`, `std/net`, `std/result`, `zx-dns` |
+| `zx-ui` | `0.1.0` | 跨平台通用 UI 库（多模块，`src/lib.zx` 为入口，朴素拟态 / Windows 原生工具风）：`0px` 直角 + `1px` 凹凸/蚀刻边线 + 按下 `+1px` 键程、双模 API（保留模式 `UiContext` + 即时模式 `ImContext`）、平坦 Arena Flex 布局、`DisplayList`、纯 Zynx `ARGB8888` 软件光栅器、内置 5×7 ASCII 字体图集、`presentStatus`（供 `@bind("zx-ui")` CLI/UI 切换）；**仅 Windows Win32 完成弹窗实测，Linux（Wayland/X11）与 macOS（AppKit）后端仍为实验性、仅通过交叉编译与格式校验，待实机验证** | `std/ffi`, `std/math`, `std/mem`, `std/os`, `std/result` |
 
 ## 从 `Zynx v0.5.0` 升级至 `v0.6.0`
 

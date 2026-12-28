@@ -333,6 +333,15 @@ try {
         # 3. Consumer compile across all Zynx targets & host run test via `-L` (`<spec>.zp`).
         $libDir = Join-Path $WorkDir "libs-$($meta.Name)"
         New-Item -ItemType Directory -Force -Path $libDir | Out-Null
+        foreach ($candDir in (Get-ChildItem -Path $PackagesRoot -Directory | Where-Object { $_.Name.StartsWith("zx-") })) {
+            $cmf = Join-Path $candDir.FullName "manifest.zm"
+            if (-not (Test-Path $cmf -PathType Leaf)) { continue }
+            $cm = Parse-Manifest -ManifestPath $cmf
+            $candZp = Join-Path $OutDir "$($cm.Name)-$($cm.Version).zp"
+            if (Test-Path $candZp -PathType Leaf) {
+                Copy-Item -Force $candZp (Join-Path $libDir "$($cm.Name).zp")
+            }
+        }
         Copy-Item -Force $zpPath (Join-Path $libDir "$($meta.Name).zp")
 
         $alias = $meta.Name -replace '[^A-Za-z0-9_]', '_'

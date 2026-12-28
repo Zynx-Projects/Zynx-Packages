@@ -6,6 +6,7 @@
 import "std/console";
 import "std/math";
 import "std/mem";
+import "std/os";
 import "zx-ui" as zx_ui;
 
 struct DemoState {
@@ -59,6 +60,14 @@ fn drawGraphCanvas(*DisplayList dl, Rect r, *u8 raw) => void {
 
     dlBevelRect(dl, r, bDark, bLight, 1.0);
     dlStrokeRect(dl, rectInset(r, 1.0, 1.0, 1.0, 1.0), innerBorder, 1.0);
+}
+
+fn statusBarText() => str {
+    int oid = os_id();
+    if oid == OS_WINDOWS { return "Ready | Mode: Retained | Pure Zynx Win32 (verified)"; }
+    if oid == OS_LINUX { return "Ready | Mode: Retained | Linux Wayland/X11 (experimental)"; }
+    if oid == OS_MACOS { return "Ready | Mode: Retained | macOS AppKit (experimental)"; }
+    return "Ready | Mode: Retained | Headless";
 }
 
 fn rebuildRetained(*UiApp app, *DemoState st) => void {
@@ -116,7 +125,7 @@ fn rebuildRetained(*UiApp app, *DemoState st) => void {
     // Compact sunken status bar strip
     int sb = uiBeginPanel(&app.ui, 4.0, 0.0, app.ui.theme.bg, app.ui.theme.border, 0.0, false);
     app.ui.tree.nodes[sb].style.sunken = true;
-    uiLabel(&app.ui, "Ready | Mode: Retained | Pure Zynx Win32", app.ui.theme.fontSizeSm, app.ui.theme.textMuted);
+    uiLabel(&app.ui, statusBarText(), app.ui.theme.fontSizeSm, app.ui.theme.textMuted);
     uiEndContainer(&app.ui);
 
     app.ui.dirty = true;
@@ -131,7 +140,7 @@ fn renderImmediateFrame(*UiApp app, *DemoState st) => void {
     app.im.cursorY = 20.0;
 
     imHeading(&app.im, "Zynx zx-ui 0.1.0 - Immediate");
-    imLabel(&app.im, "Same DisplayList & plain native Windows rendering.");
+    imLabel(&app.im, "Same DisplayList & plain native UI rendering.");
     imSeparator(&app.im);
 
     imBeginRow(&app.im);

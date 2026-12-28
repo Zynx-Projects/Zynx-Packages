@@ -165,6 +165,17 @@ try {
             throw "Missing exports in $manifestPath."
         }
 
+        $depLibDir = Join-Path $WorkDir "deps"
+        New-Item -ItemType Directory -Force -Path $depLibDir | Out-Null
+        foreach ($candDir in (Get-ChildItem -Path $PackagesRoot -Directory | Where-Object { $_.Name.StartsWith("zx-") })) {
+            $cmf = Join-Path $candDir.FullName "manifest.zm"
+            if (-not (Test-Path $cmf -PathType Leaf)) { continue }
+            $cm = Parse-Manifest -ManifestPath $cmf
+            $candZp = Join-Path $OutDir "$($cm.Name)-$($cm.Version).zp"
+            if ($cm.Name -ne $meta.Name -and (Test-Path $candZp -PathType Leaf)) {
+                Copy-Item -Force $candZp (Join-Path $depLibDir "$($cm.Name).zp")
+            }
+        }
         foreach ($exp in $meta.Exports) {
             $expPath = Join-Path $dir.FullName $exp
             if (-not (Test-Path $expPath -PathType Leaf)) {
@@ -176,7 +187,7 @@ try {
                 Remove-Item -Force $checkZp
             }
             Write-Host "[check] $($meta.Name): $exp"
-            & $ZynxC build --lib=zp --std-dir $StdDir $expPath -o $checkZp
+            & $ZynxC build --lib=zp --std-dir $StdDir -L $depLibDir $expPath -o $checkZp
             if ($LASTEXITCODE -ne 0) {
                 throw "zynxc validation failed for $($meta.Name) ($exp)"
             }
