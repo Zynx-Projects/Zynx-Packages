@@ -1,0 +1,298 @@
+import "std/console";
+import "std/mem";
+import "std/result";
+import "zx-bigint" as bi;
+
+fn fail(str msg) => int {
+    eprintln(msg);
+    return 1;
+}
+
+fn checkHex(*bi::BigInt x, str expected, str label) => bool {
+    match bi::toHex(x) {
+        Ok(s) => {
+            bool ok = s == expected;
+            if s.len > 0 { str_free(s); }
+            if !ok {
+                eprint("hex mismatch at ");
+                eprintln(label);
+            }
+            return ok;
+        },
+        Err(_) => {
+            eprint("toHex failed at ");
+            eprintln(label);
+            return false;
+        },
+    }
+}
+
+fn checkDec(*bi::BigInt x, str expected, str label) => bool {
+    match bi::toDecimal(x) {
+        Ok(s) => {
+            bool ok = s == expected;
+            if s.len > 0 { str_free(s); }
+            if !ok {
+                eprint("dec mismatch at ");
+                eprintln(label);
+            }
+            return ok;
+        },
+        Err(_) => {
+            eprint("toDecimal failed at ");
+            eprintln(label);
+            return false;
+        },
+    }
+}
+
+fn main() => int {
+    // 1. Signed 64-bit extremes (including INT64_MIN) & decimal chunk boundaries
+    bi::BigInt a = bi::BigInt();
+    bi::BigInt b = bi::BigInt();
+    bi::BigInt c = bi::BigInt();
+    bi::BigInt d = bi::BigInt();
+
+    match a.setInt(bi::BI_MIN_I64) { Ok(_) => {}, Err(_) => { return fail("setInt MIN_I64"); } }
+    if !checkDec(&a, "-9223372036854775808", "MIN_I64 dec") { return 1; }
+    if !checkHex(&a, "-8000000000000000", "MIN_I64 hex") { return 1; }
+    match a.toIntChecked() {
+        Ok(v) => { if v != bi::BI_MIN_I64 { return fail("toIntChecked MIN_I64"); } },
+        Err(_) => { return fail("toIntChecked MIN_I64 err"); },
+    }
+    match b.setInt(bi::BI_MAX_I64) { Ok(_) => {}, Err(_) => { return fail("setInt MAX_I64"); } }
+    match bi::addInto(&a, &b, &c) { Ok(_) => {}, Err(_) => { return fail("add MIN+MAX"); } }
+    if !checkDec(&c, "-1", "MIN+MAX") { return 1; }
+    match bi::subInto(&b, &a, &c) { Ok(_) => {}, Err(_) => { return fail("sub MAX-MIN"); } }
+    if !checkHex(&c, "ffffffffffffffff", "MAX-MIN") { return 1; }
+    match c.toIntChecked() {
+        Ok(_) => { return fail("toIntChecked overflow should fail"); },
+        Err(_) => {},
+    }
+
+    // 10^9 decimal chunk round-trip boundaries
+    match bi::fromDecimal("9999999990000000001000000001", &a) { Ok(_) => {}, Err(_) => { return fail("fromDecimal chunk"); } }
+    if !checkDec(&a, "9999999990000000001000000001", "dec chunk rt") { return 1; }
+    match bi::fromDecimal("0", &a) { Ok(_) => {}, Err(_) => { return fail("fromDecimal 0"); } }
+    if !a.isZero() || !checkDec(&a, "0", "dec 0") { return 1; }
+
+    // 2. Shifts & bitwise ops across 30-bit limb boundary
+    match a.setInt(1) { Ok(_) => {}, Err(_) => { return fail("setInt 1"); } }
+    match bi::shlBitsInto(&a, 255, &b) { Ok(_) => {}, Err(_) => { return fail("shl 255"); } }
+    if b.bitLen() != 256 { return fail("shl 255 bitLen"); }
+    match bi::shrBitsInto(&b, 255, &c) { Ok(_) => {}, Err(_) => { return fail("shr 255"); } }
+    if !c.isOne() { return fail("shr 255 == 1"); }
+    match bi::shlBitsInto(&a, 30, &b) { Ok(_) => {}, Err(_) => { return fail("shl 30"); } }
+    if !checkHex(&b, "40000000", "shl 30") { return 1; }
+    match bi::fromHex("0xdeadbeef", &a) { Ok(_) => {}, Err(_) => { return fail("fromHex deadbeef"); } }
+    match bi::fromHex("0x00ff00ff", &b) { Ok(_) => {}, Err(_) => { return fail("fromHex mask"); } }
+    match bi::andInto(&a, &b, &c) { Ok(_) => {}, Err(_) => { return fail("andInto"); } }
+    if !checkHex(&c, "ad00ef", "andInto") { return 1; }
+    match bi::xorInto(&a, &b, &c) { Ok(_) => {}, Err(_) => { return fail("xorInto"); } }
+    if !checkHex(&c, "de52be10", "xorInto") { return 1; }
+    match bi::orInto(&a, &b, &c) { Ok(_) => {}, Err(_) => { return fail("orInto"); } }
+    if !checkHex(&c, "deffbeff", "orInto") { return 1; }
+
+    // 3. Knuth TAOCP Vol. 2 §4.3.1 Algorithm D — forced Step D6 add-back trigger
+    match bi::fromHex("80000001ffffffe000000040000000", &a) { Ok(_) => {}, Err(_) => { return fail("fromHex d6 u"); } }
+    match bi::fromHex("20000000fffffffffffffff", &b) { Ok(_) => {}, Err(_) => { return fail("fromHex d6 v"); } }
+    match bi::divModAbsInto(&a, &b, &c, &d) { Ok(_) => {}, Err(_) => { return fail("divMod d6"); } }
+    if !checkHex(&c, "3ffffffe", "d6 q") { return 1; }
+    if !checkHex(&d, "2000000000000007ffffffe", "d6 r") { return 1; }
+
+    // Verify division by zero error
+    bi::BigInt z = bi::BigInt();
+    match bi::divModInto(&a, &z, &c, &d) {
+        Ok(_) => { return fail("div0 should fail"); },
+        Err(_) => {},
+    }
+
+    // Signed Euclidean mod
+    match a.setInt(-5) { Ok(_) => {}, Err(_) => { return fail("setInt -5"); } }
+    match b.setInt(3) { Ok(_) => {}, Err(_) => { return fail("setInt 3"); } }
+    match bi::modEuclidInto(&a, &b, &c) { Ok(_) => {}, Err(_) => { return fail("modEuclid"); } }
+    if !checkDec(&c, "1", "modEuclid -5 mod 3") { return 1; }
+
+    // 4. RFC 8017 §4.1 I2OSP & §4.2 OS2IP
+    *u8 oct = allocZeroed<u8>(8);
+    if oct == null { return fail("oct alloc"); }
+    defer free(oct);
+    oct[0] = 0x00; oct[1] = 0x01; oct[2] = 0x02; oct[3] = 0x03;
+    match bi::os2ip(oct, 4, &a) { Ok(_) => {}, Err(_) => { return fail("os2ip"); } }
+    if !checkHex(&a, "10203", "os2ip") { return 1; }
+    match bi::i2osp(&a, oct, 4) { Ok(_) => {}, Err(_) => { return fail("i2osp 4"); } }
+    if oct[0] != 0 || oct[1] != 1 || oct[2] != 2 || oct[3] != 3 { return fail("i2osp 4 bytes"); }
+    match bi::i2osp(&a, oct, 2) {
+        Ok(_) => { return fail("i2osp too small should fail"); },
+        Err(_) => {},
+    }
+    match bi::fromLeBytes(oct, 4, &a) { Ok(_) => {}, Err(_) => { return fail("fromLeBytes"); } }
+    if !checkHex(&a, "3020100", "fromLeBytes") { return 1; }
+    match bi::toLeBytes(&a, oct, 4) { Ok(_) => {}, Err(_) => { return fail("toLeBytes"); } }
+    if oct[0] != 0 || oct[1] != 1 || oct[2] != 2 || oct[3] != 3 { return fail("toLeBytes bytes"); }
+
+    // 5. Schoolbook vs Karatsuba cross-check (> 32 limbs) on RSA-2048 modulus & exponent
+    bi::BigInt rsaN = bi::BigInt();
+    bi::BigInt rsaE = bi::BigInt();
+    bi::BigInt rsaD = bi::BigInt();
+    bi::BigInt rsaMsg = bi::BigInt();
+    bi::BigInt rsaCtExp = bi::BigInt();
+    match bi::fromHex("a73a46936e0d79ca164ac3d782dddb3d98e5678d4fec930ed0348dab3258316100eb73958b08be09c7e00c7a29383008ed3c27dc4743eb543a917546dd47a2e41a9ca097a80402497975551ccf9284d44192e82b3e9b4399a4ee5ce288371467344dcd99c4ff46892b0a9dbf75ecd99f95e9a87a35f29bdf0f4b447e33268a9e938a76cc9959a3c7913c84410b94d0b5d4aa6e0c22a2e91f3e31e514b18399a879d949ca7c5e5f87dfa73b9e653a7bea8053adbd2b4b90d9d3d4fd790694282560281cc85f631b482e11f2fbbee0271f2bfced6e33f43894697815dd5ba4b6a24676efc64267d7087c7caa591885d253d7a62d1f3c9ce04eff1b2e41b0bd756f", &rsaN) { Ok(_) => {}, Err(_) => { return fail("rsaN"); } }
+    match rsaE.setInt(65537) { Ok(_) => {}, Err(_) => { return fail("rsaE"); } }
+    match bi::fromHex("1d7a0836b48f6b8853a59a1fc2d19873a31fccc0fbf5977664fcde7beec3dcf05c59246697bb52c42697379bd0e8368f5c41de44d5cb031035c2ae096fb7d0dea452377c840130e602a2cbfde818cb911e7de6aeb8ba65900fa2747cf9c5bbb2f5654178796105ede7c8574608635778e9d3e5fea4c3bef5f29c31d68ced9e414c53da67754f9bb4c0c30c17da973067be5060c1406157cd9d8c5cc034d1183465d965d2ea885c144636163724e539e75d92f6d8bef093cf252b34ce0c41cbe17644fa5856a7258dc28f297066194c80f3bb960a3465d8eaa3b015f5da9888a87d9697f7b9abf82135ce45c39e33683480ca3e55a0c12720191b00379fd6bf01", &rsaD) { Ok(_) => {}, Err(_) => { return fail("rsaD"); } }
+    match bi::fromHex("5a796e782d426967496e742d5253412d323034382d546573742d566563746f72", &rsaMsg) { Ok(_) => {}, Err(_) => { return fail("rsaMsg"); } }
+    match bi::fromHex("38a839a1796da91d6e4e2a6d7de9acc267f2356ed85c32781dc05bd9405402079bc89116438ea667eabf4ce4e3c2551295ae5573281f5dd09c6191928affb0c9afd17313a9c9422e5a1c72e9a3e72ebbda77f319c894ef6df8268c3e5e2ce4a3ceee343a54e886c089de7cb77f81373e2f71c4db9356d1e186a9a9085e9ea304a4baa7689c744eee404291f5bcef60dddc49c704026655b381a5a2d2bc2ed30c9a4d85e8013394eb2e113b779fa63ff40abaa9b60d15bcb0fe19ea745d64a7fdf810eb04da80b6493e4701d17d9f2b65b210988eca2b87fe0c30bb12ebd203905b31962ee40bd852cc2f23854fd1b2619b4e1ccde7d6d89baf0cf4723e8eeb9e", &rsaCtExp) { Ok(_) => {}, Err(_) => { return fail("rsaCtExp"); } }
+
+    // Cross-check Karatsuba vs Schoolbook on 69-limb operands.
+    match bi::mulInto(&rsaN, &rsaD, &a) { Ok(_) => {}, Err(_) => { return fail("karatsuba mul"); } }
+    match bi::mulSchoolbookInto(&rsaN, &rsaD, &b) { Ok(_) => {}, Err(_) => { return fail("schoolbook mul"); } }
+    if a.cmp(&b) != 0 { return fail("karatsuba != schoolbook"); }
+
+    // Verify RSA-2048 encrypt via Montgomery CIOS public powMod.
+    match bi::powModInto(&rsaMsg, &rsaE, &rsaN, &c) { Ok(_) => {}, Err(_) => { return fail("rsa encrypt"); } }
+    if c.cmp(&rsaCtExp) != 0 { return fail("rsa encrypt mismatch"); }
+
+    // Verify RSA-2048 decrypt via Joye-Yen constant-time Montgomery Powering Ladder!
+    bi::MontCtx rsaCtx = bi::MontCtx();
+    match rsaCtx.init(&rsaN) { Ok(_) => {}, Err(_) => { return fail("rsaCtx.init"); } }
+    match bi::montPowModCtInto(&rsaCtx, &rsaCtExp, &rsaD, 2048, &d) { Ok(_) => {}, Err(_) => { return fail("rsa ct decrypt"); } }
+    if d.cmp(&rsaMsg) != 0 { return fail("rsa ct decrypt mismatch"); }
+
+    // 6. P-256 & Curve25519 field arithmetic + constant-time Fermat inverse + blinded odd inverse
+    bi::BigInt p256 = bi::BigInt();
+    bi::BigInt g256 = bi::BigInt();
+    bi::BigInt e256 = bi::BigInt();
+    match bi::fromHex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", &p256) { Ok(_) => {}, Err(_) => { return fail("p256"); } }
+    match bi::fromHex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", &g256) { Ok(_) => {}, Err(_) => { return fail("g256"); } }
+    match bi::fromHex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721", &e256) { Ok(_) => {}, Err(_) => { return fail("e256"); } }
+
+    match bi::invModInto(&g256, &p256, &a) { Ok(_) => {}, Err(_) => { return fail("p256 invMod"); } }
+    if !checkHex(&a, "e060cbb088706d5d24936933b69b16ab707d656273744b65664c49e577f35238", "p256 inv") { return 1; }
+    match bi::invModPrimeCtInto(&g256, &p256, &b) { Ok(_) => {}, Err(_) => { return fail("p256 invCt"); } }
+    if a.cmp(&b) != 0 { return fail("p256 invCt mismatch"); }
+    match bi::invModOddBlindedInto(&g256, &p256, &c) { Ok(_) => {}, Err(_) => { return fail("p256 invBlinded"); } }
+    if a.cmp(&c) != 0 { return fail("p256 invBlinded mismatch"); }
+    match bi::powModInto(&g256, &e256, &p256, &d) { Ok(_) => {}, Err(_) => { return fail("p256 powMod"); } }
+    if !checkHex(&d, "261162a430e61fe185095eaf7d8c37d5505a3a4754e8b0a1153719011b015b49", "p256 pow") { return 1; }
+
+    // Curve25519 prime inverse
+    bi::BigInt p25519 = bi::BigInt();
+    bi::BigInt nine = bi::BigInt();
+    match bi::fromHex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed", &p25519) { Ok(_) => {}, Err(_) => { return fail("p25519"); } }
+    match nine.setInt(9) { Ok(_) => {}, Err(_) => { return fail("setInt 9"); } }
+    match bi::invModPrimeCtInto(&nine, &p25519, &a) { Ok(_) => {}, Err(_) => { return fail("p25519 inv"); } }
+    if !checkHex(&a, "471c71c71c71c71c71c71c71c71c71c71c71c71c71c71c71c71c71c71c71c712", "p25519 inv9") { return 1; }
+
+    // 7. Barrett even-modulus powMod
+    bi::BigInt bm = bi::BigInt();
+    bi::BigInt bb = bi::BigInt();
+    bi::BigInt be = bi::BigInt();
+    match bi::fromHex("c9f2c9cd04674edea40000002", &bm) { Ok(_) => {}, Err(_) => { return fail("barrett m"); } }
+    match bb.setInt(123456789) { Ok(_) => {}, Err(_) => { return fail("barrett base"); } }
+    match be.setInt(65537) { Ok(_) => {}, Err(_) => { return fail("barrett exp"); } }
+    match bi::powModInto(&bb, &be, &bm, &c) { Ok(_) => {}, Err(_) => { return fail("barrett powMod"); } }
+    if !checkHex(&c, "b61b1d9f799348f416b4ac7c3", "barrett pow") { return 1; }
+
+    // Even modulus rejected by MontCtx
+    bi::MontCtx badCtx = bi::MontCtx();
+    match badCtx.init(&bm) {
+        Ok(_) => { return fail("MontCtx should reject even modulus"); },
+        Err(e) => {
+            match e {
+                EvenModulus => {},
+                _ => { return fail("MontCtx wrong error for even modulus"); },
+            }
+        },
+    }
+
+    // 8. Primality testing: known primes, Carmichael numbers, strong pseudoprimes
+    match bi::isProbablePrimeBpsw(&p256) {
+        Ok(ok) => { if !ok { return fail("p256 should be prime"); } },
+        Err(_) => { return fail("p256 bpsw err"); },
+    }
+    match bi::isProbablePrimeBpsw(&p25519) {
+        Ok(ok) => { if !ok { return fail("p25519 should be prime"); } },
+        Err(_) => { return fail("p25519 bpsw err"); },
+    }
+    // Mersenne primes M61 = 2^61 - 1, M127 = 2^127 - 1
+    match bi::fromHex("1fffffffffffffff", &a) { Ok(_) => {}, Err(_) => { return fail("M61"); } }
+    match bi::isProbablePrimeBpsw(&a) {
+        Ok(ok) => { if !ok { return fail("M61 should be prime"); } },
+        Err(_) => { return fail("M61 err"); },
+    }
+    match bi::fromHex("7fffffffffffffffffffffffffffffff", &a) { Ok(_) => {}, Err(_) => { return fail("M127"); } }
+    match bi::isProbablePrimeBpsw(&a) {
+        Ok(ok) => { if !ok { return fail("M127 should be prime"); } },
+        Err(_) => { return fail("M127 err"); },
+    }
+    // Carmichael numbers & strong pseudoprimes must all return false!
+    int carmIdx = 0;
+    while carmIdx < 10 {
+        int valC = 0;
+        match carmIdx {
+            0 => { valC = 561; },
+            1 => { valC = 1105; },
+            2 => { valC = 1729; },
+            3 => { valC = 2047; },
+            4 => { valC = 2465; },
+            5 => { valC = 2821; },
+            6 => { valC = 6601; },
+            7 => { valC = 8911; },
+            8 => { valC = 1373653; },
+            _ => { valC = 341550071728321; },
+        }
+        match a.setInt(valC) { Ok(_) => {}, Err(_) => { return fail("setInt composite"); } }
+        match bi::isProbablePrimeBpsw(&a) {
+            Ok(ok) => { if ok { return fail("composite passed BPSW"); } },
+            Err(_) => { return fail("composite BPSW err"); },
+        }
+        match bi::isProbablePrime(&a, 24) {
+            Ok(ok) => { if ok { return fail("composite passed MR"); } },
+            Err(_) => { return fail("composite MR err"); },
+        }
+        carmIdx += 1;
+    }
+
+    // 9. Prime generation (128-bit)
+    bi::BigInt genP = bi::BigInt();
+    match bi::generateProbablePrime(128, &genP, 32) {
+        Ok(_) => {},
+        Err(_) => { return fail("generateProbablePrime failed"); },
+    }
+    if genP.bitLen() != 128 || !genP.isOdd() { return fail("generated prime shape invalid"); }
+    match bi::isProbablePrimeBpsw(&genP) {
+        Ok(ok) => { if !ok { return fail("generated prime failed BPSW"); } },
+        Err(_) => { return fail("generated prime BPSW err"); },
+    }
+
+    // 10. Constant-time word primitives
+    if bi::ctIsZeroMask(0) != -1 { return fail("ctIsZeroMask(0)"); }
+    if bi::ctIsZeroMask(1) != 0 { return fail("ctIsZeroMask(1)"); }
+    if bi::ctIsZeroMask(bi::BI_MIN_I64) != 0 { return fail("ctIsZeroMask(MIN_I64)"); }
+    if bi::ctUlt64Mask(0, bi::BI_MIN_I64) != -1 { return fail("ctUlt64Mask 0 < 2^63"); }
+    if bi::ctUlt64Mask(-1, 0) != 0 { return fail("ctUlt64Mask max < 0"); }
+    if bi::ctSelectInt(-1, 42, 99) != 42 { return fail("ctSelectInt true"); }
+    if bi::ctSelectInt(0, 42, 99) != 99 { return fail("ctSelectInt false"); }
+
+    // 11. xgcd Bezout identity check: a*x + b*y == g
+    match bi::bigIntFromInt(123456) {
+        Ok(tmpBi) => { delete tmpBi; },
+        Err(_) => { return fail("bigIntFromInt"); },
+    }
+    bi::BigInt xa = bi::BigInt();
+    bi::BigInt xb = bi::BigInt();
+    bi::BigInt xg = bi::BigInt();
+    bi::BigInt xx = bi::BigInt();
+    bi::BigInt xy = bi::BigInt();
+    match xa.setInt(-123456) { Ok(_) => {}, Err(_) => { return fail("xa"); } }
+    match xb.setInt(78910) { Ok(_) => {}, Err(_) => { return fail("xb"); } }
+    match bi::xgcdInto(&xa, &xb, &xg, &xx, &xy) { Ok(_) => {}, Err(_) => { return fail("xgcdInto"); } }
+    match bi::mulInto(&xa, &xx, &a) { Ok(_) => {}, Err(_) => { return fail("xgcd mul1"); } }
+    match bi::mulInto(&xb, &xy, &b) { Ok(_) => {}, Err(_) => { return fail("xgcd mul2"); } }
+    match bi::addInto(&a, &b, &c) { Ok(_) => {}, Err(_) => { return fail("xgcd add"); } }
+    if c.cmp(&xg) != 0 { return fail("xgcd bezout mismatch"); }
+    if !checkDec(&xg, "2", "xgcd g") { return 1; }
+
+    println("bigint: OK");
+    return 0;
+}

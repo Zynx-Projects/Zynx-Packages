@@ -1,0 +1,560 @@
+//! Core zero-dependency foundation package (`zx-core`).
+//! Provides shared unsigned 32/64-bit bit operations, endianness codecs,
+//! constant-time byte helpers, ASCII/hex helpers, allocation-free integer
+//! formatting, and overflow-safe growable `ByteBuf` buffers for official `zx-*` packages.
+
+import "std/mem";
+import "std/result";
+
+/// Minimum signed 64-bit integer (`-9223372036854775808` / `0x8000000000000000`).
+pub val int MIN_I64 = 1 << 63;
+/// Maximum signed 64-bit integer (`9223372036854775807` / `0x7FFFFFFFFFFFFFFF`).
+pub val int MAX_I64 = ~MIN_I64;
+/// Low 32-bit unsigned mask (`0xFFFFFFFF`).
+pub val int U32_MASK = 0xFFFFFFFF;
+
+/// Error variants returned by `zx-core` helpers.
+pub enum CoreError {
+    InvalidInput,
+    BufferTooSmall,
+    Overflow,
+    OutOfMemory,
+}
+
+// --- Unsigned 32/64-bit bit operations ---
+// Zynx `int` is signed 64-bit; `>>` is arithmetic (`sar`/`asrv`) and `<` is signed.
+
+/// Logical right shift of the low 32 bits of `x` by `n` (`0 <= n <= 31`; `>= 32` yields `0`).
+pub fn u32r(int x, int n) => int {
+    int v = x & 0xFFFFFFFF;
+    if n <= 0 { return v; }
+    if n >= 32 { return 0; }
+    return v >> n;
+}
+
+/// Rotates the low 32 bits of `x` right by `n` (modulo 32).
+pub fn rotr32(int x, int n) => int {
+    int v = x & 0xFFFFFFFF;
+    int s = n & 31;
+    if s == 0 { return v; }
+    return ((v << (32 - s)) | (v >> s)) & 0xFFFFFFFF;
+}
+
+/// Rotates the low 32 bits of `x` left by `n` (modulo 32).
+pub fn rotl32(int x, int n) => int {
+    int v = x & 0xFFFFFFFF;
+    int s = n & 31;
+    if s == 0 { return v; }
+    return ((v << s) | (v >> (32 - s))) & 0xFFFFFFFF;
+}
+
+/// Logical right shift of 64-bit `x` by `n` (`n <= 0` returns `x`; `n >= 64` returns `0`).
+pub fn lshr64(int x, int n) => int {
+    if n <= 0 { return x; }
+    if n >= 64 { return 0; }
+    int mask = (1 << (64 - n)) - 1;
+    return (x >> n) & mask;
+}
+
+/// Rotates 64-bit `x` right by `n` (modulo 64).
+pub fn rotr64(int x, int n) => int {
+    int s = n & 63;
+    if s == 0 { return x; }
+    return (x << (64 - s)) | lshr64(x, s);
+}
+
+/// Rotates 64-bit `x` left by `n` (modulo 64).
+pub fn rotl64(int x, int n) => int {
+    int s = n & 63;
+    if s == 0 { return x; }
+    return (x << s) | lshr64(x, 64 - s);
+}
+
+/// Unsigned 64-bit less-than comparison (`a < b`).
+pub fn ult64(int a, int b) => bool => (a ^ MIN_I64) < (b ^ MIN_I64);
+
+/// Unsigned 64-bit less-than-or-equal comparison (`a <= b`).
+pub fn ule64(int a, int b) => bool => !ult64(b, a);
+
+/// Returns the unsigned carry-out (`0` or `1`) of 64-bit `a + b`.
+pub fn uadd64Carry(int a, int b) => int {
+    int s = a + b;
+    return if ult64(s, a) { 1 } else { 0 };
+}
+
+/// Returns the unsigned borrow-out (`0` or `1`) of 64-bit `a - b`.
+pub fn usub64Borrow(int a, int b) => int {
+    return if ult64(a, b) { 1 } else { 0 };
+}
+
+/// Multiplies the low 32 bits of `a` and `b`, returning the 64-bit two's-complement bit pattern.
+pub fn umul32x32(int a, int b) => int => (a & 0xFFFFFFFF) * (b & 0xFFFFFFFF);
+
+// --- Endianness codecs (U16 / U32 / U64, big-endian & little-endian) ---
+
+/// Reads a big-endian unsigned 16-bit integer from `p[0..2)`.
+pub fn readU16Be(*u8 p) => int {
+    return ((p[0] as int) << 8) | (p[1] as int);
+}
+
+/// Writes the low 16 bits of `v` as big-endian bytes to `p[0..2)`.
+pub fn writeU16Be(*u8 p, int v) => void {
+    p[0] = ((v >> 8) & 0xFF) as u8;
+    p[1] = (v & 0xFF) as u8;
+}
+
+/// Reads a little-endian unsigned 16-bit integer from `p[0..2)`.
+pub fn readU16Le(*u8 p) => int {
+    return (p[0] as int) | ((p[1] as int) << 8);
+}
+
+/// Writes the low 16 bits of `v` as little-endian bytes to `p[0..2)`.
+pub fn writeU16Le(*u8 p, int v) => void {
+    p[0] = (v & 0xFF) as u8;
+    p[1] = ((v >> 8) & 0xFF) as u8;
+}
+
+/// Reads a big-endian unsigned 32-bit integer from `p[0..4)`.
+pub fn readU32Be(*u8 p) => int {
+    return ((p[0] as int) << 24)
+        | ((p[1] as int) << 16)
+        | ((p[2] as int) << 8)
+        | (p[3] as int);
+}
+
+/// Writes the low 32 bits of `v` as big-endian bytes to `p[0..4)`.
+pub fn writeU32Be(*u8 p, int v) => void {
+    p[0] = (u32r(v, 24) & 0xFF) as u8;
+    p[1] = (u32r(v, 16) & 0xFF) as u8;
+    p[2] = (u32r(v, 8) & 0xFF) as u8;
+    p[3] = (v & 0xFF) as u8;
+}
+
+/// Reads a little-endian unsigned 32-bit integer from `p[0..4)`.
+pub fn readU32Le(*u8 p) => int {
+    return (p[0] as int)
+        | ((p[1] as int) << 8)
+        | ((p[2] as int) << 16)
+        | ((p[3] as int) << 24);
+}
+
+/// Writes the low 32 bits of `v` as little-endian bytes to `p[0..4)`.
+pub fn writeU32Le(*u8 p, int v) => void {
+    p[0] = (v & 0xFF) as u8;
+    p[1] = (u32r(v, 8) & 0xFF) as u8;
+    p[2] = (u32r(v, 16) & 0xFF) as u8;
+    p[3] = (u32r(v, 24) & 0xFF) as u8;
+}
+
+/// Reads a big-endian 64-bit integer from `p[0..8)`.
+pub fn readU64Be(*u8 p) => int {
+    return ((p[0] as int) << 56)
+        | ((p[1] as int) << 48)
+        | ((p[2] as int) << 40)
+        | ((p[3] as int) << 32)
+        | ((p[4] as int) << 24)
+        | ((p[5] as int) << 16)
+        | ((p[6] as int) << 8)
+        | (p[7] as int);
+}
+
+/// Writes 64-bit `v` as big-endian bytes to `p[0..8)`.
+pub fn writeU64Be(*u8 p, int v) => void {
+    p[0] = (lshr64(v, 56) & 0xFF) as u8;
+    p[1] = (lshr64(v, 48) & 0xFF) as u8;
+    p[2] = (lshr64(v, 40) & 0xFF) as u8;
+    p[3] = (lshr64(v, 32) & 0xFF) as u8;
+    p[4] = (lshr64(v, 24) & 0xFF) as u8;
+    p[5] = (lshr64(v, 16) & 0xFF) as u8;
+    p[6] = (lshr64(v, 8) & 0xFF) as u8;
+    p[7] = (v & 0xFF) as u8;
+}
+
+/// Reads a little-endian 64-bit integer from `p[0..8)`.
+pub fn readU64Le(*u8 p) => int {
+    return (p[0] as int)
+        | ((p[1] as int) << 8)
+        | ((p[2] as int) << 16)
+        | ((p[3] as int) << 24)
+        | ((p[4] as int) << 32)
+        | ((p[5] as int) << 40)
+        | ((p[6] as int) << 48)
+        | ((p[7] as int) << 56);
+}
+
+/// Writes 64-bit `v` as little-endian bytes to `p[0..8)`.
+pub fn writeU64Le(*u8 p, int v) => void {
+    p[0] = (v & 0xFF) as u8;
+    p[1] = (lshr64(v, 8) & 0xFF) as u8;
+    p[2] = (lshr64(v, 16) & 0xFF) as u8;
+    p[3] = (lshr64(v, 24) & 0xFF) as u8;
+    p[4] = (lshr64(v, 32) & 0xFF) as u8;
+    p[5] = (lshr64(v, 40) & 0xFF) as u8;
+    p[6] = (lshr64(v, 48) & 0xFF) as u8;
+    p[7] = (lshr64(v, 56) & 0xFF) as u8;
+}
+
+/// Writes signed 64-bit `v` as little-endian bytes to `p[0..8)`.
+pub fn writeI64Le(*u8 p, int v) => void => writeU64Le(p, v);
+
+// --- Constant-time byte helpers ---
+// Source-level constant-time intent; future optimizing backends will require
+// compiler barriers / volatile intrinsics.
+
+/// Constant-time byte comparison of `a[0..len)` and `b[0..len)`.
+/// Returns `false` if `len < 0` or if `len > 0` and either pointer is `null`.
+pub fn ctEqualRaw(*u8 a, *u8 b, int len) => bool {
+    if len < 0 { return false; }
+    if len == 0 { return true; }
+    if a == null || b == null { return false; }
+    int diff = 0;
+    int i = 0;
+    while i < len {
+        diff = diff | ((a[i] ^ b[i]) as int);
+        i += 1;
+    }
+    return diff == 0;
+}
+
+/// Overwrites `len` bytes at `dst` with zeros (no-op if `dst == null` or `len <= 0`).
+pub fn ctZeroRaw(*u8 dst, int len) => void {
+    if dst == null || len <= 0 {
+        return;
+    }
+    int i = 0;
+    while i < len {
+        dst[i] = 0;
+        i += 1;
+    }
+}
+
+/// Returns `true` if half-open byte ranges `[a, a+aLen)` and `[b, b+bLen)` overlap.
+pub fn rangesOverlap(*u8 a, int aLen, *u8 b, int bLen) => bool {
+    if a == null || b == null || aLen <= 0 || bLen <= 0 {
+        return false;
+    }
+    int aStart = a as int;
+    int bStart = b as int;
+    // Use unsigned distance to avoid signed overflow near the top of the address space.
+    if ult64(aStart, bStart) {
+        return ult64(bStart - aStart, aLen);
+    }
+    if ult64(bStart, aStart) {
+        return ult64(aStart - bStart, bLen);
+    }
+    return true;
+}
+
+// --- ASCII & Hex helpers ---
+
+/// Returns `true` for ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\v'`, `'\f'`, `'\r'`).
+pub fn asciiIsSpace(u8 c) => bool {
+    return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13;
+}
+
+/// Returns `true` for ASCII decimal digits (`'0'..'9'`).
+pub fn asciiIsDigit(u8 c) => bool => c >= 48 && c <= 57;
+
+/// Returns `true` for ASCII letters (`'A'..'Z'`, `'a'..'z'`).
+pub fn asciiIsAlpha(u8 c) => bool => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+
+/// Returns `true` for ASCII letters or digits.
+pub fn asciiIsAlnum(u8 c) => bool => asciiIsAlpha(c) || asciiIsDigit(c);
+
+/// Lowercases an ASCII uppercase byte; other bytes are returned unchanged.
+pub fn asciiToLower(u8 c) => u8 {
+    if c >= 65 && c <= 90 {
+        return (c + 32) as u8;
+    }
+    return c;
+}
+
+/// ASCII case-insensitive equality check between strings `a` and `b`.
+pub fn asciiEqIgnoreCase(str a, str b) => bool {
+    if a.len != b.len {
+        return false;
+    }
+    int i = 0;
+    while i < a.len {
+        if asciiToLower(a[i]) != asciiToLower(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// ASCII case-insensitive equality check between raw byte slice `a[0..aLen)` and string `b`.
+pub fn asciiEqIgnoreCaseRaw(*u8 a, int aLen, str b) => bool {
+    if aLen != b.len {
+        return false;
+    }
+    if aLen == 0 {
+        return true;
+    }
+    if a == null {
+        return false;
+    }
+    int i = 0;
+    while i < aLen {
+        if asciiToLower(a[i]) != asciiToLower(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Returns the lowercase hexadecimal ASCII digit for `v` in `0..15`.
+pub fn hexDigitLower(int v) => u8 {
+    int n = v & 15;
+    if n < 10 { return (48 + n) as u8; }
+    return (87 + n) as u8;
+}
+
+/// Parses an ASCII hexadecimal digit into `0..15`, or `-1` if invalid.
+pub fn hexNibbleValue(u8 c) => int {
+    if c >= 48 && c <= 57 { return (c - 48) as int; }
+    if c >= 65 && c <= 70 { return (c - 55) as int; }
+    if c >= 97 && c <= 102 { return (c - 87) as int; }
+    return -1;
+}
+
+// --- Allocation-free integer formatting ---
+
+/// Returns the number of ASCII bytes needed to format signed 64-bit `value` in base 10.
+pub fn decimalLen(int value) => int {
+    if value == 0 { return 1; }
+    int count = 0;
+    int v = value;
+    if v < 0 {
+        count = 1;
+        while v != 0 {
+            v = v / 10;
+            count += 1;
+        }
+        return count;
+    }
+    while v != 0 {
+        v = v / 10;
+        count += 1;
+    }
+    return count;
+}
+
+/// Formats signed 64-bit `value` in decimal into `out[0..cap)` without heap allocation.
+/// Handles `INT64_MIN` safely without overflow.
+/// Returns the number of bytes written, or `-1` if `out == null` or `cap` is too small.
+pub fn formatIntInto(*u8 out, int cap, int value) => int {
+    if out == null || cap <= 0 {
+        return -1;
+    }
+    int len = decimalLen(value);
+    if len > cap {
+        return -1;
+    }
+    if value == 0 {
+        out[0] = 48;
+        return 1;
+    }
+    int idx = len - 1;
+    if value < 0 {
+        int v = value;
+        while v != 0 {
+            int rem = 0 - (v % 10);
+            out[idx] = (48 + rem) as u8;
+            idx -= 1;
+            v = v / 10;
+        }
+        out[0] = 45;
+        return len;
+    }
+    int v = value;
+    while v != 0 {
+        int rem = v % 10;
+        out[idx] = (48 + rem) as u8;
+        idx -= 1;
+        v = v / 10;
+    }
+    return len;
+}
+
+/// Formats signed 64-bit `value` as a newly allocated decimal `str`.
+/// Caller owns the returned string (release non-empty results with `str_free`).
+pub fn formatIntOwned(int value) => str {
+    int len = decimalLen(value);
+    *u8 buf = alloc(len + 1);
+    if buf == null {
+        return "";
+    }
+    int written = formatIntInto(buf, len, value);
+    if written < 0 {
+        free(buf);
+        return "";
+    }
+    buf[written] = 0;
+    return str_from_parts(buf, written);
+}
+
+// --- Overflow-safe growable ByteBuf ---
+
+/// Growable heap byte buffer with overflow checks and explicit OOM reporting.
+/// Unlike raw literal fallbacks, `takeOwnedPtr` strictly returns `null` when empty,
+/// preventing accidental `free("")` crashes on static string literals.
+pub class ByteBuf {
+    pub *u8 data;
+    pub int len;
+    pub int cap;
+
+    /// Constructs an empty buffer with zero allocation.
+    pub ByteBuf() {
+        this.data = null;
+        this.len = 0;
+        this.cap = 0;
+    }
+
+    ~ByteBuf() {
+        if this.data != null {
+            free(this.data);
+            this.data = null;
+        }
+        this.len = 0;
+        this.cap = 0;
+    }
+
+    /// Resets `len` to `0` while keeping the allocated capacity for reuse.
+    pub fn clear() => void {
+        this.len = 0;
+    }
+
+    /// Releases heap storage and resets the buffer to empty.
+    pub fn resetAndFree() => void {
+        if this.data != null {
+            free(this.data);
+            this.data = null;
+        }
+        this.len = 0;
+        this.cap = 0;
+    }
+
+    /// Ensures space for at least `extra` additional bytes (plus trailing NUL byte).
+    pub fn reserve(int extra) => Result<int, CoreError> {
+        if extra < 0 {
+            return Result::Err(CoreError::InvalidInput);
+        }
+        // Keep room for trailing NUL terminator: len + extra + 1 <= MAX_I64.
+        if extra > MAX_I64 - 1 || this.len > MAX_I64 - 1 - extra {
+            return Result::Err(CoreError::Overflow);
+        }
+        int need = this.len + extra + 1;
+        if need <= this.cap && this.data != null {
+            return Result::Ok(this.cap);
+        }
+        int ncap = if this.cap <= 0 { 64 } else { this.cap };
+        while ncap < need {
+            if ncap > (MAX_I64 >> 1) {
+                ncap = need;
+                break;
+            }
+            ncap = ncap * 2;
+        }
+        *u8 np = if this.data == null {
+            alloc(ncap)
+        } else {
+            realloc_bytes(this.data, ncap)
+        };
+        if np == null {
+            return Result::Err(CoreError::OutOfMemory);
+        }
+        this.data = np;
+        this.cap = ncap;
+        return Result::Ok(ncap);
+    }
+
+    /// Appends a single byte.
+    pub fn pushByte(u8 b) => Result<int, CoreError> {
+        match this.reserve(1) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        this.data[this.len] = b;
+        this.len += 1;
+        return Result::Ok(this.len);
+    }
+
+    /// Appends `n` bytes from `src`. No-op if `n == 0`.
+    pub fn pushBytes(*u8 src, int n) => Result<int, CoreError> {
+        if n < 0 {
+            return Result::Err(CoreError::InvalidInput);
+        }
+        if n == 0 {
+            return Result::Ok(this.len);
+        }
+        if src == null {
+            return Result::Err(CoreError::InvalidInput);
+        }
+        match this.reserve(n) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        copy_bytes(&this.data[this.len], src, n);
+        this.len += n;
+        return Result::Ok(this.len);
+    }
+
+    /// Appends string `s`.
+    pub fn pushStr(str s) => Result<int, CoreError> {
+        if s.len == 0 {
+            return Result::Ok(this.len);
+        }
+        return this.pushBytes(s.ptr, s.len);
+    }
+
+    /// Appends the decimal representation of signed 64-bit `value` without scratch heap allocation.
+    pub fn pushInt(int value) => Result<int, CoreError> {
+        int dlen = decimalLen(value);
+        match this.reserve(dlen) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        int written = formatIntInto(&this.data[this.len], dlen, value);
+        if written < 0 {
+            return Result::Err(CoreError::BufferTooSmall);
+        }
+        this.len += written;
+        return Result::Ok(this.len);
+    }
+
+    /// Transfers ownership of the heap buffer to the caller (`*outLen = len`).
+    /// If empty, frees any spare allocation, sets `*outLen = 0`, and returns `null`.
+    pub fn takeOwnedPtr(*int outLen) => *u8 {
+        if outLen != null {
+            *outLen = this.len;
+        }
+        if this.len == 0 {
+            if this.data != null {
+                free(this.data);
+                this.data = null;
+            }
+            this.cap = 0;
+            return null;
+        }
+        this.data[this.len] = 0;
+        *u8 p = this.data;
+        this.data = null;
+        this.len = 0;
+        this.cap = 0;
+        return p;
+    }
+
+    /// Transfers ownership as a NUL-terminated `str`.
+    /// Empty results return the static literal `""` (check `len > 0` before calling `str_free`).
+    pub fn takeOwnedStr() => str {
+        int n = 0;
+        *u8 p = this.takeOwnedPtr(&n);
+        if p == null || n == 0 {
+            return "";
+        }
+        return str_from_parts(p, n);
+    }
+}

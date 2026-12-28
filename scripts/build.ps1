@@ -62,18 +62,16 @@ function Parse-Manifest {
         Version = ""
         Kind = ""
         Exports = @()
+        Dependencies = @()
     }
-    $inSection = $false
+    $section = ""
     foreach ($rawLine in [System.IO.File]::ReadAllLines($ManifestPath)) {
         $line = $rawLine.Trim()
         if ($line.Length -eq 0 -or $line.StartsWith("#") -or $line.StartsWith("//")) {
             continue
         }
-        if ($line.StartsWith("[")) {
-            $inSection = $true
-            continue
-        }
-        if ($inSection) {
+        if ($line.StartsWith("[") -and $line.EndsWith("]")) {
+            $section = $line.Substring(1, $line.Length - 2).Trim()
             continue
         }
         $eq = $line.IndexOf("=")
@@ -82,6 +80,13 @@ function Parse-Manifest {
         }
         $k = $line.Substring(0, $eq).Trim()
         $v = $line.Substring($eq + 1).Trim()
+        if ($section -eq "dependencies") {
+            $meta.Dependencies += $k
+            continue
+        }
+        if ($section.Length -gt 0) {
+            continue
+        }
         switch ($k) {
             "name" { $meta.Name = $v.Trim('"') }
             "version" { $meta.Version = $v.Trim('"') }
@@ -97,6 +102,53 @@ function Parse-Manifest {
         }
     }
     return $meta
+}
+
+function Resolve-TopoOrder {
+    param([hashtable]$AllPkgs)
+
+    $inDeg = @{}
+    $adj = @{}
+    foreach ($name in ($AllPkgs.Keys | Sort-Object)) {
+        $inDeg[$name] = 0
+        $adj[$name] = @()
+    }
+    foreach ($name in ($AllPkgs.Keys | Sort-Object)) {
+        foreach ($dep in $AllPkgs[$name].Meta.Dependencies) {
+            if (-not $AllPkgs.ContainsKey($dep)) {
+                throw "Package '$name' declares unknown dependency '$dep' (not found under $PackagesRoot)."
+            }
+            $adj[$dep] += $name
+            $inDeg[$name] += 1
+        }
+    }
+
+    $ready = New-Object System.Collections.Generic.List[string]
+    foreach ($name in ($AllPkgs.Keys | Sort-Object)) {
+        if ($inDeg[$name] -eq 0) {
+            $ready.Add($name)
+        }
+    }
+
+    $ordered = New-Object System.Collections.Generic.List[string]
+    while ($ready.Count -gt 0) {
+        $ready.Sort([System.StringComparer]::Ordinal)
+        $cur = $ready[0]
+        $ready.RemoveAt(0)
+        $ordered.Add($cur)
+        foreach ($nxt in $adj[$cur]) {
+            $inDeg[$nxt] -= 1
+            if ($inDeg[$nxt] -eq 0) {
+                $ready.Add($nxt)
+            }
+        }
+    }
+
+    if ($ordered.Count -ne $AllPkgs.Count) {
+        $stuck = @($AllPkgs.Keys | Where-Object { $inDeg[$_] -gt 0 } | Sort-Object) -join ", "
+        throw "Dependency cycle detected among packages: $stuck"
+    }
+    return $ordered
 }
 
 function Write-Sha256Sums {
@@ -118,22 +170,37 @@ if (-not (Test-Path $PackagesRoot)) {
     throw "Packages directory not found: $PackagesRoot"
 }
 
+$allPkgs = @{}
+foreach ($candDir in (Get-ChildItem -Path $PackagesRoot -Directory | Where-Object { $_.Name.StartsWith("zx-") } | Sort-Object Name)) {
+    $mfPath = Join-Path $candDir.FullName "manifest.zm"
+    if (-not (Test-Path $mfPath -PathType Leaf)) {
+        throw "Missing manifest.zm in $($candDir.FullName)"
+    }
+    $cm = Parse-Manifest -ManifestPath $mfPath
+    if ($cm.Name -ne $candDir.Name) {
+        throw "Manifest name '$($cm.Name)' does not match directory '$($candDir.Name)'."
+    }
+    $allPkgs[$cm.Name] = @{ Dir = $candDir; Meta = $cm; ManifestPath = $mfPath }
+}
+
+if ($allPkgs.Count -eq 0) {
+    throw "No zx-* package directories found under $PackagesRoot."
+}
+
+$topoNames = Resolve-TopoOrder -AllPkgs $allPkgs
 $pkgDirs = @()
 if (-not [string]::IsNullOrWhiteSpace($Package)) {
     if ($Package -notmatch '^zx-[A-Za-z0-9._-]+$') {
         throw "Invalid package name '$Package': official packages must start with 'zx-'."
     }
-    $targetDir = Join-Path $PackagesRoot $Package
-    if (-not (Test-Path $targetDir -PathType Container)) {
-        throw "Package directory not found: $targetDir"
+    if (-not $allPkgs.ContainsKey($Package)) {
+        throw "Package directory not found: $(Join-Path $PackagesRoot $Package)"
     }
-    $pkgDirs = @(Get-Item $targetDir)
+    $pkgDirs = @($allPkgs[$Package].Dir)
 } else {
-    $pkgDirs = @(Get-ChildItem -Path $PackagesRoot -Directory | Where-Object { $_.Name.StartsWith("zx-") } | Sort-Object Name)
-}
-
-if ($pkgDirs.Count -eq 0) {
-    throw "No zx-* package directories found under $PackagesRoot."
+    foreach ($pname in $topoNames) {
+        $pkgDirs += $allPkgs[$pname].Dir
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -166,13 +233,22 @@ try {
         }
 
         $depLibDir = Join-Path $WorkDir "deps"
+        if (Test-Path $depLibDir) {
+            Remove-Item -Recurse -Force $depLibDir
+        }
         New-Item -ItemType Directory -Force -Path $depLibDir | Out-Null
-        foreach ($candDir in (Get-ChildItem -Path $PackagesRoot -Directory | Where-Object { $_.Name.StartsWith("zx-") })) {
-            $cmf = Join-Path $candDir.FullName "manifest.zm"
-            if (-not (Test-Path $cmf -PathType Leaf)) { continue }
-            $cm = Parse-Manifest -ManifestPath $cmf
+        foreach ($depName in $meta.Dependencies) {
+            $depMeta = $allPkgs[$depName].Meta
+            $depZp = Join-Path $OutDir "$($depMeta.Name)-$($depMeta.Version).zp"
+            if (-not (Test-Path $depZp -PathType Leaf)) {
+                throw "Missing built dependency '$depName' ($depZp) required by '$($meta.Name)'. Build dependencies first or run without -Package."
+            }
+            Copy-Item -Force $depZp (Join-Path $depLibDir "$($depMeta.Name).zp")
+        }
+        foreach ($candName in $allPkgs.Keys) {
+            $cm = $allPkgs[$candName].Meta
             $candZp = Join-Path $OutDir "$($cm.Name)-$($cm.Version).zp"
-            if ($cm.Name -ne $meta.Name -and (Test-Path $candZp -PathType Leaf)) {
+            if ($cm.Name -ne $meta.Name -and (Test-Path $candZp -PathType Leaf) -and -not (Test-Path (Join-Path $depLibDir "$($cm.Name).zp"))) {
                 Copy-Item -Force $candZp (Join-Path $depLibDir "$($cm.Name).zp")
             }
         }

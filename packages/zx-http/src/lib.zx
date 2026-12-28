@@ -1,23 +1,29 @@
-//! Official Zynx HTTP/1.1 Library (`zx-http` 0.2.0).
-//! Standalone cross-platform `.zp` package built on `std/net`, `std/mem`, `std/result`, and `zx-dns`.
+//! Official Zynx HTTP/1.1 Library (`zx-http` 0.2.1).
+//! Standalone cross-platform `.zp` package built on `std/net`, `std/mem`, `std/result`,
+//! `std/time`, `zx-core`, and `zx-dns`.
 //!
-//! Scope & security boundaries (0.2.0):
+//! Scope & security boundaries (0.2.1):
 //! - Plaintext HTTP/1.1 only (no TLS/HTTPS yet; `zx-tls` follows Tier-2 crypto & X.509).
 //! - Supports both direct IPv4 literals and RFC 1035 hostname resolution via `zx-dns`
 //!   (preserving the original hostname in the `Host` header).
-//! - Enforces header/body size limits, rejects CR/LF/NUL header injection, rejects bare CR and
-//!   conflicting `Transfer-Encoding` + `Content-Length` headers to prevent request smuggling.
+//! - Enforces RFC 9110 / RFC 9112 CRLF-only framing, strict header field-value/token validation,
+//!   header/body/trailer size limits, duplicate `Transfer-Encoding`/`Host` rejection,
+//!   `Transfer-Encoding` + `Content-Length` rejection, request/status line validation prior to
+//!   buffering bodies, stateful O(n) chunked decoding with trailing-byte rejection, monotonic
+//!   deadlines against slowloris peers, and safe `1xx` informational response handling.
 //! - Uses distinct symbol names (`HttpRequest`, `HttpResponse`, `parseRequestLine`) so it does
 //!   not collide with deprecated `std/net::HttpRequestLine` / `parseHttpRequestLine` in v0.6.
 
 import "std/mem";
 import "std/net";
 import "std/result";
+import "std/time";
+import "zx-core" as zx_core;
 import "zx-dns" as zx_dns;
 
-/// Maximum accepted HTTP header section length in bytes (16 KiB).
+/// Maximum accepted HTTP header (or chunked trailer) section length in bytes (16 KiB).
 pub val int HTTP_MAX_HEADER_BYTES = 16384;
-/// Maximum accepted number of HTTP header fields per message.
+/// Maximum accepted number of HTTP header (or chunked trailer) fields per message.
 pub val int HTTP_MAX_HEADERS = 64;
 /// Default maximum accepted HTTP body length in bytes (4 MiB).
 pub val int HTTP_MAX_BODY_BYTES = 4194304;
@@ -25,6 +31,8 @@ pub val int HTTP_MAX_BODY_BYTES = 4194304;
 pub val int HTTP_DEFAULT_TIMEOUT_MS = 10000;
 
 val int HTTP_HARD_MAX_BODY = 268435456; // 256 MiB overflow guard for integer parsing.
+val int HTTP_MAX_CHUNK_LINE_BYTES = 4096;
+val int HTTP_MAX_1XX_RESPONSES = 8;
 
 /// Error variants returned by `zx-http` operations.
 pub enum HttpError {
@@ -42,198 +50,59 @@ pub enum HttpError {
 }
 
 // =========================================================================
-// Internal byte buffer & ASCII/token validation helpers
+// Internal byte/deadline/ASCII/token validation helpers
 // =========================================================================
 
-struct HttpBuf {
-    *u8 data;
-    int len;
-    int cap;
+fn httpNowMs() => int => monotonicNs() / 1000000;
+
+fn httpDeadlineFromTimeout(int timeoutMs) => int {
+    if timeoutMs <= 0 {
+        return 0;
+    }
+    int now = httpNowMs();
+    if now > zx_core::MAX_I64 - timeoutMs {
+        return zx_core::MAX_I64;
+    }
+    return now + timeoutMs;
 }
 
-fn hbNew() => HttpBuf => HttpBuf { data: null, len: 0, cap: 0 };
-
-fn hbFree(*HttpBuf b) => void {
-    if b.data != null {
-        free(b.data);
-        b.data = null;
+fn httpRemainingMs(int deadlineMs) => int {
+    if deadlineMs <= 0 {
+        return 0;
     }
-    b.len = 0;
-    b.cap = 0;
-}
-
-fn hbReserve(*HttpBuf b, int extra) => bool {
-    if extra <= 0 {
-        return true;
-    }
-    int need = b.len + extra;
-    if need <= b.cap {
-        return true;
-    }
-    int ncap = if b.cap == 0 { 128 } else { b.cap };
-    while ncap < need {
-        ncap = ncap * 2;
-    }
-    *u8 next = if b.data == null { alloc(ncap) } else { realloc_bytes(b.data, ncap) };
-    if next == null {
-        return false;
-    }
-    b.data = next;
-    b.cap = ncap;
-    return true;
-}
-
-fn hbPushByte(*HttpBuf b, u8 ch) => bool {
-    if !hbReserve(b, 1) {
-        return false;
-    }
-    b.data[b.len] = ch;
-    b.len += 1;
-    return true;
-}
-
-fn hbPushBytes(*HttpBuf b, *u8 src, int n) => bool {
-    if n <= 0 {
-        return true;
-    }
-    if !hbReserve(b, n) {
-        return false;
-    }
-    copy_bytes(&b.data[b.len], src, n);
-    b.len += n;
-    return true;
-}
-
-fn hbPushStr(*HttpBuf b, str s) => bool {
-    if s.len <= 0 {
-        return true;
-    }
-    return hbPushBytes(b, s.ptr, s.len);
-}
-
-fn hbPushInt(*HttpBuf b, int v) => bool {
-    if v == 0 {
-        return hbPushByte(b, 48);
-    }
-    int valCur = v;
-    if valCur < 0 {
-        if !hbPushByte(b, 45) {
-            return false;
-        }
-        valCur = 0 - valCur;
-    }
-    *u8 tmp = alloc(32);
-    if tmp == null {
-        return false;
-    }
-    int n = 0;
-    while valCur > 0 {
-        tmp[n] = (48 + (valCur % 10)) as u8;
-        valCur = valCur / 10;
-        n += 1;
-    }
-    int i = n - 1;
-    bool ok = true;
-    while i >= 0 && ok {
-        ok = hbPushByte(b, tmp[i]);
-        i -= 1;
-    }
-    free(tmp);
-    return ok;
-}
-
-fn hbTakeStr(*HttpBuf b) => str {
-    if b.data == null || b.len == 0 {
-        hbFree(b);
-        return "";
-    }
-    *u8 p = b.data;
-    int n = b.len;
-    b.data = null;
-    b.len = 0;
-    b.cap = 0;
-    return str_from_parts(p, n);
+    int rem = deadlineMs - httpNowMs();
+    return if rem > 0 { rem } else { -1 };
 }
 
 fn httpDupSlice(*u8 ptr, int len) => *u8 {
-    int allocLen = if len > 0 { len } else { 1 };
-    *u8 out = alloc(allocLen);
+    if len <= 0 {
+        return null;
+    }
+    if ptr == null {
+        return null;
+    }
+    *u8 out = alloc(len + 1);
     if out == null {
         return null;
     }
-    if len > 0 && ptr != null {
-        copy_bytes(out, ptr, len);
-    }
+    copy_bytes(out, ptr, len);
+    out[len] = 0;
     return out;
 }
 
-fn httpDupStr(str s) => str {
+fn httpDupStrChecked(str s, *bool ok) => str {
+    if ok != null { *ok = true; }
     if s.len <= 0 {
         return "";
     }
-    *u8 p = alloc(s.len);
+    *u8 p = alloc(s.len + 1);
     if p == null {
+        if ok != null { *ok = false; }
         return "";
     }
     copy_bytes(p, s.ptr, s.len);
+    p[s.len] = 0;
     return str_from_parts(p, s.len);
-}
-
-fn httpLowerAscii(u8 ch) => u8 {
-    if ch >= 65 && ch <= 90 {
-        return (ch + 32) as u8;
-    }
-    return ch;
-}
-
-fn httpEqIgnoreCase(str a, str b) => bool {
-    if a.len != b.len {
-        return false;
-    }
-    int i = 0;
-    while i < a.len {
-        if httpLowerAscii(a[i]) != httpLowerAscii(b[i]) {
-            return false;
-        }
-        i += 1;
-    }
-    return true;
-}
-
-fn httpContainsIgnoreCase(str haystack, str needle) => bool {
-    if needle.len == 0 {
-        return true;
-    }
-    if haystack.len < needle.len {
-        return false;
-    }
-    int limit = haystack.len - needle.len;
-    int i = 0;
-    while i <= limit {
-        int j = 0;
-        bool matchAll = true;
-        while j < needle.len {
-            if httpLowerAscii(haystack[i + j]) != httpLowerAscii(needle[j]) {
-                matchAll = false;
-                break;
-            }
-            j += 1;
-        }
-        if matchAll {
-            return true;
-        }
-        i += 1;
-    }
-    return false;
-}
-
-fn httpIsDigit(u8 ch) => bool => ch >= 48 && ch <= 57;
-
-fn httpHexVal(u8 ch) => int {
-    if ch >= 48 && ch <= 57 { return (ch - 48) as int; }
-    if ch >= 97 && ch <= 102 { return (ch - 87) as int; }
-    if ch >= 65 && ch <= 70 { return (ch - 55) as int; }
-    return -1;
 }
 
 fn httpIsTchar(u8 ch) => bool {
@@ -269,16 +138,79 @@ fn httpHasCtlOrSpace(str s) => bool {
     return false;
 }
 
+/// RFC 9110 §5.5 field-value validation: permits HTAB (0x09), SP (0x20), VCHAR (0x21..0x7E),
+/// and obs-text (0x80..0xFF); rejects NUL and all other CTLs (0x00..0x08, 0x0A..0x1F, 0x7F).
 fn httpIsValidHeaderValue(str s) => bool {
     int i = 0;
     while i < s.len {
         u8 ch = s[i];
-        if ch == 0 || ch == 10 || ch == 13 {
+        if (ch < 32 && ch != 9) || ch == 127 {
             return false;
         }
         i += 1;
     }
     return true;
+}
+
+/// Validates chunk extension text (forbids bare CTLs other than HTAB).
+fn httpIsValidChunkExt(*u8 data, int start, int end) => bool {
+    int i = start;
+    while i < end {
+        u8 ch = data[i];
+        if (ch < 32 && ch != 9) || ch == 127 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Strict `Host` header syntax check (disallows CTLs, whitespace, userinfo, path/query/fragment).
+fn httpIsValidHostHeader(str host) => bool {
+    if host.len <= 0 || httpHasCtlOrSpace(host) {
+        return false;
+    }
+    int colon = -1;
+    int i = 0;
+    while i < host.len {
+        u8 ch = host[i];
+        if ch == 64 || ch == 47 || ch == 92 || ch == 63 || ch == 35 {
+            return false;
+        }
+        if ch == 58 {
+            if colon >= 0 {
+                return false;
+            }
+            colon = i;
+        }
+        i += 1;
+    }
+    str name = host;
+    if colon >= 0 {
+        if colon == 0 || colon + 1 >= host.len {
+            return false;
+        }
+        name = str_from_parts(host.ptr, colon);
+        int port = 0;
+        int pi = colon + 1;
+        while pi < host.len {
+            if !zx_core::asciiIsDigit(host[pi]) {
+                return false;
+            }
+            port = port * 10 + ((host[pi] - 48) as int);
+            if port > 65535 {
+                return false;
+            }
+            pi += 1;
+        }
+        if port <= 0 {
+            return false;
+        }
+    }
+    match parseIpv4(name) {
+        Ok(ip) => { return true; },
+        Err(e) => { return zx_dns::isValidDnsName(name); },
+    }
 }
 
 fn httpTrimOws(str s) => str {
@@ -292,16 +224,29 @@ fn httpTrimOws(str s) => str {
     return str_from_parts(&s.ptr[lo], hi - lo);
 }
 
+/// Strictly locates `\r\n\r\n` header terminator and rejects bare `\n` or bare `\r`.
+/// Returns `(headEnd, 4)` when found, `(-1, 0)` when more bytes are needed, or `(-2, 0)` on bare CR/LF.
 fn httpFindHeaderEnd(*u8 buf, int len) => (int, int) {
     int i = 0;
     while i < len {
-        if i + 3 < len && buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
-            return (i, 4);
+        u8 ch = buf[i];
+        if ch == 13 {
+            if i + 1 >= len {
+                return (-1, 0);
+            }
+            if buf[i + 1] != 10 {
+                return (-2, 0);
+            }
+            if i + 3 < len && buf[i + 2] == 13 && buf[i + 3] == 10 {
+                return (i, 4);
+            }
+            i += 2;
+        } else if ch == 10 {
+            // Bare LF without preceding CR is forbidden by RFC 9112 §2.2.
+            return (-2, 0);
+        } else {
+            i += 1;
         }
-        if i + 1 < len && buf[i] == 10 && buf[i + 1] == 10 {
-            return (i, 2);
-        }
-        i += 1;
     }
     return (-1, 0);
 }
@@ -311,12 +256,12 @@ fn httpParseContentLength(str rawVal, int maxBytes) => Result<int, HttpError> {
     if s.len == 0 {
         return Result::Err(HttpError::MalformedMessage("empty Content-Length"));
     }
-    int limit = if maxBytes > 0 && maxBytes < HTTP_HARD_MAX_BODY { maxBytes } else { HTTP_HARD_MAX_BODY };
+    int limit = if maxBytes >= 0 && maxBytes < HTTP_HARD_MAX_BODY { maxBytes } else { HTTP_HARD_MAX_BODY };
     int acc = 0;
     int i = 0;
     while i < s.len {
         u8 ch = s[i];
-        if !httpIsDigit(ch) {
+        if !zx_core::asciiIsDigit(ch) {
             return Result::Err(HttpError::MalformedMessage("invalid Content-Length"));
         }
         int d = (ch - 48) as int;
@@ -333,6 +278,42 @@ fn httpParseContentLength(str rawVal, int maxBytes) => Result<int, HttpError> {
 }
 
 fn httpIsValidVersion(str v) => bool => v == "HTTP/1.1" || v == "HTTP/1.0";
+
+fn httpBufErrToHttp(CoreError e) => HttpError {
+    return match e {
+        Overflow => HttpError::BodyTooLarge,
+        OutOfMemory => HttpError::OutOfMemory,
+        _ => HttpError::MalformedMessage("internal buffer error"),
+    };
+}
+
+fn httpPushStr(*ByteBuf b, str s) => Result<int, HttpError> {
+    return match b.pushStr(s) {
+        Ok(n) => Result::Ok(n),
+        Err(e) => Result::Err(httpBufErrToHttp(e)),
+    };
+}
+
+fn httpPushByte(*ByteBuf b, u8 ch) => Result<int, HttpError> {
+    return match b.pushByte(ch) {
+        Ok(n) => Result::Ok(n),
+        Err(e) => Result::Err(httpBufErrToHttp(e)),
+    };
+}
+
+fn httpPushBytes(*ByteBuf b, *u8 src, int n) => Result<int, HttpError> {
+    return match b.pushBytes(src, n) {
+        Ok(v) => Result::Ok(v),
+        Err(e) => Result::Err(httpBufErrToHttp(e)),
+    };
+}
+
+fn httpPushInt(*ByteBuf b, int v) => Result<int, HttpError> {
+    return match b.pushInt(v) {
+        Ok(n) => Result::Ok(n),
+        Err(e) => Result::Err(httpBufErrToHttp(e)),
+    };
+}
 
 // =========================================================================
 // Public core types (RAII, pointer-shared to avoid W0205 / E0248)
@@ -352,24 +333,42 @@ pub class HttpUrl {
     private Ipv4Addr addr;
     private bool hasIpVal;
     private int portNum;
+    private bool allocOk;
 
     /// Constructs an owning `HttpUrl`.
     pub HttpUrl(str host, Ipv4Addr ip, bool hasIp, int port, str target) {
+        this.allocOk = true;
         this.hostBuf = httpDupSlice(host.ptr, host.len);
+        if host.len > 0 && this.hostBuf == null { this.allocOk = false; }
         this.hostLen = if this.hostBuf != null { host.len } else { 0 };
+
         this.targetBuf = httpDupSlice(target.ptr, target.len);
+        if target.len > 0 && this.targetBuf == null { this.allocOk = false; }
         this.targetLen = if this.targetBuf != null { target.len } else { 0 };
+
         this.addr = ip;
         this.hasIpVal = hasIp;
         this.portNum = port;
-        HttpBuf hb = hbNew();
-        hbPushStr(&hb, host);
-        if port != 80 {
-            hbPushByte(&hb, 58);
-            hbPushInt(&hb, port);
+
+        ByteBuf hb = ByteBuf();
+        bool ok = true;
+        match hb.pushStr(host) { Ok(_) => {}, Err(_) => { ok = false; }, }
+        if ok && port != 80 {
+            match hb.pushByte(58) { Ok(_) => {}, Err(_) => { ok = false; }, }
+            if ok {
+                match hb.pushInt(port) { Ok(_) => {}, Err(_) => { ok = false; }, }
+            }
         }
-        this.hostHdrLen = hb.len;
-        this.hostHdrBuf = hb.data;
+        if !ok {
+            this.allocOk = false;
+            hb.resetAndFree();
+            this.hostHdrBuf = null;
+            this.hostHdrLen = 0;
+        } else {
+            int hl = 0;
+            this.hostHdrBuf = hb.takeOwnedPtr(&hl);
+            this.hostHdrLen = hl;
+        }
     }
 
     ~HttpUrl() {
@@ -379,7 +378,11 @@ pub class HttpUrl {
         this.hostLen = 0;
         this.targetLen = 0;
         this.hostHdrLen = 0;
+        this.allocOk = false;
     }
+
+    /// Returns `true` if internal allocations succeeded during construction.
+    pub fn isValid() => bool => this.allocOk;
 
     /// Returns the host string (borrowed slice valid while this `HttpUrl` is alive).
     pub fn host() => str => if this.hostBuf != null && this.hostLen > 0 { str_from_parts(this.hostBuf, this.hostLen) } else { "" };
@@ -429,8 +432,8 @@ pub class HttpHeaders {
     pub fn clear() => void {
         int i = 0;
         while i < this.countVal {
-            str_free(this.names[i]);
-            str_free(this.values[i]);
+            if this.names[i].len > 0 { str_free(this.names[i]); }
+            if this.values[i].len > 0 { str_free(this.values[i]); }
             i += 1;
         }
         this.countVal = 0;
@@ -459,7 +462,7 @@ pub class HttpHeaders {
     pub fn has(str name) => bool {
         int i = 0;
         while i < this.countVal {
-            if httpEqIgnoreCase(this.names[i], name) {
+            if zx_core::asciiEqIgnoreCase(this.names[i], name) {
                 return true;
             }
             i += 1;
@@ -471,7 +474,7 @@ pub class HttpHeaders {
     pub fn get(str name) => str {
         int i = 0;
         while i < this.countVal {
-            if httpEqIgnoreCase(this.names[i], name) {
+            if zx_core::asciiEqIgnoreCase(this.names[i], name) {
                 return this.values[i];
             }
             i += 1;
@@ -479,7 +482,7 @@ pub class HttpHeaders {
         return "";
     }
 
-    /// Appends a header entry after validating token name and rejecting CR/LF/NUL injection.
+    /// Appends a header entry after validating token name and RFC 9110 field value.
     pub fn append(str name, str value) => Result<int, HttpError> {
         if !httpIsToken(name) || !httpIsValidHeaderValue(value) {
             return Result::Err(HttpError::InvalidHeaderNameOrValue);
@@ -487,46 +490,99 @@ pub class HttpHeaders {
         if this.countVal >= HTTP_MAX_HEADERS {
             return Result::Err(HttpError::HeaderTooLarge);
         }
+        bool kOk = false;
+        str dupKey = httpDupStrChecked(name, &kOk);
+        if !kOk {
+            return Result::Err(HttpError::OutOfMemory);
+        }
+        bool vOk = false;
+        str dupVal = httpDupStrChecked(value, &vOk);
+        if !vOk {
+            if dupKey.len > 0 { str_free(dupKey); }
+            return Result::Err(HttpError::OutOfMemory);
+        }
         if this.countVal >= this.capVal {
             int ncap = if this.capVal == 0 { 16 } else { this.capVal * 2 };
+            if ncap > HTTP_MAX_HEADERS {
+                ncap = HTTP_MAX_HEADERS;
+            }
+            int elemSz = sizeof(str);
+            if elemSz <= 0 || ncap > zx_core::MAX_I64 / elemSz {
+                if dupKey.len > 0 { str_free(dupKey); }
+                if dupVal.len > 0 { str_free(dupVal); }
+                return Result::Err(HttpError::OutOfMemory);
+            }
+            int byteSz = ncap * elemSz;
             *str nn = if this.names == null {
-                alloc(ncap * sizeof(str)) as *str
+                alloc(byteSz) as *str
             } else {
-                realloc_bytes(this.names as *u8, ncap * sizeof(str)) as *str
+                realloc_bytes(this.names as *u8, byteSz) as *str
             };
             if nn == null {
+                if dupKey.len > 0 { str_free(dupKey); }
+                if dupVal.len > 0 { str_free(dupVal); }
                 return Result::Err(HttpError::OutOfMemory);
             }
             this.names = nn;
             *str nv = if this.values == null {
-                alloc(ncap * sizeof(str)) as *str
+                alloc(byteSz) as *str
             } else {
-                realloc_bytes(this.values as *u8, ncap * sizeof(str)) as *str
+                realloc_bytes(this.values as *u8, byteSz) as *str
             };
             if nv == null {
+                // `this.names` holds valid memory >= `this.capVal`; keep `capVal` unchanged.
+                if dupKey.len > 0 { str_free(dupKey); }
+                if dupVal.len > 0 { str_free(dupVal); }
                 return Result::Err(HttpError::OutOfMemory);
             }
             this.values = nv;
             this.capVal = ncap;
         }
-        this.names[this.countVal] = httpDupStr(name);
-        this.values[this.countVal] = httpDupStr(value);
+        this.names[this.countVal] = dupKey;
+        this.values[this.countVal] = dupVal;
         this.countVal += 1;
         return Result::Ok(this.countVal);
     }
 
-    /// Sets a header entry, replacing any existing entries matching `name` (case-insensitive).
+    /// Sets a header entry atomically, replacing any existing entries matching `name` (case-insensitive).
     pub fn set(str name, str value) => Result<int, HttpError> {
         if !httpIsToken(name) || !httpIsValidHeaderValue(value) {
             return Result::Err(HttpError::InvalidHeaderNameOrValue);
         }
-        // Compact out any duplicate matches first.
-        int dst = 0;
-        int src = 0;
+        int firstIdx = -1;
+        int i = 0;
+        while i < this.countVal {
+            if zx_core::asciiEqIgnoreCase(this.names[i], name) {
+                firstIdx = i;
+                break;
+            }
+            i += 1;
+        }
+        if firstIdx < 0 {
+            return this.append(name, value);
+        }
+        bool kOk = false;
+        str dupKey = httpDupStrChecked(name, &kOk);
+        if !kOk {
+            return Result::Err(HttpError::OutOfMemory);
+        }
+        bool vOk = false;
+        str dupVal = httpDupStrChecked(value, &vOk);
+        if !vOk {
+            if dupKey.len > 0 { str_free(dupKey); }
+            return Result::Err(HttpError::OutOfMemory);
+        }
+        if this.names[firstIdx].len > 0 { str_free(this.names[firstIdx]); }
+        if this.values[firstIdx].len > 0 { str_free(this.values[firstIdx]); }
+        this.names[firstIdx] = dupKey;
+        this.values[firstIdx] = dupVal;
+
+        int dst = firstIdx + 1;
+        int src = firstIdx + 1;
         while src < this.countVal {
-            if httpEqIgnoreCase(this.names[src], name) {
-                str_free(this.names[src]);
-                str_free(this.values[src]);
+            if zx_core::asciiEqIgnoreCase(this.names[src], name) {
+                if this.names[src].len > 0 { str_free(this.names[src]); }
+                if this.values[src].len > 0 { str_free(this.values[src]); }
             } else {
                 if dst != src {
                     this.names[dst] = this.names[src];
@@ -537,7 +593,7 @@ pub class HttpHeaders {
             src += 1;
         }
         this.countVal = dst;
-        return this.append(name, value);
+        return Result::Ok(this.countVal);
     }
 }
 
@@ -555,19 +611,28 @@ pub class HttpRequest {
     private *HttpHeaders hdrs;
     private *u8 bodyBuf;
     private int bodyLenVal;
+    private bool allocOk;
 
     /// Constructs an owning `HttpRequest` taking ownership of `hdrs` (allocated via `new`).
     ///
     /// # Safety
     /// - `hdrs` must be either `null` or uniquely owned by this `HttpRequest` (`~HttpRequest` deletes it).
     pub HttpRequest(str method, str target, str version, *HttpHeaders hdrs, *u8 bodyOwned, int bodyLen) {
+        this.allocOk = true;
         this.methodBuf = httpDupSlice(method.ptr, method.len);
+        if method.len > 0 && this.methodBuf == null { this.allocOk = false; }
         this.methodLen = if this.methodBuf != null { method.len } else { 0 };
+
         this.targetBuf = httpDupSlice(target.ptr, target.len);
+        if target.len > 0 && this.targetBuf == null { this.allocOk = false; }
         this.targetLen = if this.targetBuf != null { target.len } else { 0 };
+
         this.versionBuf = httpDupSlice(version.ptr, version.len);
+        if version.len > 0 && this.versionBuf == null { this.allocOk = false; }
         this.versionLen = if this.versionBuf != null { version.len } else { 0 };
+
         this.hdrs = if hdrs != null { hdrs } else { new HttpHeaders() };
+        if this.hdrs == null { this.allocOk = false; }
         this.bodyBuf = bodyOwned;
         this.bodyLenVal = if bodyOwned != null && bodyLen > 0 { bodyLen } else { 0 };
     }
@@ -582,7 +647,11 @@ pub class HttpRequest {
         this.targetLen = 0;
         this.versionLen = 0;
         this.bodyLenVal = 0;
+        this.allocOk = false;
     }
+
+    /// Returns `true` if internal allocations succeeded during construction.
+    pub fn isValid() => bool => this.allocOk;
 
     /// Returns the HTTP method (borrowed slice).
     pub fn method() => str => if this.methodBuf != null && this.methodLen > 0 { str_from_parts(this.methodBuf, this.methodLen) } else { "" };
@@ -619,18 +688,25 @@ pub class HttpResponse {
     private *HttpHeaders hdrs;
     private *u8 bodyBuf;
     private int bodyLenVal;
+    private bool allocOk;
 
     /// Constructs an owning `HttpResponse` taking ownership of `hdrs` (allocated via `new`).
     ///
     /// # Safety
     /// - `hdrs` must be either `null` or uniquely owned by this `HttpResponse` (`~HttpResponse` deletes it).
     pub HttpResponse(str version, int statusCode, str reason, *HttpHeaders hdrs, *u8 bodyOwned, int bodyLen) {
+        this.allocOk = true;
         this.versionBuf = httpDupSlice(version.ptr, version.len);
+        if version.len > 0 && this.versionBuf == null { this.allocOk = false; }
         this.versionLen = if this.versionBuf != null { version.len } else { 0 };
+
         this.status = statusCode;
         this.reasonBuf = httpDupSlice(reason.ptr, reason.len);
+        if reason.len > 0 && this.reasonBuf == null { this.allocOk = false; }
         this.reasonLen = if this.reasonBuf != null { reason.len } else { 0 };
+
         this.hdrs = if hdrs != null { hdrs } else { new HttpHeaders() };
+        if this.hdrs == null { this.allocOk = false; }
         this.bodyBuf = bodyOwned;
         this.bodyLenVal = if bodyOwned != null && bodyLen > 0 { bodyLen } else { 0 };
     }
@@ -643,7 +719,11 @@ pub class HttpResponse {
         this.versionLen = 0;
         this.reasonLen = 0;
         this.bodyLenVal = 0;
+        this.allocOk = false;
     }
+
+    /// Returns `true` if internal allocations succeeded during construction.
+    pub fn isValid() => bool => this.allocOk;
 
     /// Returns the HTTP version string (borrowed slice).
     pub fn version() => str => if this.versionBuf != null && this.versionLen > 0 { str_from_parts(this.versionBuf, this.versionLen) } else { "" };
@@ -671,28 +751,46 @@ pub class HttpResponse {
 // Pure wire codecs (unit-testable without sockets)
 // =========================================================================
 
-/// Returns the standard reason phrase for common HTTP status codes.
+/// Returns the standard reason phrase for common HTTP status codes, or `""` for unknown codes.
 pub fn httpStatusReason(int code) => str {
+    if code == 100 { return "Continue"; }
+    if code == 101 { return "Switching Protocols"; }
     if code == 200 { return "OK"; }
     if code == 201 { return "Created"; }
+    if code == 202 { return "Accepted"; }
     if code == 204 { return "No Content"; }
+    if code == 206 { return "Partial Content"; }
     if code == 301 { return "Moved Permanently"; }
     if code == 302 { return "Found"; }
+    if code == 303 { return "See Other"; }
     if code == 304 { return "Not Modified"; }
+    if code == 307 { return "Temporary Redirect"; }
+    if code == 308 { return "Permanent Redirect"; }
     if code == 400 { return "Bad Request"; }
     if code == 401 { return "Unauthorized"; }
     if code == 403 { return "Forbidden"; }
     if code == 404 { return "Not Found"; }
     if code == 405 { return "Method Not Allowed"; }
+    if code == 408 { return "Request Timeout"; }
+    if code == 409 { return "Conflict"; }
+    if code == 411 { return "Length Required"; }
     if code == 413 { return "Payload Too Large"; }
+    if code == 414 { return "URI Too Long"; }
+    if code == 415 { return "Unsupported Media Type"; }
+    if code == 426 { return "Upgrade Required"; }
+    if code == 429 { return "Too Many Requests"; }
+    if code == 431 { return "Request Header Fields Too Large"; }
     if code == 500 { return "Internal Server Error"; }
     if code == 501 { return "Not Implemented"; }
+    if code == 502 { return "Bad Gateway"; }
     if code == 503 { return "Service Unavailable"; }
-    return "OK";
+    if code == 504 { return "Gateway Timeout"; }
+    if code == 505 { return "HTTP Version Not Supported"; }
+    return "";
 }
 
 /// Parses a plaintext `http://` URL (`http://127.0.0.1:8080/path?q=1` or `http://example.com/path`).
-/// Rejects `https://`, invalid hostnames, userinfo, and control characters.
+/// Rejects `https://`, IPv6 literals (not yet supported), invalid hostnames, userinfo, and CTLs.
 ///
 /// # Ownership
 /// - On `Ok(u)`, caller owns `u` and must release it with `delete`.
@@ -703,10 +801,10 @@ pub fn parseHttpUrl(str url) => Result<*HttpUrl, HttpError> {
     if url.len < 7 || httpHasCtlOrSpace(url) {
         return Result::Err(HttpError::InvalidUrl("empty or malformed URL"));
     }
-    if url.len >= 8 && httpEqIgnoreCase(str_from_parts(url.ptr, 8), "https://") {
-        return Result::Err(HttpError::InvalidUrl("HTTPS/TLS is not supported in zx-http 0.2.0"));
+    if url.len >= 8 && zx_core::asciiEqIgnoreCase(str_from_parts(url.ptr, 8), "https://") {
+        return Result::Err(HttpError::InvalidUrl("HTTPS/TLS is not supported in zx-http 0.2.1"));
     }
-    if !httpEqIgnoreCase(str_from_parts(url.ptr, 7), "http://") {
+    if !zx_core::asciiEqIgnoreCase(str_from_parts(url.ptr, 7), "http://") {
         return Result::Err(HttpError::InvalidUrl("URL must start with http://"));
     }
 
@@ -723,6 +821,9 @@ pub fn parseHttpUrl(str url) => Result<*HttpUrl, HttpError> {
     }
 
     str authority = str_from_parts(&url.ptr[restStart], authEnd - restStart);
+    if authority[0] == 91 {
+        return Result::Err(HttpError::InvalidUrl("IPv6 literal URLs are not supported yet in zx-http 0.2.1"));
+    }
     int colon = -1;
     int ai = 0;
     while ai < authority.len {
@@ -746,7 +847,7 @@ pub fn parseHttpUrl(str url) => Result<*HttpUrl, HttpError> {
         int pv = 0;
         int pi = 0;
         while pi < portStr.len {
-            if !httpIsDigit(portStr[pi]) {
+            if !zx_core::asciiIsDigit(portStr[pi]) {
                 return Result::Err(HttpError::InvalidUrl("invalid port in URL"));
             }
             pv = pv * 10 + ((portStr[pi] - 48) as int);
@@ -786,29 +887,42 @@ pub fn parseHttpUrl(str url) => Result<*HttpUrl, HttpError> {
         ti += 1;
     }
     str target = "/";
-    str ownedQuery = "";
+    ByteBuf ownedQuery = ByteBuf();
     if targetEnd > authEnd {
         if url[authEnd] == 47 {
             target = str_from_parts(&url.ptr[authEnd], targetEnd - authEnd);
         } else {
-            HttpBuf tb = hbNew();
-            hbPushByte(&tb, 47);
-            hbPushBytes(&tb, &url.ptr[authEnd], targetEnd - authEnd);
-            ownedQuery = hbTakeStr(&tb);
-            target = ownedQuery;
+            match httpPushByte(&ownedQuery, 47) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+            match httpPushBytes(&ownedQuery, &url.ptr[authEnd], targetEnd - authEnd) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+            target = str_from_parts(ownedQuery.data, ownedQuery.len);
         }
     }
     *HttpUrl res = new HttpUrl(host, ip, hasIp, port, target);
-    if ownedQuery.len > 0 {
-        str_free(ownedQuery);
+    ownedQuery.resetAndFree();
+    if res == null {
+        return Result::Err(HttpError::OutOfMemory);
+    }
+    if !res.isValid() {
+        delete res;
+        return Result::Err(HttpError::OutOfMemory);
     }
     return Result::Ok(res);
 }
 
 /// Parses an HTTP/1.x request line (`METHOD TARGET VERSION`), returning borrowed slices inside `raw`.
+/// Rejects bare CR and bare LF per RFC 9112 §2.2.
 pub fn parseRequestLine(str raw) => Result<(str, str, str), HttpError> {
     int lineEnd = 0;
-    while lineEnd < raw.len && raw[lineEnd] != 10 {
+    while lineEnd < raw.len {
+        if raw[lineEnd] == 10 {
+            return Result::Err(HttpError::MalformedMessage("bare LF in request line"));
+        }
         if raw[lineEnd] == 13 {
             if lineEnd + 1 >= raw.len || raw[lineEnd + 1] != 10 {
                 return Result::Err(HttpError::MalformedMessage("bare CR in request line"));
@@ -850,9 +964,13 @@ pub fn parseRequestLine(str raw) => Result<(str, str, str), HttpError> {
 }
 
 /// Parses an HTTP/1.x status line (`VERSION CODE REASON`), returning borrowed slices inside `raw`.
+/// Rejects bare CR and bare LF per RFC 9112 §2.2.
 pub fn parseStatusLine(str raw) => Result<(str, int, str), HttpError> {
     int lineEnd = 0;
-    while lineEnd < raw.len && raw[lineEnd] != 10 {
+    while lineEnd < raw.len {
+        if raw[lineEnd] == 10 {
+            return Result::Err(HttpError::MalformedMessage("bare LF in status line"));
+        }
         if raw[lineEnd] == 13 {
             if lineEnd + 1 >= raw.len || raw[lineEnd + 1] != 10 {
                 return Result::Err(HttpError::MalformedMessage("bare CR in status line"));
@@ -880,7 +998,7 @@ pub fn parseStatusLine(str raw) => Result<(str, int, str), HttpError> {
     u8 d0 = raw[sp1 + 1];
     u8 d1 = raw[sp1 + 2];
     u8 d2 = raw[sp1 + 3];
-    if !httpIsDigit(d0) || !httpIsDigit(d1) || !httpIsDigit(d2) {
+    if !zx_core::asciiIsDigit(d0) || !zx_core::asciiIsDigit(d1) || !zx_core::asciiIsDigit(d2) {
         return Result::Err(HttpError::MalformedMessage("invalid HTTP status code"));
     }
     int code = ((d0 - 48) as int) * 100 + ((d1 - 48) as int) * 10 + ((d2 - 48) as int);
@@ -905,22 +1023,21 @@ fn httpParseHeaderLines(str headBlock, int startOff, *HttpHeaders out) => Result
     int parsed = 0;
     while pos < headBlock.len {
         int lineEnd = pos;
-        while lineEnd < headBlock.len && headBlock[lineEnd] != 10 {
+        bool hasCrlf = false;
+        while lineEnd < headBlock.len {
+            if headBlock[lineEnd] == 10 {
+                return Result::Err(HttpError::MalformedMessage("bare LF in header"));
+            }
             if headBlock[lineEnd] == 13 {
                 if lineEnd + 1 >= headBlock.len || headBlock[lineEnd + 1] != 10 {
                     return Result::Err(HttpError::MalformedMessage("bare CR in header"));
                 }
+                hasCrlf = true;
                 break;
             }
             lineEnd += 1;
         }
-        int nextPos = lineEnd;
-        if nextPos < headBlock.len && headBlock[nextPos] == 13 {
-            nextPos += 1;
-        }
-        if nextPos < headBlock.len && headBlock[nextPos] == 10 {
-            nextPos += 1;
-        }
+        int nextPos = if hasCrlf { lineEnd + 2 } else { lineEnd };
         if lineEnd == pos {
             break;
         }
@@ -949,21 +1066,25 @@ fn httpParseHeaderLines(str headBlock, int startOff, *HttpHeaders out) => Result
     return Result::Ok(parsed);
 }
 
-fn httpInspectBodyFraming(*HttpHeaders hdrs, int maxBodyBytes) => Result<(bool, int), HttpError> {
+fn httpInspectBodyFraming(*HttpHeaders hdrs, int maxBodyBytes, bool isRequest, str reqVersion) => Result<(bool, int), HttpError> {
     bool isChunked = false;
     bool hasCl = false;
     int clVal = 0;
+    int hostCount = 0;
     int i = 0;
     int n = hdrs.count();
     while i < n {
         str k = hdrs.keyAt(i);
         str v = hdrs.valueAt(i);
-        if httpEqIgnoreCase(k, "Transfer-Encoding") {
-            if !httpEqIgnoreCase(httpTrimOws(v), "chunked") {
+        if zx_core::asciiEqIgnoreCase(k, "Transfer-Encoding") {
+            if isChunked {
+                return Result::Err(HttpError::MalformedMessage("duplicate Transfer-Encoding header"));
+            }
+            if !zx_core::asciiEqIgnoreCase(httpTrimOws(v), "chunked") {
                 return Result::Err(HttpError::UnsupportedEncoding(v));
             }
             isChunked = true;
-        } else if httpEqIgnoreCase(k, "Content-Length") {
+        } else if zx_core::asciiEqIgnoreCase(k, "Content-Length") {
             int cur = match httpParseContentLength(v, maxBodyBytes) {
                 Ok(parsed) => parsed,
                 Err(e) => { return Result::Err(e); },
@@ -973,8 +1094,19 @@ fn httpInspectBodyFraming(*HttpHeaders hdrs, int maxBodyBytes) => Result<(bool, 
             }
             hasCl = true;
             clVal = cur;
+        } else if zx_core::asciiEqIgnoreCase(k, "Host") {
+            hostCount += 1;
+            if isRequest && hostCount > 1 {
+                return Result::Err(HttpError::MalformedMessage("duplicate Host header"));
+            }
+            if isRequest && !httpIsValidHostHeader(v) {
+                return Result::Err(HttpError::MalformedMessage("invalid Host header"));
+            }
         }
         i += 1;
+    }
+    if isRequest && reqVersion == "HTTP/1.1" && hostCount != 1 {
+        return Result::Err(HttpError::MalformedMessage("missing Host header in HTTP/1.1 request"));
     }
     if isChunked && hasCl {
         return Result::Err(HttpError::MalformedMessage("both Transfer-Encoding and Content-Length present"));
@@ -988,113 +1120,231 @@ fn httpInspectBodyFraming(*HttpHeaders hdrs, int maxBodyBytes) => Result<(bool, 
     return Result::Ok((false, -2)); // Neither present: 0 for requests, EOF for responses.
 }
 
+// =========================================================================
+// Stateful O(n) RFC 9112 §7.1 chunked transfer-coding decoder
+// =========================================================================
+
+val int CHUNK_ST_SIZE = 0;
+val int CHUNK_ST_DATA = 1;
+val int CHUNK_ST_DATA_CR = 2;
+val int CHUNK_ST_DATA_LF = 3;
+val int CHUNK_ST_TRAILER = 4;
+val int CHUNK_ST_DONE = 5;
+
+class ChunkDecoder {
+    pub int state;
+    pub int remaining;
+    pub int limit;
+    pub int maxRaw;
+    pub int totalRaw;
+    pub int trailerCount;
+    pub int trailerBytes;
+    pub *ByteBuf lineBuf;
+    pub *ByteBuf out;
+
+    pub ChunkDecoder(int maxBytes) {
+        int lim = if maxBytes >= 0 && maxBytes < HTTP_HARD_MAX_BODY { maxBytes } else { HTTP_HARD_MAX_BODY };
+        this.state = CHUNK_ST_SIZE;
+        this.remaining = 0;
+        this.limit = lim;
+        this.maxRaw = if lim > HTTP_HARD_MAX_BODY - 65536 { HTTP_HARD_MAX_BODY } else { lim + (lim / 4) + 65536 };
+        this.totalRaw = 0;
+        this.trailerCount = 0;
+        this.trailerBytes = 0;
+        this.lineBuf = new ByteBuf();
+        this.out = new ByteBuf();
+    }
+
+    ~ChunkDecoder() {
+        if this.lineBuf != null { delete this.lineBuf; this.lineBuf = null; }
+        if this.out != null { delete this.out; this.out = null; }
+    }
+
+    pub fn isValid() => bool => this.lineBuf != null && this.out != null;
+
+    /// Feeds `data[0..len)` incrementally. Returns `Ok(true)` once the terminating
+    /// `0\r\n[trailers]\r\n` has been completely parsed; rejects any trailing bytes afterward.
+    pub fn feed(*u8 data, int len) => Result<bool, HttpError> {
+        if len <= 0 {
+            return Result::Ok(this.state == CHUNK_ST_DONE);
+        }
+        if this.state == CHUNK_ST_DONE {
+            return Result::Err(HttpError::MalformedMessage("trailing bytes after chunked body"));
+        }
+        if this.totalRaw > this.maxRaw - len {
+            return Result::Err(HttpError::BodyTooLarge);
+        }
+        this.totalRaw += len;
+
+        int i = 0;
+        while i < len {
+            if this.state == CHUNK_ST_DONE {
+                return Result::Err(HttpError::MalformedMessage("trailing bytes after chunked body"));
+            }
+            if this.state == CHUNK_ST_DATA {
+                int avail = len - i;
+                int take = if avail < this.remaining { avail } else { this.remaining };
+                if take > this.limit - this.out.len {
+                    return Result::Err(HttpError::BodyTooLarge);
+                }
+                match httpPushBytes(this.out, &data[i], take) {
+                    Ok(_) => {},
+                    Err(e) => { return Result::Err(e); },
+                }
+                i += take;
+                this.remaining -= take;
+                if this.remaining == 0 {
+                    this.state = CHUNK_ST_DATA_CR;
+                }
+            } else if this.state == CHUNK_ST_DATA_CR {
+                if data[i] != 13 {
+                    return Result::Err(HttpError::MalformedMessage("missing CR after chunk payload"));
+                }
+                i += 1;
+                this.state = CHUNK_ST_DATA_LF;
+            } else if this.state == CHUNK_ST_DATA_LF {
+                if data[i] != 10 {
+                    return Result::Err(HttpError::MalformedMessage("missing LF after chunk payload"));
+                }
+                i += 1;
+                this.state = CHUNK_ST_SIZE;
+            } else if this.state == CHUNK_ST_SIZE {
+                u8 ch = data[i];
+                i += 1;
+                if ch == 10 {
+                    // Must be preceded by CR.
+                    if this.lineBuf.len == 0 || this.lineBuf.data[this.lineBuf.len - 1] != 13 {
+                        return Result::Err(HttpError::MalformedMessage("bare LF in chunk size line"));
+                    }
+                    int lineLen = this.lineBuf.len - 1;
+                    int sizeVal = 0;
+                    bool sawHex = false;
+                    int si = 0;
+                    while si < lineLen && this.lineBuf.data[si] != 59 {
+                        int hv = zx_core::hexNibbleValue(this.lineBuf.data[si]);
+                        if hv < 0 {
+                            return Result::Err(HttpError::MalformedMessage("invalid hex chunk size"));
+                        }
+                        if sizeVal > (HTTP_HARD_MAX_BODY - hv) / 16 {
+                            return Result::Err(HttpError::BodyTooLarge);
+                        }
+                        sizeVal = sizeVal * 16 + hv;
+                        sawHex = true;
+                        si += 1;
+                    }
+                    if !sawHex {
+                        return Result::Err(HttpError::MalformedMessage("empty chunk size"));
+                    }
+                    if si < lineLen && !httpIsValidChunkExt(this.lineBuf.data, si, lineLen) {
+                        return Result::Err(HttpError::MalformedMessage("control character in chunk extension"));
+                    }
+                    this.lineBuf.clear();
+                    if sizeVal == 0 {
+                        this.state = CHUNK_ST_TRAILER;
+                    } else {
+                        if sizeVal > this.limit - this.out.len {
+                            return Result::Err(HttpError::BodyTooLarge);
+                        }
+                        this.remaining = sizeVal;
+                        this.state = CHUNK_ST_DATA;
+                    }
+                } else {
+                    if this.lineBuf.len > 0 && this.lineBuf.data[this.lineBuf.len - 1] == 13 {
+                        return Result::Err(HttpError::MalformedMessage("bare CR in chunk size line"));
+                    }
+                    if this.lineBuf.len >= HTTP_MAX_CHUNK_LINE_BYTES {
+                        return Result::Err(HttpError::HeaderTooLarge);
+                    }
+                    match httpPushByte(this.lineBuf, ch) {
+                        Ok(_) => {},
+                        Err(e) => { return Result::Err(e); },
+                    }
+                }
+            } else if this.state == CHUNK_ST_TRAILER {
+                u8 ch = data[i];
+                i += 1;
+                if ch == 10 {
+                    if this.lineBuf.len == 0 || this.lineBuf.data[this.lineBuf.len - 1] != 13 {
+                        return Result::Err(HttpError::MalformedMessage("bare LF in chunk trailer"));
+                    }
+                    int lineLen = this.lineBuf.len - 1;
+                    if lineLen == 0 {
+                        this.lineBuf.clear();
+                        this.state = CHUNK_ST_DONE;
+                    } else {
+                        this.trailerCount += 1;
+                        if this.trailerCount > HTTP_MAX_HEADERS {
+                            return Result::Err(HttpError::HeaderTooLarge);
+                        }
+                        // Validate RFC 9110 field-name ":" field-value syntax.
+                        int colon = -1;
+                        int ti = 0;
+                        while ti < lineLen {
+                            if this.lineBuf.data[ti] == 58 {
+                                colon = ti;
+                                break;
+                            }
+                            ti += 1;
+                        }
+                        if colon <= 0 {
+                            return Result::Err(HttpError::MalformedMessage("chunk trailer missing ':'"));
+                        }
+                        str tname = str_from_parts(this.lineBuf.data, colon);
+                        str tval = httpTrimOws(str_from_parts(&this.lineBuf.data[colon + 1], lineLen - colon - 1));
+                        if !httpIsToken(tname) || !httpIsValidHeaderValue(tval) {
+                            return Result::Err(HttpError::MalformedMessage("invalid chunk trailer field"));
+                        }
+                        this.lineBuf.clear();
+                    }
+                } else {
+                    if this.lineBuf.len > 0 && this.lineBuf.data[this.lineBuf.len - 1] == 13 {
+                        return Result::Err(HttpError::MalformedMessage("bare CR in chunk trailer"));
+                    }
+                    this.trailerBytes += 1;
+                    if this.trailerBytes > HTTP_MAX_HEADER_BYTES {
+                        return Result::Err(HttpError::HeaderTooLarge);
+                    }
+                    match httpPushByte(this.lineBuf, ch) {
+                        Ok(_) => {},
+                        Err(e) => { return Result::Err(e); },
+                    }
+                }
+            }
+        }
+        return Result::Ok(this.state == CHUNK_ST_DONE);
+    }
+
+    pub fn takeBodyOwned(*int outLen) => *u8 {
+        return this.out.takeOwnedPtr(outLen);
+    }
+}
+
 /// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body into a newly allocated owned `str`.
+/// Rejects bare CR/LF, CTLs in extensions/trailers, oversized trailers, and trailing bytes.
 ///
 /// # Ownership
 /// - On `Ok(s)`, caller owns `s` and must release it with `str_free` when non-empty.
 pub fn decodeChunked(str raw, int maxBytes = HTTP_MAX_BODY_BYTES) => Result<str, HttpError> {
-    int limit = if maxBytes >= 0 && maxBytes < HTTP_HARD_MAX_BODY { maxBytes } else { HTTP_HARD_MAX_BODY };
-    HttpBuf out = hbNew();
-    int pos = 0;
-    bool done = false;
-
-    while !done {
-        int lineEnd = pos;
-        bool foundCrlf = false;
-        while lineEnd < raw.len {
-            if raw[lineEnd] == 13 {
-                if lineEnd + 1 >= raw.len || raw[lineEnd + 1] != 10 {
-                    hbFree(&out);
-                    return Result::Err(HttpError::MalformedMessage("bare CR in chunk size line"));
-                }
-                foundCrlf = true;
-                break;
-            }
-            lineEnd += 1;
-        }
-        if !foundCrlf {
-            hbFree(&out);
-            return Result::Err(HttpError::MalformedMessage("truncated chunk size line"));
-        }
-        // Parse hex size up to optional ';' chunk extension.
-        int sizeVal = 0;
-        bool sawHex = false;
-        int si = pos;
-        while si < lineEnd && raw[si] != 59 {
-            int hv = httpHexVal(raw[si]);
-            if hv < 0 {
-                hbFree(&out);
-                return Result::Err(HttpError::MalformedMessage("invalid hex chunk size"));
-            }
-            if sizeVal > (HTTP_HARD_MAX_BODY - hv) / 16 {
-                hbFree(&out);
-                return Result::Err(HttpError::BodyTooLarge);
-            }
-            sizeVal = sizeVal * 16 + hv;
-            sawHex = true;
-            si += 1;
-        }
-        if !sawHex {
-            hbFree(&out);
-            return Result::Err(HttpError::MalformedMessage("empty chunk size"));
-        }
-        pos = lineEnd + 2;
-        if sizeVal == 0 {
-            // Consume optional trailer lines ending with CRLF.
-            while pos < raw.len {
-                if pos + 1 < raw.len && raw[pos] == 13 && raw[pos + 1] == 10 {
-                    pos += 2;
-                    done = true;
-                    break;
-                }
-                int trEnd = pos;
-                bool trOk = false;
-                while trEnd < raw.len {
-                    if raw[trEnd] == 13 && trEnd + 1 < raw.len && raw[trEnd + 1] == 10 {
-                        trOk = true;
-                        break;
-                    }
-                    if raw[trEnd] == 10 || raw[trEnd] == 13 {
-                        hbFree(&out);
-                        return Result::Err(HttpError::MalformedMessage("malformed chunk trailer"));
-                    }
-                    trEnd += 1;
-                }
-                if !trOk {
-                    hbFree(&out);
-                    return Result::Err(HttpError::MalformedMessage("truncated chunk trailer"));
-                }
-                pos = trEnd + 2;
-            }
-            if !done {
-                hbFree(&out);
-                return Result::Err(HttpError::MalformedMessage("missing terminating CRLF after zero chunk"));
-            }
-        } else {
-            if out.len + sizeVal > limit {
-                hbFree(&out);
-                return Result::Err(HttpError::BodyTooLarge);
-            }
-            if pos + sizeVal + 2 > raw.len {
-                hbFree(&out);
-                return Result::Err(HttpError::MalformedMessage("truncated chunk payload"));
-            }
-            if !hbPushBytes(&out, &raw.ptr[pos], sizeVal) {
-                hbFree(&out);
-                return Result::Err(HttpError::OutOfMemory);
-            }
-            pos += sizeVal;
-            if raw[pos] != 13 || raw[pos + 1] != 10 {
-                hbFree(&out);
-                return Result::Err(HttpError::MalformedMessage("missing CRLF after chunk payload"));
-            }
-            pos += 2;
-        }
+    ChunkDecoder dec = ChunkDecoder(maxBytes);
+    if !dec.isValid() {
+        return Result::Err(HttpError::OutOfMemory);
     }
-    return Result::Ok(hbTakeStr(&out));
+    bool done = match dec.feed(raw.ptr, raw.len) {
+        Ok(d) => d,
+        Err(e) => { return Result::Err(e); },
+    };
+    if !done {
+        return Result::Err(HttpError::MalformedMessage("truncated chunked body"));
+    }
+    int n = 0;
+    *u8 p = dec.takeBodyOwned(&n);
+    if p == null || n == 0 {
+        return Result::Ok("");
+    }
+    return Result::Ok(str_from_parts(p, n));
 }
 
-fn httpAppendHeaders(*HttpBuf b, *HttpHeaders hdrs) => Result<int, HttpError> {
+fn httpAppendHeaders(*ByteBuf b, *HttpHeaders hdrs) => Result<int, HttpError> {
     if hdrs == null {
         return Result::Ok(0);
     }
@@ -1106,12 +1356,67 @@ fn httpAppendHeaders(*HttpBuf b, *HttpHeaders hdrs) => Result<int, HttpError> {
         if !httpIsToken(k) || !httpIsValidHeaderValue(v) {
             return Result::Err(HttpError::InvalidHeaderNameOrValue);
         }
-        if !hbPushStr(b, k) || !hbPushStr(b, ": ") || !hbPushStr(b, v) || !hbPushStr(b, "\r\n") {
-            return Result::Err(HttpError::OutOfMemory);
-        }
+        match httpPushStr(b, k) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(b, ": ") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(b, v) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
         i += 1;
     }
     return Result::Ok(n);
+}
+
+fn httpValidateOutgoingFraming(*HttpHeaders headers, str body) => Result<(bool, bool, bool), HttpError> {
+    bool hasConn = false;
+    bool hasCl = false;
+    bool hasTe = false;
+    int clVal = 0;
+    if headers != null {
+        int i = 0;
+        int n = headers.count();
+        while i < n {
+            str k = headers.keyAt(i);
+            str v = headers.valueAt(i);
+            if zx_core::asciiEqIgnoreCase(k, "Connection") {
+                hasConn = true;
+            } else if zx_core::asciiEqIgnoreCase(k, "Transfer-Encoding") {
+                if hasTe {
+                    return Result::Err(HttpError::MalformedMessage("duplicate Transfer-Encoding header"));
+                }
+                if !zx_core::asciiEqIgnoreCase(httpTrimOws(v), "chunked") {
+                    return Result::Err(HttpError::UnsupportedEncoding(v));
+                }
+                hasTe = true;
+            } else if zx_core::asciiEqIgnoreCase(k, "Content-Length") {
+                int parsed = match httpParseContentLength(v, HTTP_HARD_MAX_BODY) {
+                    Ok(c) => c,
+                    Err(e) => { return Result::Err(e); },
+                };
+                if hasCl && parsed != clVal {
+                    return Result::Err(HttpError::MalformedMessage("conflicting Content-Length headers"));
+                }
+                hasCl = true;
+                clVal = parsed;
+            }
+            i += 1;
+        }
+    }
+    if hasTe && hasCl {
+        return Result::Err(HttpError::MalformedMessage("both Transfer-Encoding and Content-Length present"));
+    }
+    if hasCl && clVal != body.len {
+        return Result::Err(HttpError::MalformedMessage("Content-Length does not match body length"));
+    }
+    if hasTe && body.len > 0 {
+        match decodeChunked(body, HTTP_HARD_MAX_BODY) {
+            Ok(decoded) => {
+                if decoded.len > 0 { str_free(decoded); }
+            },
+            Err(e) => {
+                return Result::Err(HttpError::MalformedMessage("body is not valid chunked encoding"));
+            },
+        }
+    }
+    return Result::Ok((hasConn, hasCl, hasTe));
 }
 
 /// Encodes an HTTP/1.1 request message into an owned `str`.
@@ -1122,49 +1427,68 @@ fn httpAppendHeaders(*HttpBuf b, *HttpHeaders hdrs) => Result<int, HttpError> {
 /// # Safety
 /// - `headers`, when non-null, must point to a valid `HttpHeaders`.
 pub fn encodeHttpRequest(str method, str host, str target, *HttpHeaders headers, str body) => Result<str, HttpError> {
-    if !httpIsToken(method) || target.len == 0 || httpHasCtlOrSpace(target) || !httpIsValidHeaderValue(host) {
+    if !httpIsToken(method) || target.len == 0 || httpHasCtlOrSpace(target) {
         return Result::Err(HttpError::MalformedMessage("invalid request line fields"));
     }
-    HttpBuf b = hbNew();
-    if !hbPushStr(&b, method) || !hbPushByte(&b, 32) || !hbPushStr(&b, target) || !hbPushStr(&b, " HTTP/1.1\r\n") {
-        hbFree(&b);
-        return Result::Err(HttpError::OutOfMemory);
-    }
-    bool hasHost = headers != null && headers.has("Host");
-    bool hasConn = headers != null && headers.has("Connection");
-    bool hasCl = headers != null && headers.has("Content-Length");
-    bool hasTe = headers != null && headers.has("Transfer-Encoding");
-    if !hasHost && host.len > 0 {
-        if !hbPushStr(&b, "Host: ") || !hbPushStr(&b, host) || !hbPushStr(&b, "\r\n") {
-            hbFree(&b);
-            return Result::Err(HttpError::OutOfMemory);
+    int hdrHostCount = 0;
+    if headers != null {
+        int i = 0;
+        int n = headers.count();
+        while i < n {
+            if zx_core::asciiEqIgnoreCase(headers.keyAt(i), "Host") {
+                hdrHostCount += 1;
+                if !httpIsValidHostHeader(headers.valueAt(i)) {
+                    return Result::Err(HttpError::MalformedMessage("invalid Host header"));
+                }
+            }
+            i += 1;
         }
+    }
+    if hdrHostCount > 1 {
+        return Result::Err(HttpError::MalformedMessage("duplicate Host header"));
+    }
+    if hdrHostCount == 0 && !httpIsValidHostHeader(host) {
+        return Result::Err(HttpError::MalformedMessage("invalid or missing Host header"));
+    }
+    bool hasConn = false;
+    bool hasCl = false;
+    bool hasTe = false;
+    hasConn, hasCl, hasTe = match httpValidateOutgoingFraming(headers, body) {
+        Ok(t) => t,
+        Err(e) => { return Result::Err(e); },
+    };
+
+    ByteBuf b = ByteBuf();
+    match httpPushStr(&b, method) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushByte(&b, 32) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, target) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, " HTTP/1.1\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+
+    if hdrHostCount == 0 {
+        match httpPushStr(&b, "Host: ") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(&b, host) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
     }
     match httpAppendHeaders(&b, headers) {
-        Ok(x) => {},
-        Err(e) => { hbFree(&b); return Result::Err(e); },
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
     }
     if !hasConn {
-        if !hbPushStr(&b, "Connection: close\r\n") {
-            hbFree(&b);
-            return Result::Err(HttpError::OutOfMemory);
-        }
+        match httpPushStr(&b, "Connection: close\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
     }
-    bool needsCl = body.len > 0 || httpEqIgnoreCase(method, "POST") || httpEqIgnoreCase(method, "PUT") || httpEqIgnoreCase(method, "PATCH");
+    bool needsCl = body.len > 0 || zx_core::asciiEqIgnoreCase(method, "POST") || zx_core::asciiEqIgnoreCase(method, "PUT") || zx_core::asciiEqIgnoreCase(method, "PATCH");
     if !hasCl && !hasTe && needsCl {
-        if !hbPushStr(&b, "Content-Length: ") || !hbPushInt(&b, body.len) || !hbPushStr(&b, "\r\n") {
-            hbFree(&b);
-            return Result::Err(HttpError::OutOfMemory);
-        }
+        match httpPushStr(&b, "Content-Length: ") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushInt(&b, body.len) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
     }
-    if !hbPushStr(&b, "\r\n") || !hbPushStr(&b, body) {
-        hbFree(&b);
-        return Result::Err(HttpError::OutOfMemory);
-    }
-    return Result::Ok(hbTakeStr(&b));
+    match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, body) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    return Result::Ok(b.takeOwnedStr());
 }
 
 /// Encodes an HTTP/1.1 response message into an owned `str`.
+/// Omits `Content-Length` on `1xx` and `204` responses per RFC 9110 §8.6.
 ///
 /// # Ownership
 /// - On `Ok(s)`, caller owns `s` and must release it with `str_free`.
@@ -1175,48 +1499,66 @@ pub fn encodeHttpResponse(int statusCode, str reason, *HttpHeaders headers, str 
     if statusCode < 100 || statusCode > 599 || !httpIsValidHeaderValue(reason) {
         return Result::Err(HttpError::MalformedMessage("invalid status code or reason"));
     }
-    str effReason = if reason.len > 0 { reason } else { httpStatusReason(statusCode) };
-    HttpBuf b = hbNew();
-    if !hbPushStr(&b, "HTTP/1.1 ") || !hbPushInt(&b, statusCode) || !hbPushByte(&b, 32) || !hbPushStr(&b, effReason) || !hbPushStr(&b, "\r\n") {
-        hbFree(&b);
-        return Result::Err(HttpError::OutOfMemory);
+    bool isNoBodyStatus = (statusCode >= 100 && statusCode < 200) || statusCode == 204;
+    if isNoBodyStatus && body.len > 0 {
+        return Result::Err(HttpError::MalformedMessage("body not permitted for 1xx/204 response"));
     }
-    bool hasConn = headers != null && headers.has("Connection");
-    bool hasCl = headers != null && headers.has("Content-Length");
-    bool hasTe = headers != null && headers.has("Transfer-Encoding");
+    bool hasConn = false;
+    bool hasCl = false;
+    bool hasTe = false;
+    hasConn, hasCl, hasTe = match httpValidateOutgoingFraming(headers, body) {
+        Ok(t) => t,
+        Err(e) => { return Result::Err(e); },
+    };
+    if isNoBodyStatus && (hasCl || hasTe) {
+        return Result::Err(HttpError::MalformedMessage("Content-Length/Transfer-Encoding not permitted on 1xx/204"));
+    }
+
+    str effReason = if reason.len > 0 { reason } else { httpStatusReason(statusCode) };
+    ByteBuf b = ByteBuf();
+    match httpPushStr(&b, "HTTP/1.1 ") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushInt(&b, statusCode) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushByte(&b, 32) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, effReason) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+
     match httpAppendHeaders(&b, headers) {
-        Ok(x) => {},
-        Err(e) => { hbFree(&b); return Result::Err(e); },
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
     }
     if !hasConn {
-        if !hbPushStr(&b, "Connection: close\r\n") {
-            hbFree(&b);
-            return Result::Err(HttpError::OutOfMemory);
-        }
+        match httpPushStr(&b, "Connection: close\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
     }
-    if !hasCl && !hasTe {
-        if !hbPushStr(&b, "Content-Length: ") || !hbPushInt(&b, body.len) || !hbPushStr(&b, "\r\n") {
-            hbFree(&b);
-            return Result::Err(HttpError::OutOfMemory);
-        }
+    if !hasCl && !hasTe && !isNoBodyStatus {
+        match httpPushStr(&b, "Content-Length: ") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushInt(&b, body.len) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
     }
-    if !hbPushStr(&b, "\r\n") || !hbPushStr(&b, body) {
-        hbFree(&b);
-        return Result::Err(HttpError::OutOfMemory);
-    }
-    return Result::Ok(hbTakeStr(&b));
+    match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, body) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    return Result::Ok(b.takeOwnedStr());
 }
 
 // =========================================================================
-// Socket framing helpers
+// Socket framing helpers (monotonic deadlines + zero-copy body extraction)
 // =========================================================================
 
-fn httpSendAll(*TcpStream stream, str data) => Result<int, HttpError> {
+fn httpSendAll(*TcpStream stream, str data, int deadlineMs) => Result<int, HttpError> {
     int sent = 0;
     while sent < data.len {
-        str rem = str_from_parts(&data.ptr[sent], data.len - sent);
-        int n = stream.send(rem);
+        if deadlineMs > 0 {
+            int rem = httpRemainingMs(deadlineMs);
+            if rem <= 0 {
+                return Result::Err(HttpError::Timeout);
+            }
+            stream.setSendTimeout(rem);
+        }
+        str remSlice = str_from_parts(&data.ptr[sent], data.len - sent);
+        int n = stream.send(remSlice);
         if n <= 0 {
+            if deadlineMs > 0 && httpRemainingMs(deadlineMs) <= 0 {
+                return Result::Err(HttpError::Timeout);
+            }
             return Result::Err(HttpError::IoFailed("socket send failed"));
         }
         sent += n;
@@ -1224,9 +1566,40 @@ fn httpSendAll(*TcpStream stream, str data) => Result<int, HttpError> {
     return Result::Ok(sent);
 }
 
-fn httpReadRawMessage(*TcpStream stream, int maxBodyBytes, bool isRequest, str reqMethod) => Result<(str, *HttpHeaders, *u8, int), HttpError> {
+fn httpRecvWithDeadline(*TcpStream stream, *u8 buf, int maxLen, int deadlineMs) => Result<int, HttpError> {
+    if deadlineMs > 0 {
+        int rem = httpRemainingMs(deadlineMs);
+        if rem <= 0 {
+            return Result::Err(HttpError::Timeout);
+        }
+        int rev = pollOne(stream.rawFd(), POLL_IN, rem);
+        if rev == 0 {
+            return Result::Err(HttpError::Timeout);
+        }
+        if rev < 0 {
+            return Result::Err(HttpError::IoFailed("pollOne failed"));
+        }
+    }
+    int n = stream.recv(buf, maxLen);
+    if n < 0 {
+        if deadlineMs > 0 && httpRemainingMs(deadlineMs) <= 0 {
+            return Result::Err(HttpError::Timeout);
+        }
+        return Result::Err(HttpError::IoFailed("socket recv failed"));
+    }
+    return Result::Ok(n);
+}
+
+fn httpReadRawMessage(*TcpStream stream, int maxBodyBytes, bool isRequest, str reqMethod, int deadlineMs, *ByteBuf carry) => Result<(str, *HttpHeaders, *u8, int), HttpError> {
     int bodyLimit = if maxBodyBytes >= 0 && maxBodyBytes < HTTP_HARD_MAX_BODY { maxBodyBytes } else { HTTP_MAX_BODY_BYTES };
-    HttpBuf raw = hbNew();
+    ByteBuf raw = ByteBuf();
+    if carry != null && carry.len > 0 {
+        match httpPushBytes(&raw, carry.data, carry.len) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        carry.clear();
+    }
     *u8 chunk = alloc(4096);
     if chunk == null {
         return Result::Err(HttpError::OutOfMemory);
@@ -1234,33 +1607,38 @@ fn httpReadRawMessage(*TcpStream stream, int maxBodyBytes, bool isRequest, str r
 
     int headEnd = -1;
     int sepLen = 0;
+    if raw.len > 0 {
+        headEnd, sepLen = httpFindHeaderEnd(raw.data, raw.len);
+        if headEnd == -2 {
+            free(chunk);
+            return Result::Err(HttpError::MalformedMessage("bare CR or LF in headers"));
+        }
+    }
     while headEnd < 0 {
         if raw.len > HTTP_MAX_HEADER_BYTES {
             free(chunk);
-            hbFree(&raw);
             return Result::Err(HttpError::HeaderTooLarge);
         }
-        int n = stream.recv(chunk, 4096);
-        if n < 0 {
-            free(chunk);
-            hbFree(&raw);
-            return Result::Err(HttpError::IoFailed("socket recv failed"));
-        }
+        int n = match httpRecvWithDeadline(stream, chunk, 4096, deadlineMs) {
+            Ok(v) => v,
+            Err(e) => { free(chunk); return Result::Err(e); },
+        };
         if n == 0 {
             free(chunk);
-            hbFree(&raw);
             return Result::Err(HttpError::MalformedMessage("unexpected EOF before end of headers"));
         }
-        if !hbPushBytes(&raw, chunk, n) {
-            free(chunk);
-            hbFree(&raw);
-            return Result::Err(HttpError::OutOfMemory);
+        match httpPushBytes(&raw, chunk, n) {
+            Ok(_) => {},
+            Err(e) => { free(chunk); return Result::Err(e); },
         }
         headEnd, sepLen = httpFindHeaderEnd(raw.data, raw.len);
+        if headEnd == -2 {
+            free(chunk);
+            return Result::Err(HttpError::MalformedMessage("bare CR or LF in headers"));
+        }
     }
     if headEnd > HTTP_MAX_HEADER_BYTES {
         free(chunk);
-        hbFree(&raw);
         return Result::Err(HttpError::HeaderTooLarge);
     }
 
@@ -1269,195 +1647,259 @@ fn httpReadRawMessage(*TcpStream stream, int maxBodyBytes, bool isRequest, str r
     while firstLineEnd < headBlock.len && headBlock[firstLineEnd] != 10 {
         firstLineEnd += 1;
     }
-    int hdrStart = if firstLineEnd < headBlock.len { firstLineEnd + 1 } else { headBlock.len };
-    *HttpHeaders hdrs = new HttpHeaders();
-    match httpParseHeaderLines(headBlock, hdrStart, hdrs) {
-        Ok(x) => {},
-        Err(e) => {
-            delete hdrs;
-            free(chunk);
-            hbFree(&raw);
-            return Result::Err(e);
-        },
+    int startLineLen = firstLineEnd;
+    if startLineLen > 0 && headBlock[startLineLen - 1] == 13 {
+        startLineLen -= 1;
     }
+    str startLineSlice = str_from_parts(headBlock.ptr, startLineLen);
 
-    bool isChunked = false;
-    int contentLen = 0;
-    isChunked, contentLen = match httpInspectBodyFraming(hdrs, bodyLimit) {
-        Ok(pair) => pair,
-        Err(e) => {
-            delete hdrs;
-            free(chunk);
-            hbFree(&raw);
-            return Result::Err(e);
-        },
-    };
-
+    // Validate request/status line strictly BEFORE allocating headers or buffering any body.
+    str reqVer = "";
     bool forceEmptyBody = false;
-    if !isRequest {
-        match parseStatusLine(headBlock) {
+    if isRequest {
+        match parseRequestLine(startLineSlice) {
+            Ok(tup) => {
+                str m = ""; str t = "";
+                m, t, reqVer = tup;
+            },
+            Err(e) => {
+                free(chunk);
+                return Result::Err(e);
+            },
+        }
+    } else {
+        match parseStatusLine(startLineSlice) {
             Ok(tup) => {
                 str sv = ""; int sc = 0; str sr = "";
                 sv, sc, sr = tup;
-                if (sc >= 100 && sc < 200) || sc == 204 || sc == 304 || httpEqIgnoreCase(reqMethod, "HEAD") {
+                if (sc >= 100 && sc < 200) || sc == 204 || sc == 304 || zx_core::asciiEqIgnoreCase(reqMethod, "HEAD") {
                     forceEmptyBody = true;
                 }
             },
             Err(e) => {
-                delete hdrs;
                 free(chunk);
-                hbFree(&raw);
                 return Result::Err(e);
             },
         }
     }
 
+    int hdrStart = if firstLineEnd < headBlock.len { firstLineEnd + 1 } else { headBlock.len };
+    *HttpHeaders hdrs = new HttpHeaders();
+    if hdrs == null {
+        free(chunk);
+        return Result::Err(HttpError::OutOfMemory);
+    }
+    match httpParseHeaderLines(headBlock, hdrStart, hdrs) {
+        Ok(_) => {},
+        Err(e) => { delete hdrs; free(chunk); return Result::Err(e); },
+    }
+
+    bool isChunked = false;
+    int contentLen = 0;
+    isChunked, contentLen = match httpInspectBodyFraming(hdrs, bodyLimit, isRequest, reqVer) {
+        Ok(pair) => pair,
+        Err(e) => { delete hdrs; free(chunk); return Result::Err(e); },
+    };
+
     int bodyStart = headEnd + sepLen;
     int already = raw.len - bodyStart;
-    int startLineEnd = firstLineEnd;
-    if startLineEnd > 0 && headBlock[startLineEnd - 1] == 13 {
-        startLineEnd -= 1;
+    bool startOk = false;
+    str startCopy = httpDupStrChecked(startLineSlice, &startOk);
+    if !startOk {
+        delete hdrs;
+        free(chunk);
+        return Result::Err(HttpError::OutOfMemory);
     }
-    str startLineSlice = str_from_parts(headBlock.ptr, startLineEnd);
 
     if forceEmptyBody || (!isChunked && contentLen == -2 && isRequest) || (!isChunked && contentLen == 0) {
-        str startCopy = httpDupStr(startLineSlice);
+        if carry != null && already > 0 {
+            match httpPushBytes(carry, &raw.data[bodyStart], already) {
+                Ok(_) => {},
+                Err(e) => {
+                    if startCopy.len > 0 { str_free(startCopy); }
+                    delete hdrs;
+                    free(chunk);
+                    return Result::Err(e);
+                },
+            }
+        }
         free(chunk);
-        hbFree(&raw);
         return Result::Ok((startCopy, hdrs, null, 0));
     }
 
     if isChunked {
-        int maxRawChunked = bodyLimit + (bodyLimit / 4) + 65536;
-        while raw.len - bodyStart <= maxRawChunked {
-            // Attempt decode whenever buffer might contain the terminating zero chunk.
-            str candidate = str_from_parts(&raw.data[bodyStart], raw.len - bodyStart);
-            if candidate.len >= 5 {
-                match decodeChunked(candidate, bodyLimit) {
-                    Ok(decoded) => {
-                        str startCopy = httpDupStr(startLineSlice);
-                        free(chunk);
-                        hbFree(&raw);
-                        return Result::Ok((startCopy, hdrs, decoded.ptr, decoded.len));
-                    },
-                    Err(e) => {
-                        match e {
-                            BodyTooLarge => {
-                                delete hdrs;
-                                free(chunk);
-                                hbFree(&raw);
-                                return Result::Err(HttpError::BodyTooLarge);
-                            },
-                            _ => {},
-                        }
-                    },
-                }
-            }
-            int n = stream.recv(chunk, 4096);
-            if n < 0 {
-                delete hdrs;
-                free(chunk);
-                hbFree(&raw);
-                return Result::Err(HttpError::IoFailed("socket recv failed in chunked body"));
-            }
-            if n == 0 {
-                // One final strict decode attempt.
-                str finalRaw = str_from_parts(&raw.data[bodyStart], raw.len - bodyStart);
-                match decodeChunked(finalRaw, bodyLimit) {
-                    Ok(decoded) => {
-                        str startCopy = httpDupStr(startLineSlice);
-                        free(chunk);
-                        hbFree(&raw);
-                        return Result::Ok((startCopy, hdrs, decoded.ptr, decoded.len));
-                    },
-                    Err(e) => {
-                        delete hdrs;
-                        free(chunk);
-                        hbFree(&raw);
-                        return Result::Err(e);
-                    },
-                }
-            }
-            if !hbPushBytes(&raw, chunk, n) {
-                delete hdrs;
-                free(chunk);
-                hbFree(&raw);
-                return Result::Err(HttpError::OutOfMemory);
-            }
+        ChunkDecoder dec = ChunkDecoder(bodyLimit);
+        if !dec.isValid() {
+            if startCopy.len > 0 { str_free(startCopy); }
+            delete hdrs;
+            free(chunk);
+            return Result::Err(HttpError::OutOfMemory);
         }
-        delete hdrs;
+        bool done = false;
+        if already > 0 {
+            done = match dec.feed(&raw.data[bodyStart], already) {
+                Ok(d) => d,
+                Err(e) => {
+                    if startCopy.len > 0 { str_free(startCopy); }
+                    delete hdrs;
+                    free(chunk);
+                    return Result::Err(e);
+                },
+            };
+        }
+        // Header bytes are no longer needed once fed into the chunk decoder.
+        raw.resetAndFree();
+
+        while !done {
+            int n = match httpRecvWithDeadline(stream, chunk, 4096, deadlineMs) {
+                Ok(v) => v,
+                Err(e) => {
+                    if startCopy.len > 0 { str_free(startCopy); }
+                    delete hdrs;
+                    free(chunk);
+                    return Result::Err(e);
+                },
+            };
+            if n == 0 {
+                if startCopy.len > 0 { str_free(startCopy); }
+                delete hdrs;
+                free(chunk);
+                return Result::Err(HttpError::MalformedMessage("truncated chunked body"));
+            }
+            done = match dec.feed(chunk, n) {
+                Ok(d) => d,
+                Err(e) => {
+                    if startCopy.len > 0 { str_free(startCopy); }
+                    delete hdrs;
+                    free(chunk);
+                    return Result::Err(e);
+                },
+            };
+        }
+        int outLen = 0;
+        *u8 bodyOwned = dec.takeBodyOwned(&outLen);
         free(chunk);
-        hbFree(&raw);
-        return Result::Err(HttpError::BodyTooLarge);
+        return Result::Ok((startCopy, hdrs, bodyOwned, outLen));
     }
 
     if contentLen > 0 {
-        while raw.len - bodyStart < contentLen {
-            int remNeed = contentLen - (raw.len - bodyStart);
-            int ask = if remNeed < 4096 { remNeed } else { 4096 };
-            int n = stream.recv(chunk, ask);
-            if n <= 0 {
+        *u8 bodyOwned = alloc(contentLen + 1);
+        if bodyOwned == null {
+            if startCopy.len > 0 { str_free(startCopy); }
+            delete hdrs;
+            free(chunk);
+            return Result::Err(HttpError::OutOfMemory);
+        }
+        int got = if already < contentLen { already } else { contentLen };
+        if got > 0 {
+            copy_bytes(bodyOwned, &raw.data[bodyStart], got);
+        }
+        raw.resetAndFree();
+        free(chunk);
+        while got < contentLen {
+            int remNeed = contentLen - got;
+            int ask = if remNeed < 16384 { remNeed } else { 16384 };
+            int n = match httpRecvWithDeadline(stream, &bodyOwned[got], ask, deadlineMs) {
+                Ok(v) => v,
+                Err(e) => {
+                    free(bodyOwned);
+                    if startCopy.len > 0 { str_free(startCopy); }
+                    delete hdrs;
+                    return Result::Err(e);
+                },
+            };
+            if n == 0 {
+                free(bodyOwned);
+                if startCopy.len > 0 { str_free(startCopy); }
                 delete hdrs;
-                free(chunk);
-                hbFree(&raw);
                 return Result::Err(HttpError::MalformedMessage("unexpected EOF in HTTP body"));
             }
-            if !hbPushBytes(&raw, chunk, n) {
-                delete hdrs;
-                free(chunk);
-                hbFree(&raw);
-                return Result::Err(HttpError::OutOfMemory);
-            }
+            got += n;
         }
-        str startCopy = httpDupStr(startLineSlice);
-        *u8 bodyOwned = httpDupSlice(&raw.data[bodyStart], contentLen);
-        free(chunk);
-        hbFree(&raw);
+        bodyOwned[contentLen] = 0;
         return Result::Ok((startCopy, hdrs, bodyOwned, contentLen));
     }
 
-    // Response without Content-Length or Transfer-Encoding: read until EOF.
+    // Response without Content-Length or Transfer-Encoding: stream directly into bodyBuf until EOF.
+    ByteBuf bodyBuf = ByteBuf();
+    if already > bodyLimit {
+        if startCopy.len > 0 { str_free(startCopy); }
+        delete hdrs;
+        free(chunk);
+        return Result::Err(HttpError::BodyTooLarge);
+    }
+    if already > 0 {
+        match httpPushBytes(&bodyBuf, &raw.data[bodyStart], already) {
+            Ok(_) => {},
+            Err(e) => {
+                if startCopy.len > 0 { str_free(startCopy); }
+                delete hdrs;
+                free(chunk);
+                return Result::Err(e);
+            },
+        }
+    }
+    raw.resetAndFree();
+    free(chunk);
     loop {
-        if raw.len - bodyStart > bodyLimit {
+        int remCap = bodyLimit - bodyBuf.len;
+        if remCap < 0 {
+            if startCopy.len > 0 { str_free(startCopy); }
             delete hdrs;
-            free(chunk);
-            hbFree(&raw);
             return Result::Err(HttpError::BodyTooLarge);
         }
-        int n = stream.recv(chunk, 4096);
-        if n < 0 {
-            delete hdrs;
-            free(chunk);
-            hbFree(&raw);
-            return Result::Err(HttpError::IoFailed("socket recv failed"));
+        int ask = if remCap + 1 < 16384 { remCap + 1 } else { 16384 };
+        match bodyBuf.reserve(ask) {
+            Ok(_) => {},
+            Err(e) => {
+                if startCopy.len > 0 { str_free(startCopy); }
+                delete hdrs;
+                return Result::Err(httpBufErrToHttp(e));
+            },
         }
+        int n = match httpRecvWithDeadline(stream, &bodyBuf.data[bodyBuf.len], ask, deadlineMs) {
+            Ok(v) => v,
+            Err(e) => {
+                if startCopy.len > 0 { str_free(startCopy); }
+                delete hdrs;
+                return Result::Err(e);
+            },
+        };
         if n == 0 {
             break;
         }
-        if !hbPushBytes(&raw, chunk, n) {
+        if n > bodyLimit - bodyBuf.len {
+            if startCopy.len > 0 { str_free(startCopy); }
             delete hdrs;
-            free(chunk);
-            hbFree(&raw);
-            return Result::Err(HttpError::OutOfMemory);
+            return Result::Err(HttpError::BodyTooLarge);
         }
+        bodyBuf.len += n;
     }
-    int finalBodyLen = raw.len - bodyStart;
-    if finalBodyLen > bodyLimit {
-        delete hdrs;
-        free(chunk);
-        hbFree(&raw);
-        return Result::Err(HttpError::BodyTooLarge);
-    }
-    str startCopy = httpDupStr(startLineSlice);
-    *u8 bodyOwned = if finalBodyLen > 0 { httpDupSlice(&raw.data[bodyStart], finalBodyLen) } else { null };
-    free(chunk);
-    hbFree(&raw);
+    int finalBodyLen = 0;
+    *u8 bodyOwned = bodyBuf.takeOwnedPtr(&finalBodyLen);
     return Result::Ok((startCopy, hdrs, bodyOwned, finalBodyLen));
 }
 
 // =========================================================================
 // Blocking IPv4 HTTP/1.1 client
 // =========================================================================
+
+fn httpDnsErrorToHttp(DnsError de) => HttpError {
+    return match de {
+        InvalidName(_) => HttpError::ConnectFailed("DNS: invalid hostname"),
+        NoNameserver => HttpError::ConnectFailed("DNS: no nameserver configured"),
+        NxDomain => HttpError::ConnectFailed("DNS: domain does not exist (NXDOMAIN)"),
+        ServFail => HttpError::ConnectFailed("DNS: server failure (SERVFAIL)"),
+        Refused => HttpError::ConnectFailed("DNS: query refused"),
+        FormatError => HttpError::ConnectFailed("DNS: format error"),
+        NoRecord => HttpError::ConnectFailed("DNS: no A record found"),
+        Truncated => HttpError::ConnectFailed("DNS: truncated response"),
+        Timeout => HttpError::Timeout,
+        BadPacket(_) => HttpError::ConnectFailed("DNS: malformed response packet"),
+        IoFailed(_) => HttpError::ConnectFailed("DNS: transport I/O failed"),
+        OutOfMemory => HttpError::OutOfMemory,
+    };
+}
 
 fn httpRequestResolved(
     str method,
@@ -1480,6 +1922,7 @@ fn httpRequestResolved(
     Ipv4Addr ip = parsed.ip();
     bool hasIp = parsed.hasResolvedIp();
     int port = parsed.port();
+    int deadlineMs = httpDeadlineFromTimeout(timeoutMs);
     if !hasIp {
         Result<Ipv4Addr, DnsError> dnsRes = if useExplicitDns {
             zx_dns::resolveIpv4WithConfig(parsed.host(), dnsCfg)
@@ -1490,55 +1933,107 @@ fn httpRequestResolved(
             Ok(resolved) => { ip = resolved; },
             Err(de) => {
                 delete parsed;
-                str_free(wire);
-                return Result::Err(HttpError::ConnectFailed("DNS resolution failed"));
+                if wire.len > 0 { str_free(wire); }
+                return Result::Err(httpDnsErrorToHttp(de));
             },
         }
     }
     delete parsed;
 
-    int fd = match tcpConnectTimeout(ip.a, ip.b, ip.c, ip.d, port, timeoutMs) {
+    int connectTimeout = timeoutMs;
+    if deadlineMs > 0 {
+        connectTimeout = httpRemainingMs(deadlineMs);
+        if connectTimeout <= 0 {
+            if wire.len > 0 { str_free(wire); }
+            return Result::Err(HttpError::Timeout);
+        }
+    }
+    int fd = match tcpConnectTimeout(ip.a, ip.b, ip.c, ip.d, port, connectTimeout) {
         Ok(h) => h,
         Err(e) => {
-            str_free(wire);
+            if wire.len > 0 { str_free(wire); }
             return Result::Err(HttpError::ConnectFailed("TCP connect failed"));
         },
     };
     TcpStream stream = TcpStream(fd);
     if timeoutMs > 0 {
-        stream.setRecvTimeout(timeoutMs);
-        stream.setSendTimeout(timeoutMs);
+        int rem = httpRemainingMs(deadlineMs);
+        if rem <= 0 {
+            if wire.len > 0 { str_free(wire); }
+            return Result::Err(HttpError::Timeout);
+        }
+        match stream.setRecvTimeout(rem) {
+            Ok(_) => {},
+            Err(_) => {
+                if wire.len > 0 { str_free(wire); }
+                return Result::Err(HttpError::IoFailed("setRecvTimeout failed"));
+            },
+        }
+        match stream.setSendTimeout(rem) {
+            Ok(_) => {},
+            Err(_) => {
+                if wire.len > 0 { str_free(wire); }
+                return Result::Err(HttpError::IoFailed("setSendTimeout failed"));
+            },
+        }
     }
 
-    match httpSendAll(&stream, wire) {
-        Ok(x) => {},
-        Err(e) => { str_free(wire); return Result::Err(e); },
+    match httpSendAll(&stream, wire, deadlineMs) {
+        Ok(_) => {},
+        Err(e) => { if wire.len > 0 { str_free(wire); } return Result::Err(e); },
     }
-    str_free(wire);
+    if wire.len > 0 { str_free(wire); }
 
-    str headCopy = "";
-    *HttpHeaders respHdrs = null;
-    *u8 bodyOwned = null;
-    int bodyLen = 0;
-    headCopy, respHdrs, bodyOwned, bodyLen = match httpReadRawMessage(&stream, maxBodyBytes, false, method) {
-        Ok(tup) => tup,
-        Err(e) => { return Result::Err(e); },
-    };
+    // Loop past interim 1xx informational responses (e.g. 100 Continue, 103 Early Hints),
+    // preserving any bytes already read into `carry` (e.g. coalesced 100 + 200 in one TCP read).
+    ByteBuf carry = ByteBuf();
+    int interimCount = 0;
+    loop {
+        str headCopy = "";
+        *HttpHeaders respHdrs = null;
+        *u8 bodyOwned = null;
+        int bodyLen = 0;
+        headCopy, respHdrs, bodyOwned, bodyLen = match httpReadRawMessage(&stream, maxBodyBytes, false, method, deadlineMs, &carry) {
+            Ok(tup) => tup,
+            Err(e) => { return Result::Err(e); },
+        };
 
-    match parseStatusLine(headCopy) {
-        Ok(tup) => {
-            str ver = ""; int code = 0; str reason = "";
-            ver, code, reason = tup;
-            *HttpResponse resp = new HttpResponse(ver, code, reason, respHdrs, bodyOwned, bodyLen);
-            str_free(headCopy);
-            return Result::Ok(resp);
-        },
-        Err(e) => {
-            str_free(headCopy);
+        str ver = "";
+        int code = 0;
+        str reason = "";
+        match parseStatusLine(headCopy) {
+            Ok(tup) => {
+                ver, code, reason = tup;
+            },
+            Err(e) => {
+                if headCopy.len > 0 { str_free(headCopy); }
+                if respHdrs != null { delete respHdrs; }
+                if bodyOwned != null { free(bodyOwned); }
+                return Result::Err(e);
+            },
+        }
+        if code >= 100 && code < 200 && code != 101 {
+            if headCopy.len > 0 { str_free(headCopy); }
             if respHdrs != null { delete respHdrs; }
             if bodyOwned != null { free(bodyOwned); }
-            return Result::Err(e);
-        },
+            interimCount += 1;
+            if interimCount > HTTP_MAX_1XX_RESPONSES {
+                return Result::Err(HttpError::MalformedMessage("too many 1xx informational responses"));
+            }
+        } else {
+            *HttpResponse resp = new HttpResponse(ver, code, reason, respHdrs, bodyOwned, bodyLen);
+            if headCopy.len > 0 { str_free(headCopy); }
+            if resp == null {
+                if respHdrs != null { delete respHdrs; }
+                if bodyOwned != null { free(bodyOwned); }
+                return Result::Err(HttpError::OutOfMemory);
+            }
+            if !resp.isValid() {
+                delete resp;
+                return Result::Err(HttpError::OutOfMemory);
+            }
+            return Result::Ok(resp);
+        }
     }
 }
 
@@ -1578,7 +2073,7 @@ pub fn httpRequest(
     return httpRequestResolved(method, url, extraHeaders, body, false, unused, timeoutMs, maxBodyBytes);
 }
 
-/// Sends an HTTP/1.1 `GET` request to a plaintext IPv4 URL.
+/// Sends an HTTP/1.1 `GET` request to a plaintext IPv4 literal or DNS hostname URL.
 ///
 /// # Ownership
 /// - On `Ok(resp)`, caller owns `resp` and must release it with `delete`.
@@ -1589,7 +2084,7 @@ pub fn httpGet(str url, int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS) => Result<*Http
     return httpRequest("GET", url, null, "", timeoutMs: timeoutMs);
 }
 
-/// Sends an HTTP/1.1 `POST` request with `Content-Type` and `body` to a plaintext IPv4 URL.
+/// Sends an HTTP/1.1 `POST` request with `Content-Type` and `body` to a plaintext IPv4 literal or DNS hostname URL.
 ///
 /// # Ownership
 /// - On `Ok(resp)`, caller owns `resp` and must release it with `delete`.
@@ -1598,9 +2093,12 @@ pub fn httpGet(str url, int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS) => Result<*Http
 /// - Returned pointer must not be double-freed or used after `delete`.
 pub fn httpPost(str url, str contentType, str body, int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS) => Result<*HttpResponse, HttpError> {
     *HttpHeaders hdrs = new HttpHeaders();
+    if hdrs == null {
+        return Result::Err(HttpError::OutOfMemory);
+    }
     if contentType.len > 0 {
         match hdrs.set("Content-Type", contentType) {
-            Ok(x) => {},
+            Ok(_) => {},
             Err(e) => { delete hdrs; return Result::Err(e); },
         }
     }
@@ -1619,23 +2117,30 @@ pub fn httpPost(str url, str contentType, str body, int timeoutMs = HTTP_DEFAULT
 /// - Owns the underlying `TcpStream`; `~HttpConn()` closes it automatically.
 pub class HttpConn {
     private *TcpStream stream;
+    private int recvTimeoutMs;
+    private int sendTimeoutMs;
 
     /// Wraps an accepted socket descriptor (`-1` for closed/invalid).
     pub HttpConn(int fd) {
         this.stream = if fd >= 0 { new TcpStream(fd) } else { null };
+        this.recvTimeoutMs = 0;
+        this.sendTimeoutMs = 0;
     }
 
     ~HttpConn() {
         this.close();
     }
 
-    /// Configures receive timeout in milliseconds.
+    /// Configures receive timeout (and slowloris read deadline) in milliseconds.
     pub fn setRecvTimeout(int timeoutMs) => Result<int, HttpError> {
         if this.stream == null {
             return Result::Err(HttpError::Closed);
         }
         return match this.stream.setRecvTimeout(timeoutMs) {
-            Ok(x) => Result::Ok(x),
+            Ok(x) => {
+                this.recvTimeoutMs = if timeoutMs > 0 { timeoutMs } else { 0 };
+                Result::Ok(x)
+            },
             Err(e) => Result::Err(HttpError::IoFailed("setRecvTimeout failed")),
         };
     }
@@ -1646,7 +2151,10 @@ pub class HttpConn {
             return Result::Err(HttpError::Closed);
         }
         return match this.stream.setSendTimeout(timeoutMs) {
-            Ok(x) => Result::Ok(x),
+            Ok(x) => {
+                this.sendTimeoutMs = if timeoutMs > 0 { timeoutMs } else { 0 };
+                Result::Ok(x)
+            },
             Err(e) => Result::Err(HttpError::IoFailed("setSendTimeout failed")),
         };
     }
@@ -1662,11 +2170,12 @@ pub class HttpConn {
         if this.stream == null {
             return Result::Err(HttpError::Closed);
         }
+        int deadlineMs = httpDeadlineFromTimeout(this.recvTimeoutMs);
         str headCopy = "";
         *HttpHeaders reqHdrs = null;
         *u8 bodyOwned = null;
         int bodyLen = 0;
-        headCopy, reqHdrs, bodyOwned, bodyLen = match httpReadRawMessage(this.stream, maxBodyBytes, true, "") {
+        headCopy, reqHdrs, bodyOwned, bodyLen = match httpReadRawMessage(this.stream, maxBodyBytes, true, "", deadlineMs, null) {
             Ok(tup) => tup,
             Err(e) => { return Result::Err(e); },
         };
@@ -1675,11 +2184,20 @@ pub class HttpConn {
                 str m = ""; str t = ""; str v = "";
                 m, t, v = tup;
                 *HttpRequest req = new HttpRequest(m, t, v, reqHdrs, bodyOwned, bodyLen);
-                str_free(headCopy);
+                if headCopy.len > 0 { str_free(headCopy); }
+                if req == null {
+                    if reqHdrs != null { delete reqHdrs; }
+                    if bodyOwned != null { free(bodyOwned); }
+                    return Result::Err(HttpError::OutOfMemory);
+                }
+                if !req.isValid() {
+                    delete req;
+                    return Result::Err(HttpError::OutOfMemory);
+                }
                 return Result::Ok(req);
             },
             Err(e) => {
-                str_free(headCopy);
+                if headCopy.len > 0 { str_free(headCopy); }
                 if reqHdrs != null { delete reqHdrs; }
                 if bodyOwned != null { free(bodyOwned); }
                 return Result::Err(e);
@@ -1699,16 +2217,20 @@ pub class HttpConn {
             Ok(s) => s,
             Err(e) => { return Result::Err(e); },
         };
-        Result<int, HttpError> res = httpSendAll(this.stream, wire);
-        str_free(wire);
+        int deadlineMs = httpDeadlineFromTimeout(this.sendTimeoutMs);
+        Result<int, HttpError> res = httpSendAll(this.stream, wire, deadlineMs);
+        if wire.len > 0 { str_free(wire); }
         return res;
     }
 
     /// Sends a `text/plain; charset=utf-8` HTTP/1.1 response.
     pub fn writeText(int statusCode, str body) => Result<int, HttpError> {
         *HttpHeaders hdrs = new HttpHeaders();
+        if hdrs == null {
+            return Result::Err(HttpError::OutOfMemory);
+        }
         match hdrs.set("Content-Type", "text/plain; charset=utf-8") {
-            Ok(x) => {},
+            Ok(_) => {},
             Err(e) => { delete hdrs; return Result::Err(e); },
         }
         Result<int, HttpError> res = this.writeResponse(statusCode, hdrs, body);
@@ -1724,7 +2246,8 @@ pub class HttpConn {
         if this.stream == null {
             return Result::Err(HttpError::Closed);
         }
-        return httpSendAll(this.stream, wire);
+        int deadlineMs = httpDeadlineFromTimeout(this.sendTimeoutMs);
+        return httpSendAll(this.stream, wire, deadlineMs);
     }
 
     /// Closes the underlying TCP stream (idempotent).
@@ -1756,6 +2279,9 @@ pub class HttpServer {
     pub fn bind(u8 a, u8 b, u8 c, u8 d, int port, int backlog = 16) => Result<int, HttpError> {
         if this.listener == null {
             this.listener = new TcpListener();
+            if this.listener == null {
+                return Result::Err(HttpError::OutOfMemory);
+            }
         }
         return match this.listener.bindAndListen(a, b, c, d, port, backlog) {
             Ok(fd) => Result::Ok(fd),

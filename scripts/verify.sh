@@ -84,20 +84,75 @@ parse_manifest_field() {
   python3 - "$file" "$field" <<'PY'
 import sys
 path, field = sys.argv[1], sys.argv[2]
-in_sec = False
+section = ""
 for raw in open(path, encoding="utf-8"):
     line = raw.strip()
     if not line or line.startswith("#") or line.startswith("//"):
         continue
-    if line.startswith("["):
-        in_sec = True
+    if line.startswith("[") and line.endswith("]"):
+        section = line[1:-1].strip()
         continue
-    if in_sec or "=" not in line:
+    if "=" not in line:
         continue
     k, v = [p.strip() for p in line.split("=", 1)]
+    if field == "dependencies":
+        if section == "dependencies":
+            print(k)
+        continue
+    if section:
+        continue
     if k == field:
         print(v.strip('"'))
         break
+PY
+}
+
+transitive_deps() {
+  python3 - "$PACKAGES_ROOT" "$1" <<'PY'
+import pathlib, sys
+root, target = pathlib.Path(sys.argv[1]), sys.argv[2]
+pkgs = {}
+for d in sorted(p for p in root.iterdir() if p.is_dir() and p.name.startswith("zx-")):
+    mf = d / "manifest.zm"
+    if not mf.is_file():
+        continue
+    name = ""
+    deps = []
+    sec = ""
+    for raw in mf.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip()
+            continue
+        if "=" not in line:
+            continue
+        k, v = (p.strip() for p in line.split("=", 1))
+        if sec == "dependencies":
+            deps.append(k)
+        elif not sec and k == "name":
+            name = v.strip('"')
+    pkgs[name] = deps
+state = {}
+out = []
+def visit(n):
+    st = state.get(n, 0)
+    if st == 2:
+        return
+    if st == 1:
+        raise SystemExit(f"Dependency cycle involving {n!r}")
+    state[n] = 1
+    for dep in pkgs.get(n, []):
+        if dep not in pkgs:
+            raise SystemExit(f"Unknown dependency {dep!r} referenced by {n!r}")
+        visit(dep)
+    state[n] = 2
+    if n != target:
+        out.append(n)
+visit(target)
+for n in out:
+    print(n)
 PY
 }
 
@@ -250,6 +305,18 @@ for dir in "${PKG_DIRS[@]}"; do
 
   consumer="$WORK_DIR/consumer-$name"
   mkdir -p "$consumer"
+  while IFS= read -r dep_name; do
+    [[ -z "$dep_name" ]] && continue
+    dmf="$PACKAGES_ROOT/$dep_name/manifest.zm"
+    dver="$(parse_manifest_field "$dmf" version)"
+    dep_zp="$OUT_DIR/${dep_name}-${dver}.zp"
+    if [[ ! -f "$dep_zp" ]]; then
+      echo "Built dependency not found: $dep_zp (required by $name)" >&2
+      exit 1
+    fi
+    dep_sha="$(sha256_file "$dep_zp")"
+    "$ZXPKG" import "$dep_zp" --dir "$consumer" --sha256 "$dep_sha"
+  done < <(transitive_deps "$name")
   "$ZXPKG" import "$zp_path" --dir "$consumer" --sha256 "$actual_sha"
   "$ZXPKG" verify --dir "$consumer"
   list_out="$("$ZXPKG" list --dir "$consumer")"

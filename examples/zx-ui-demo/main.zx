@@ -1,4 +1,4 @@
-//! Interactive desktop demo for `zx-ui` 0.1.0 styled like a plain native Windows utility window:
+//! Interactive desktop demo for `zx-ui` 0.1.1 styled like a plain native Windows utility window:
 //! - Default light cool gray (`#F0F0F0`) with `#FFFFFF` input/graph/list wells and `#0078D4` accent;
 //! - Crisp 0px corners, 1px raised/sunken/etched bevels, and +1px button click travel;
 //! - Live toggle between Retained mode (`UiContext`) and Immediate mode (`ImContext`), plus Dark/Light.
@@ -78,7 +78,7 @@ fn rebuildRetained(*UiApp app, *DemoState st) => void {
 
     // Toolbar row
     uiBeginRow(&app.ui, 8.0, ALIGN_SPACE_BETWEEN, ALIGN_CENTER);
-    uiLabel(&app.ui, "Zynx zx-ui 0.1.0 - Retained", app.ui.theme.fontSizeLg, app.ui.theme.text);
+    uiLabel(&app.ui, "Zynx zx-ui 0.1.1 - Retained", app.ui.theme.fontSizeLg, app.ui.theme.text);
     uiBeginRow(&app.ui, 6.0, ALIGN_END, ALIGN_CENTER);
     uiButton(&app.ui, 103, if st.darkTheme { "Light" } else { "Dark" }, false);
     uiButton(&app.ui, 200, "Immediate", false);
@@ -139,7 +139,7 @@ fn renderImmediateFrame(*UiApp app, *DemoState st) => void {
     app.im.cursorX = 20.0;
     app.im.cursorY = 20.0;
 
-    imHeading(&app.im, "Zynx zx-ui 0.1.0 - Immediate");
+    imHeading(&app.im, "Zynx zx-ui 0.1.1 - Immediate");
     imLabel(&app.im, "Same DisplayList & plain native UI rendering.");
     imSeparator(&app.im);
 
@@ -150,6 +150,9 @@ fn renderImmediateFrame(*UiApp app, *DemoState st) => void {
     if imButton(&app.im, "Retained", false) {
         st.useImmediate = false;
         rebuildRetained(app, st);
+        imEnd(&app.im);
+        app.renderRetainedAndPresent();
+        return;
     }
     imEndRow(&app.im);
 
@@ -161,11 +164,13 @@ fn renderImmediateFrame(*UiApp app, *DemoState st) => void {
     imSliderFloat(&app.im, "Level", &st.progress, 0.0, 100.0, 320.0);
     imProgressBar(&app.im, st.progress, 0.0, 100.0, 320.0);
 
-    Rect graphR = rectNew(20.0, app.im.cursorY + 6.0, maxFloat(app.im.width - 40.0, 120.0), 140.0);
+    float statusY = maxFloat(app.im.height - 28.0, app.im.cursorY + 24.0);
+    float graphH = maxFloat(minFloat(140.0, statusY - app.im.cursorY - 24.0), 40.0);
+    Rect graphR = rectNew(20.0, app.im.cursorY + 6.0, maxFloat(app.im.width - 40.0, 120.0), graphH);
     drawGraphCanvas(&app.im.dl, graphR, st as *u8);
 
-    // Status bar
-    Rect statusR = rectNew(10.0, maxFloat(app.im.height - 28.0, 160.0), maxFloat(app.im.width - 20.0, 120.0), 20.0);
+    // Status bar kept strictly below canvas bounds
+    Rect statusR = rectNew(10.0, statusY, maxFloat(app.im.width - 20.0, 120.0), 20.0);
     imPanelBox(&app.im, statusR, true);
     dlDrawText(&app.im.dl, statusR.x + 6.0, statusR.y + 4.0, "Ready | Mode: Immediate | Pure Zynx", app.im.theme.fontSizeSm, app.im.theme.textMuted);
 
@@ -190,7 +195,9 @@ fn main() => int {
     while app.isRunning() {
         app.pumpEvents(16);
         if st.useImmediate {
-            renderImmediateFrame(&app, &st);
+            if app.im.dirty {
+                renderImmediateFrame(&app, &st);
+            }
         } else {
             bool changed = false;
             while true {
@@ -201,7 +208,7 @@ fn main() => int {
                 if act.kind == ACTION_CLICK && act.key == 101 { st.count += 1; changed = true; }
                 else if act.kind == ACTION_CLICK && act.key == 102 { st.count = 0; changed = true; }
                 else if act.kind == ACTION_CLICK && act.key == 103 { st.darkTheme = !st.darkTheme; changed = true; }
-                else if act.kind == ACTION_CLICK && act.key == 200 { st.useImmediate = true; }
+                else if act.kind == ACTION_CLICK && act.key == 200 { st.useImmediate = true; app.im.dirty = true; }
                 else if act.kind == ACTION_TOGGLE && act.key == 104 { st.enabled = act.boolVal; changed = true; }
                 else if act.kind == ACTION_SLIDE && act.key == 105 { st.progress = act.floatVal; changed = true; }
             }

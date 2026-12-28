@@ -25,6 +25,11 @@ pub val int NODE_SPACER = 12;
 pub val int NODE_CANVAS = 13;
 pub val int NODE_PROGRESS = 14;
 
+/// Shared widget geometry constants used by both layout measurement and rendering.
+pub val float UI_CHECKBOX_SIZE = 13.0;
+pub val float UI_SLIDER_THUMB_W = 10.0;
+pub val float UI_SCROLLBAR_W = 14.0;
+
 pub val int SIZE_WRAP = 0;
 pub val int SIZE_FIXED = 1;
 pub val int SIZE_FILL = 2;
@@ -247,44 +252,43 @@ fn clampMeasure(Style st, float w, float h) => Size {
 }
 
 fn intrinsicWidgetSize(*NodeTree t, int id, float maxW, float maxH) => Size {
-    UiNode n = t.nodes[id];
-    Style st = n.style;
+    *UiNode n = &t.nodes[id];
     str txt = ntGetText(t, n.textOff, n.textLen);
-    float padW = st.padding.left + st.padding.right;
-    float padH = st.padding.top + st.padding.bottom;
+    float padW = n.style.padding.left + n.style.padding.right;
+    float padH = n.style.padding.top + n.style.padding.bottom;
     if n.kind == NODE_LABEL {
-        TextMeasure tm = measureText(txt, st.fontSize);
+        TextMeasure tm = measureText(txt, n.style.fontSize);
         return Size { w: tm.width + padW, h: tm.height + padH };
     }
     if n.kind == NODE_BUTTON {
-        TextMeasure tm = measureText(txt, st.fontSize);
+        TextMeasure tm = measureText(txt, n.style.fontSize);
         return Size { w: tm.width + padW, h: tm.height + padH };
     }
     if n.kind == NODE_CHECKBOX {
-        TextMeasure tm = measureText(txt, st.fontSize);
-        float box = st.fontSize + 4.0;
-        float w = box + (if txt.len > 0 { 8.0 + tm.width } else { 0.0 }) + padW;
+        TextMeasure tm = measureText(txt, n.style.fontSize);
+        float box = UI_CHECKBOX_SIZE;
+        float w = box + (if txt.len > 0 { 7.0 + tm.width } else { 0.0 }) + padW;
         float h = maxFloat(box, tm.height) + padH;
         return Size { w: w, h: h };
     }
     if n.kind == NODE_SLIDER {
-        return Size { w: maxFloat(120.0, st.minW), h: maxFloat(26.0, st.minH) };
+        return Size { w: maxFloat(120.0, n.style.minW), h: maxFloat(26.0, n.style.minH) };
     }
     if n.kind == NODE_TEXT_INPUT {
-        FontMetrics fm = fontMetrics(st.fontSize);
-        return Size { w: maxFloat(160.0, st.minW), h: fm.lineHeight + padH };
+        FontMetrics fm = fontMetrics(n.style.fontSize);
+        return Size { w: maxFloat(160.0, n.style.minW), h: fm.lineHeight + padH };
     }
     if n.kind == NODE_DIVIDER {
-        return Size { w: 1.0, h: maxFloat(2.0, st.heightVal) };
+        return Size { w: 1.0, h: maxFloat(2.0, n.style.heightVal) };
     }
     if n.kind == NODE_PROGRESS {
-        return Size { w: maxFloat(120.0, st.minW), h: maxFloat(16.0, st.minH) };
+        return Size { w: maxFloat(120.0, n.style.minW), h: maxFloat(16.0, n.style.minH) };
     }
     if n.kind == NODE_SPACER {
-        return Size { w: st.widthVal, h: st.heightVal };
+        return Size { w: n.style.widthVal, h: n.style.heightVal };
     }
     if n.kind == NODE_CANVAS {
-        return Size { w: st.widthVal, h: st.heightVal };
+        return Size { w: n.style.widthVal, h: n.style.heightVal };
     }
     return Size { w: padW, h: padH };
 }
@@ -294,19 +298,24 @@ pub fn layoutMeasure(*NodeTree t, int id, float maxW, float maxH) => Size {
     if t == null || id < 0 || id >= t.len {
         return Size { w: 0.0, h: 0.0 };
     }
-    UiNode n = t.nodes[id];
-    Style st = n.style;
-    if !st.visible {
-        t.nodes[id].measured = Size { w: 0.0, h: 0.0 };
+    *UiNode n = &t.nodes[id];
+    if !n.style.visible {
+        n.measured = Size { w: 0.0, h: 0.0 };
         return Size { w: 0.0, h: 0.0 };
     }
-    float padW = st.padding.left + st.padding.right;
-    float padH = st.padding.top + st.padding.bottom;
-    float innerMaxW = maxFloat((if st.widthSpec == SIZE_FIXED { st.widthVal } else { maxW }) - padW, 0.0);
-    float innerMaxH = maxFloat((if st.heightSpec == SIZE_FIXED { st.heightVal } else { maxH }) - padH, 0.0);
+    int kind = n.kind;
+    int widthSpec = n.style.widthSpec;
+    int heightSpec = n.style.heightSpec;
+    float widthVal = n.style.widthVal;
+    float heightVal = n.style.heightVal;
+    float gap = n.style.gap;
+    float padW = n.style.padding.left + n.style.padding.right;
+    float padH = n.style.padding.top + n.style.padding.bottom;
+    float innerMaxW = maxFloat((if widthSpec == SIZE_FIXED { widthVal } else { maxW }) - padW, 0.0);
+    float innerMaxH = maxFloat((if heightSpec == SIZE_FIXED { heightVal } else { maxH }) - padH, 0.0);
 
-    bool isContainer = n.kind == NODE_PANEL || n.kind == NODE_ROW || n.kind == NODE_COLUMN
-                    || n.kind == NODE_STACK || n.kind == NODE_SCROLL_VIEW;
+    bool isContainer = kind == NODE_PANEL || kind == NODE_ROW || kind == NODE_COLUMN
+                    || kind == NODE_STACK || kind == NODE_SCROLL_VIEW;
     float w = 0.0;
     float h = 0.0;
     if !isContainer {
@@ -314,22 +323,22 @@ pub fn layoutMeasure(*NodeTree t, int id, float maxW, float maxH) => Size {
         w = s.w;
         h = s.h;
     } else {
-        int child = n.firstChild;
+        int child = t.nodes[id].firstChild;
         int visCount = 0;
         float mainSum = 0.0;
         float crossMax = 0.0;
         float maxWChild = 0.0;
         float maxHChild = 0.0;
         while child != NODE_NONE {
-            UiNode cn = t.nodes[child];
-            if cn.style.visible {
+            if t.nodes[child].style.visible {
                 Size cs = layoutMeasure(t, child, innerMaxW, innerMaxH);
+                *UiNode cn = &t.nodes[child];
                 float cw = cs.w + cn.style.margin.left + cn.style.margin.right;
                 float ch = cs.h + cn.style.margin.top + cn.style.margin.bottom;
-                if n.kind == NODE_ROW {
+                if kind == NODE_ROW {
                     mainSum = mainSum + cw;
                     if ch > crossMax { crossMax = ch; }
-                } else if n.kind == NODE_COLUMN || n.kind == NODE_PANEL || n.kind == NODE_SCROLL_VIEW {
+                } else if kind == NODE_COLUMN || kind == NODE_PANEL || kind == NODE_SCROLL_VIEW {
                     mainSum = mainSum + ch;
                     if cw > crossMax { crossMax = cw; }
                 } else {
@@ -338,13 +347,13 @@ pub fn layoutMeasure(*NodeTree t, int id, float maxW, float maxH) => Size {
                 }
                 visCount += 1;
             }
-            child = cn.nextSibling;
+            child = t.nodes[child].nextSibling;
         }
-        float gapTotal = if visCount > 1 { st.gap * ((visCount - 1) as float) } else { 0.0 };
-        if n.kind == NODE_ROW {
+        float gapTotal = if visCount > 1 { gap * ((visCount - 1) as float) } else { 0.0 };
+        if kind == NODE_ROW {
             w = mainSum + gapTotal + padW;
             h = crossMax + padH;
-        } else if n.kind == NODE_COLUMN || n.kind == NODE_PANEL || n.kind == NODE_SCROLL_VIEW {
+        } else if kind == NODE_COLUMN || kind == NODE_PANEL || kind == NODE_SCROLL_VIEW {
             w = crossMax + padW;
             h = mainSum + gapTotal + padH;
             t.nodes[id].contentH = h;
@@ -354,60 +363,87 @@ pub fn layoutMeasure(*NodeTree t, int id, float maxW, float maxH) => Size {
         }
     }
 
-    if st.widthSpec == SIZE_FIXED { w = st.widthVal; }
-    if st.heightSpec == SIZE_FIXED { h = st.heightVal; }
-    Size finalSz = clampMeasure(st, w, h);
+    if widthSpec == SIZE_FIXED { w = widthVal; }
+    if heightSpec == SIZE_FIXED { h = heightVal; }
+    Size finalSz = clampMeasure(t.nodes[id].style, w, h);
     t.nodes[id].measured = finalSz;
     return finalSz;
 }
 
-/// Pass 2: top-down layout arrangement honoring `Fixed`, `Wrap`, `Fill`, `Flex`, `MainAlign`, and `CrossAlign`.
+/// Pass 2: top-down layout arrangement honoring `Fixed`, `Wrap`, `Fill`, `Flex` (with min/max
+/// redistribution), `MainAlign`, `CrossAlign`, and `ScrollView` clamping + scrollbar reservation.
 pub fn layoutArrange(*NodeTree t, int id, Rect rect) => void {
     if t == null || id < 0 || id >= t.len { return; }
     t.nodes[id].bounds = rect;
-    UiNode n = t.nodes[id];
-    Style st = n.style;
-    if !st.visible { return; }
-    Rect inner = rectInset(rect, st.padding.left, st.padding.top, st.padding.right, st.padding.bottom);
-    if n.kind == NODE_STACK {
+    *UiNode n = &t.nodes[id];
+    if !n.style.visible { return; }
+    int kind = n.kind;
+    int mainAlign = n.style.mainAlign;
+    int crossAlign = n.style.crossAlign;
+    float gap = n.style.gap;
+    Rect inner = rectInset(rect, n.style.padding.left, n.style.padding.top, n.style.padding.right, n.style.padding.bottom);
+    if kind == NODE_SCROLL_VIEW && n.contentH > inner.h && inner.w > UI_SCROLLBAR_W + 4.0 {
+        inner = rectInset(inner, 0.0, 0.0, UI_SCROLLBAR_W + 2.0, 0.0);
+    }
+
+    if kind == NODE_STACK {
         int child = n.firstChild;
         while child != NODE_NONE {
-            UiNode cn = t.nodes[child];
+            *UiNode cn = &t.nodes[child];
             if cn.style.visible {
-                float cw = if cn.style.widthSpec == SIZE_FILL || cn.style.widthSpec == SIZE_FLEX {
-                    maxFloat(inner.w - cn.style.margin.left - cn.style.margin.right, 0.0)
+                float ml = cn.style.margin.left;
+                float mr = cn.style.margin.right;
+                float mt = cn.style.margin.top;
+                float mb = cn.style.margin.bottom;
+                float availW = maxFloat(inner.w - ml - mr, 0.0);
+                float availH = maxFloat(inner.h - mt - mb, 0.0);
+                float cw = if cn.style.widthSpec == SIZE_FILL || cn.style.widthSpec == SIZE_FLEX || mainAlign == ALIGN_STRETCH {
+                    availW
                 } else { cn.measured.w };
-                float ch = if cn.style.heightSpec == SIZE_FILL || cn.style.heightSpec == SIZE_FLEX {
-                    maxFloat(inner.h - cn.style.margin.top - cn.style.margin.bottom, 0.0)
+                float ch = if cn.style.heightSpec == SIZE_FILL || cn.style.heightSpec == SIZE_FLEX || crossAlign == ALIGN_STRETCH {
+                    availH
                 } else { cn.measured.h };
-                float cx = inner.x + cn.style.margin.left;
-                float cy = inner.y + cn.style.margin.top;
-                if st.mainAlign == ALIGN_CENTER { cx = inner.x + (inner.w - cw) * 0.5; }
-                else if st.mainAlign == ALIGN_END { cx = inner.x + inner.w - cw - cn.style.margin.right; }
-                if st.crossAlign == ALIGN_CENTER { cy = inner.y + (inner.h - ch) * 0.5; }
-                else if st.crossAlign == ALIGN_END { cy = inner.y + inner.h - ch - cn.style.margin.bottom; }
+                cw = clampFloat(cw, cn.style.minW, cn.style.maxW);
+                ch = clampFloat(ch, cn.style.minH, cn.style.maxH);
+                float cx = inner.x + ml;
+                float cy = inner.y + mt;
+                if mainAlign == ALIGN_CENTER { cx = inner.x + ml + (availW - cw) * 0.5; }
+                else if mainAlign == ALIGN_END { cx = inner.x + inner.w - mr - cw; }
+                if crossAlign == ALIGN_CENTER { cy = inner.y + mt + (availH - ch) * 0.5; }
+                else if crossAlign == ALIGN_END { cy = inner.y + inner.h - mb - ch; }
                 layoutArrange(t, child, rectNew(cx, cy, cw, ch));
             }
-            child = cn.nextSibling;
+            child = t.nodes[child].nextSibling;
         }
         return;
     }
-    bool isRow = n.kind == NODE_ROW;
-    bool isCol = n.kind == NODE_COLUMN || n.kind == NODE_PANEL || n.kind == NODE_SCROLL_VIEW;
+
+    bool isRow = kind == NODE_ROW;
+    bool isCol = kind == NODE_COLUMN || kind == NODE_PANEL || kind == NODE_SCROLL_VIEW;
     if !isRow && !isCol { return; }
 
+    // Clamp ScrollView scrollY BEFORE arranging children, subtracting vertical padding (inner.h).
+    float scrollOff = 0.0;
+    if kind == NODE_SCROLL_VIEW {
+        float maxScroll = maxFloat(n.contentH - inner.h, 0.0);
+        scrollOff = clampFloat(n.scrollY, 0.0, maxScroll);
+        n.scrollY = scrollOff;
+    }
+
     int visCount = 0;
+    int flexCount = 0;
     float fixedMain = 0.0;
     float totalFlex = 0.0;
     int child = n.firstChild;
     while child != NODE_NONE {
-        UiNode cn = t.nodes[child];
+        *UiNode cn = &t.nodes[child];
         if cn.style.visible {
             int ms = if isRow { cn.style.widthSpec } else { cn.style.heightSpec };
             float mMargin = if isRow { cn.style.margin.left + cn.style.margin.right } else { cn.style.margin.top + cn.style.margin.bottom };
             if ms == SIZE_FLEX || ms == SIZE_FILL {
                 totalFlex = totalFlex + (if ms == SIZE_FILL { 1.0 } else { maxFloat(cn.style.flexWeight, 0.01) });
                 fixedMain = fixedMain + mMargin;
+                flexCount += 1;
             } else {
                 fixedMain = fixedMain + (if isRow { cn.measured.w } else { cn.measured.h }) + mMargin;
             }
@@ -417,45 +453,108 @@ pub fn layoutArrange(*NodeTree t, int id, Rect rect) => void {
     }
     if visCount == 0 { return; }
 
-    float gapTotal = if visCount > 1 { st.gap * ((visCount - 1) as float) } else { 0.0 };
+    float gapTotal = if visCount > 1 { gap * ((visCount - 1) as float) } else { 0.0 };
     float availMain = if isRow { inner.w } else { inner.h };
     float remain = maxFloat(availMain - fixedMain - gapTotal, 0.0);
 
-    float extraStart = 0.0;
-    float stepGap = st.gap;
-    if totalFlex <= 0.0 {
-        if st.mainAlign == ALIGN_CENTER {
-            extraStart = remain * 0.5;
-        } else if st.mainAlign == ALIGN_END {
-            extraStart = remain;
-        } else if st.mainAlign == ALIGN_SPACE_BETWEEN && visCount > 1 {
-            stepGap = st.gap + remain / ((visCount - 1) as float);
+    // Flex min/max redistribution across unfrozen flex children.
+    *float flexSizes = null;
+    *bool frozen = null;
+    if flexCount > 0 {
+        flexSizes = allocZeroed<float>(visCount);
+        frozen = allocZeroed<bool>(visCount);
+        if flexSizes != null && frozen != null {
+            int pass = 0;
+            while pass < flexCount {
+                float remAlloc = remain;
+                float remWeight = 0.0;
+                int vi = 0;
+                int c = t.nodes[id].firstChild;
+                while c != NODE_NONE {
+                    *UiNode cn = &t.nodes[c];
+                    if cn.style.visible {
+                        int ms = if isRow { cn.style.widthSpec } else { cn.style.heightSpec };
+                        if ms == SIZE_FLEX || ms == SIZE_FILL {
+                            if frozen[vi] {
+                                remAlloc = remAlloc - flexSizes[vi];
+                            } else {
+                                remWeight = remWeight + (if ms == SIZE_FILL { 1.0 } else { maxFloat(cn.style.flexWeight, 0.01) });
+                            }
+                        }
+                        vi += 1;
+                    }
+                    c = cn.nextSibling;
+                }
+                remAlloc = maxFloat(remAlloc, 0.0);
+                if remWeight <= 0.0 { break; }
+                bool anyClamped = false;
+                vi = 0;
+                c = t.nodes[id].firstChild;
+                while c != NODE_NONE {
+                    *UiNode cn = &t.nodes[c];
+                    if cn.style.visible {
+                        int ms = if isRow { cn.style.widthSpec } else { cn.style.heightSpec };
+                        if (ms == SIZE_FLEX || ms == SIZE_FILL) && !frozen[vi] {
+                            float wgt = if ms == SIZE_FILL { 1.0 } else { maxFloat(cn.style.flexWeight, 0.01) };
+                            float rawSz = remAlloc * (wgt / remWeight);
+                            float minM = if isRow { cn.style.minW } else { cn.style.minH };
+                            float maxM = if isRow { cn.style.maxW } else { cn.style.maxH };
+                            float clamped = clampFloat(rawSz, minM, maxM);
+                            flexSizes[vi] = clamped;
+                            if absFloat(clamped - rawSz) > 0.001 {
+                                frozen[vi] = true;
+                                anyClamped = true;
+                            }
+                        }
+                        vi += 1;
+                    }
+                    c = cn.nextSibling;
+                }
+                if !anyClamped { break; }
+                pass += 1;
+            }
         }
     }
 
-    float scrollOff = if n.kind == NODE_SCROLL_VIEW { n.scrollY } else { 0.0 };
-    float cursor = (if isRow { inner.x } else { inner.y - scrollOff }) + extraStart;
+    float extraStart = 0.0;
+    float stepGap = gap;
+    if totalFlex <= 0.0 {
+        if mainAlign == ALIGN_CENTER {
+            extraStart = remain * 0.5;
+        } else if mainAlign == ALIGN_END {
+            extraStart = remain;
+        } else if mainAlign == ALIGN_SPACE_BETWEEN && visCount > 1 {
+            stepGap = gap + remain / ((visCount - 1) as float);
+        }
+    }
 
-    child = n.firstChild;
+    float cursor = (if isRow { inner.x } else { inner.y - scrollOff }) + extraStart;
+    int viOut = 0;
+    child = t.nodes[id].firstChild;
     while child != NODE_NONE {
-        UiNode cn = t.nodes[child];
+        *UiNode cn = &t.nodes[child];
         if cn.style.visible {
             int ms = if isRow { cn.style.widthSpec } else { cn.style.heightSpec };
             int csSpec = if isRow { cn.style.heightSpec } else { cn.style.widthSpec };
-            float mainSize = if ms == SIZE_FLEX || ms == SIZE_FILL {
-                float wgt = if ms == SIZE_FILL { 1.0 } else { maxFloat(cn.style.flexWeight, 0.01) };
-                if totalFlex > 0.0 { remain * (wgt / totalFlex) } else { 0.0 }
+            float mainSize = 0.0;
+            if ms == SIZE_FLEX || ms == SIZE_FILL {
+                if flexSizes != null {
+                    mainSize = flexSizes[viOut];
+                } else {
+                    float wgt = if ms == SIZE_FILL { 1.0 } else { maxFloat(cn.style.flexWeight, 0.01) };
+                    mainSize = if totalFlex > 0.0 { remain * (wgt / totalFlex) } else { 0.0 };
+                    float minM = if isRow { cn.style.minW } else { cn.style.minH };
+                    float maxM = if isRow { cn.style.maxW } else { cn.style.maxH };
+                    mainSize = clampFloat(mainSize, minM, maxM);
+                }
             } else {
-                if isRow { cn.measured.w } else { cn.measured.h }
-            };
-            float minM = if isRow { cn.style.minW } else { cn.style.minH };
-            float maxM = if isRow { cn.style.maxW } else { cn.style.maxH };
-            mainSize = clampFloat(mainSize, minM, maxM);
+                mainSize = if isRow { cn.measured.w } else { cn.measured.h };
+            }
 
             float availCross = (if isRow { inner.h } else { inner.w })
                              - (if isRow { cn.style.margin.top + cn.style.margin.bottom } else { cn.style.margin.left + cn.style.margin.right });
             availCross = maxFloat(availCross, 0.0);
-            float crossSize = if csSpec == SIZE_FILL || st.crossAlign == ALIGN_STRETCH {
+            float crossSize = if csSpec == SIZE_FILL || crossAlign == ALIGN_STRETCH {
                 availCross
             } else {
                 if isRow { cn.measured.h } else { cn.measured.w }
@@ -465,30 +564,29 @@ pub fn layoutArrange(*NodeTree t, int id, Rect rect) => void {
             crossSize = clampFloat(crossSize, minC, maxC);
 
             float crossPos = if isRow { inner.y + cn.style.margin.top } else { inner.x + cn.style.margin.left };
-            if csSpec != SIZE_FILL && st.crossAlign != ALIGN_STRETCH {
-                if st.crossAlign == ALIGN_CENTER {
+            if csSpec != SIZE_FILL && crossAlign != ALIGN_STRETCH {
+                if crossAlign == ALIGN_CENTER {
                     crossPos = (if isRow { inner.y + cn.style.margin.top } else { inner.x + cn.style.margin.left })
                              + (availCross - crossSize) * 0.5;
-                } else if st.crossAlign == ALIGN_END {
+                } else if crossAlign == ALIGN_END {
                     crossPos = (if isRow { inner.y + inner.h - cn.style.margin.bottom } else { inner.x + inner.w - cn.style.margin.right })
                              - crossSize;
                 }
             }
 
+            float usedMain = mainSize + (if isRow { cn.style.margin.left + cn.style.margin.right } else { cn.style.margin.top + cn.style.margin.bottom });
             Rect cRect = if isRow {
                 rectNew(cursor + cn.style.margin.left, crossPos, mainSize, crossSize)
             } else {
                 rectNew(crossPos, cursor + cn.style.margin.top, crossSize, mainSize)
             };
             layoutArrange(t, child, cRect);
-            float usedMain = mainSize + (if isRow { cn.style.margin.left + cn.style.margin.right } else { cn.style.margin.top + cn.style.margin.bottom });
             cursor = cursor + usedMain + stepGap;
+            viOut += 1;
         }
-        child = cn.nextSibling;
+        child = t.nodes[child].nextSibling;
     }
 
-    if n.kind == NODE_SCROLL_VIEW {
-        float maxScroll = maxFloat(n.contentH - rect.h, 0.0);
-        t.nodes[id].scrollY = clampFloat(n.scrollY, 0.0, maxScroll);
-    }
+    if flexSizes != null { free(flexSizes as *u8); }
+    if frozen != null { free(frozen as *u8); }
 }

@@ -34,15 +34,17 @@ pub fn windowConfigDefault(str title, int width, int height) => WindowConfig {
     };
 }
 
-/// Shared FIFO event queue filled by native window backends or headless test injection.
+/// Shared FIFO ring-buffer event queue filled by native window backends or headless test injection.
 pub struct UiEventQueue {
     *UiEvent data;
+    int head;
+    int tail;
     int len;
     int cap;
 }
 
 pub fn eventQueueNew() => UiEventQueue {
-    return UiEventQueue { data: null, len: 0, cap: 0 };
+    return UiEventQueue { data: null, head: 0, tail: 0, len: 0, cap: 0 };
 }
 
 pub fn eventQueueFree(*UiEventQueue q) => void {
@@ -51,6 +53,8 @@ pub fn eventQueueFree(*UiEventQueue q) => void {
         free(q.data as *u8);
         q.data = null;
     }
+    q.head = 0;
+    q.tail = 0;
     q.len = 0;
     q.cap = 0;
 }
@@ -59,26 +63,39 @@ pub fn eventQueuePush(*UiEventQueue q, UiEvent ev) => void {
     if q == null { return; }
     if q.len >= q.cap {
         int ncap = if q.cap == 0 { 64 } else { q.cap * 2 };
-        *u8 next = if q.data == null { alloc(ncap * sizeof(UiEvent)) } else { realloc_bytes(q.data as *u8, ncap * sizeof(UiEvent)) };
+        int elemSz = sizeof(UiEvent);
+        if elemSz <= 0 || ncap <= q.cap || ncap > ((~(1 << 63)) / elemSz) { return; }
+        *UiEvent next = alloc(ncap * elemSz) as *UiEvent;
         if next == null { return; }
-        q.data = next as *UiEvent;
+        int i = 0;
+        while i < q.len {
+            next[i] = q.data[(q.head + i) % q.cap];
+            i += 1;
+        }
+        if q.data != null {
+            free(q.data as *u8);
+        }
+        q.data = next;
+        q.head = 0;
+        q.tail = q.len;
         q.cap = ncap;
     }
-    q.data[q.len] = ev;
+    q.data[q.tail] = ev;
+    q.tail = (q.tail + 1) % q.cap;
     q.len += 1;
 }
 
 pub fn eventQueuePop(*UiEventQueue q) => (bool, UiEvent) {
-    if q == null || q.len <= 0 {
+    if q == null || q.len <= 0 || q.data == null || q.cap <= 0 {
         return (false, evTick(0));
     }
-    UiEvent first = q.data[0];
-    int i = 1;
-    while i < q.len {
-        q.data[i - 1] = q.data[i];
-        i += 1;
-    }
+    UiEvent first = q.data[q.head];
+    q.head = (q.head + 1) % q.cap;
     q.len -= 1;
+    if q.len == 0 {
+        q.head = 0;
+        q.tail = 0;
+    }
     return (true, first);
 }
 

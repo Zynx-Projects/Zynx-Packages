@@ -22,15 +22,31 @@ pub struct Surface {
     int dirtyY0;
     int dirtyX1;
     int dirtyY1;
+    *Rect clipScratch;
+    *float opScratch;
+}
+
+fn surfacePixelCountChecked(int w, int h) => int {
+    if w <= 0 || h <= 0 { return 0; }
+    int maxPixels = (~(1 << 63)) / sizeof(u32);
+    if w > maxPixels / h { return -1; }
+    return w * h;
 }
 
 pub fn surfaceNew(int width, int height) => Surface {
     int w = if width < 0 { 0 } else { width };
     int h = if height < 0 { 0 } else { height };
+    int count = surfacePixelCountChecked(w, h);
     *u32 px = null;
-    if w > 0 && h > 0 {
-        int count = w * h;
+    if count > 0 {
         px = allocZeroed<u32>(count);
+        if px == null {
+            w = 0;
+            h = 0;
+        }
+    } else if count < 0 {
+        w = 0;
+        h = 0;
     }
     return Surface {
         pixels: px,
@@ -42,6 +58,8 @@ pub fn surfaceNew(int width, int height) => Surface {
         dirtyY0: 0,
         dirtyX1: w,
         dirtyY1: h,
+        clipScratch: null,
+        opScratch: null,
     };
 }
 
@@ -51,12 +69,21 @@ pub fn surfaceFree(*Surface s) => void {
         free(s.pixels as *u8);
         s.pixels = null;
     }
+    if s.clipScratch != null {
+        free(s.clipScratch as *u8);
+        s.clipScratch = null;
+    }
+    if s.opScratch != null {
+        free(s.opScratch as *u8);
+        s.opScratch = null;
+    }
     s.width = 0;
     s.height = 0;
     s.stride = 0;
     s.hasDirty = false;
 }
 
+/// Atomically resizes `s` with overflow protection (allocates the new buffer before freeing the old).
 pub fn surfaceResize(*Surface s, int width, int height) => bool {
     if s == null { return false; }
     int w = if width < 0 { 0 } else { width };
@@ -64,22 +91,24 @@ pub fn surfaceResize(*Surface s, int width, int height) => bool {
     if w == s.width && h == s.height {
         return true;
     }
-    if s.pixels != null {
-        free(s.pixels as *u8);
-        s.pixels = null;
+    int count = surfacePixelCountChecked(w, h);
+    if count < 0 {
+        return false;
     }
-    s.width = w;
-    s.height = h;
-    s.stride = w;
-    if w > 0 && h > 0 {
-        s.pixels = allocZeroed<u32>(w * h);
-        if s.pixels == null {
-            s.width = 0;
-            s.height = 0;
-            s.stride = 0;
+    *u32 nextPx = null;
+    if count > 0 {
+        nextPx = allocZeroed<u32>(count);
+        if nextPx == null {
             return false;
         }
     }
+    if s.pixels != null {
+        free(s.pixels as *u8);
+    }
+    s.pixels = nextPx;
+    s.width = w;
+    s.height = h;
+    s.stride = w;
     s.hasDirty = true;
     s.dirtyX0 = 0;
     s.dirtyY0 = 0;
@@ -144,26 +173,57 @@ pub fn surfaceHash(*Surface s) => u64 {
     return h;
 }
 
+// Exact integer division by 255 for 0 <= x <= 65535.
+fn div255(int x) => int => (x + 1 + (x >> 8)) >> 8;
+
 fn blendPixel(*u32 pxPtr, int r, int g, int b, int a, int cov) => void {
-    int sa = (a * cov + 127) / 255;
+    int sa = div255(a * cov);
     if sa <= 0 { return; }
     if sa >= 255 {
         *pxPtr = (((255 << 24) | (r << 16) | (g << 8) | b) as u32);
         return;
     }
-    int sr = (r * sa + 127) / 255;
-    int sg = (g * sa + 127) / 255;
-    int sb = (b * sa + 127) / 255;
+    int sr = div255(r * sa);
+    int sg = div255(g * sa);
+    int sb = div255(b * sa);
     int dst = (*pxPtr) as int;
     int da = (dst >> 24) & 255;
     int dr = (dst >> 16) & 255;
     int dg = (dst >> 8) & 255;
     int db = dst & 255;
     int inv = 255 - sa;
-    int oa = sa + (da * inv + 127) / 255;
-    int orv = sr + (dr * inv + 127) / 255;
-    int ogv = sg + (dg * inv + 127) / 255;
-    int obv = sb + (db * inv + 127) / 255;
+    int oa = sa + div255(da * inv);
+    int orv = sr + div255(dr * inv);
+    int ogv = sg + div255(dg * inv);
+    int obv = sb + div255(db * inv);
+    if oa > 255 { oa = 255; }
+    if orv > 255 { orv = 255; }
+    if ogv > 255 { ogv = 255; }
+    if obv > 255 { obv = 255; }
+    *pxPtr = (((oa << 24) | (orv << 16) | (ogv << 8) | obv) as u32);
+}
+
+// Porter-Duff SrcOver for already-premultiplied `ARGB8888` source pixels (avoids double premultiply).
+fn blendPremulPixel(*u32 pxPtr, int pr, int pg, int pb, int pa, int op255) => void {
+    int sa = div255(pa * op255);
+    if sa <= 0 { return; }
+    int sr = div255(pr * op255);
+    int sg = div255(pg * op255);
+    int sb = div255(pb * op255);
+    if sa >= 255 {
+        *pxPtr = (((255 << 24) | (clampInt(sr, 0, 255) << 16) | (clampInt(sg, 0, 255) << 8) | clampInt(sb, 0, 255)) as u32);
+        return;
+    }
+    int dst = (*pxPtr) as int;
+    int da = (dst >> 24) & 255;
+    int dr = (dst >> 16) & 255;
+    int dg = (dst >> 8) & 255;
+    int db = dst & 255;
+    int inv = 255 - sa;
+    int oa = sa + div255(da * inv);
+    int orv = sr + div255(dr * inv);
+    int ogv = sg + div255(dg * inv);
+    int obv = sb + div255(db * inv);
     if oa > 255 { oa = 255; }
     if orv > 255 { orv = 255; }
     if ogv > 255 { ogv = 255; }
@@ -244,16 +304,22 @@ fn rasterFillRectGrad(*Surface s, Rect r, Rect clip, Color top, Color bot, float
     int x1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
     int y1 = clampInt(ceil(ir.y + ir.h) as int, 0, s.height);
     if x1 <= x0 || y1 <= y0 { return; }
-    float span = maxFloat(r.h - 1.0, 1.0);
+    int tr = top.r as int; int tg = top.g as int; int tb = top.b as int; int ta = top.a as int;
+    int dr = (bot.r as int) - tr; int dg = (bot.g as int) - tg; int db = (bot.b as int) - tb; int da = (bot.a as int) - ta;
+    int op255 = clampInt(round(opacity * 255.0) as int, 0, 255);
+    int span = (r.h - 1.0) as int;
+    if span < 1 { span = 1; }
+    int ry = r.y as int;
     int y = y0;
     while y < y1 {
-        float t = clampFloat(((y as float) - r.y) / span, 0.0, 1.0);
-        Color rowC = colorLerp(top, bot, t);
-        int a = effectiveAlpha(rowC, opacity);
+        int num = clampInt(y - ry, 0, span);
+        int t256 = (num * 256) / span;
+        int cr = tr + ((dr * t256) >> 8);
+        int cg = tg + ((dg * t256) >> 8);
+        int cb = tb + ((db * t256) >> 8);
+        int ca = ta + ((da * t256) >> 8);
+        int a = div255(ca * op255);
         if a > 0 {
-            int cr = rowC.r as int;
-            int cg = rowC.g as int;
-            int cb = rowC.b as int;
             int row = y * s.stride;
             if a >= 255 {
                 u32 packed = (((255 << 24) | (cr << 16) | (cg << 8) | cb) as u32);
@@ -278,10 +344,8 @@ fn rasterFillRectGrad(*Surface s, Rect r, Rect clip, Color top, Color bot, float
 fn rasterBevelRect(*Surface s, Rect r, Rect clip, Color topLeft, Color botRight, float thickness, float opacity) => void {
     float t = maxFloat(thickness, 1.0);
     if r.w <= t || r.h <= t { return; }
-    // Top & left edges (lit on raised controls, dark on sunken wells).
     rasterFillRect(s, rectNew(r.x, r.y, r.w, t), clip, topLeft, opacity);
     rasterFillRect(s, rectNew(r.x, r.y, t, r.h - t), clip, topLeft, opacity);
-    // Bottom & right edges (dark on raised controls, lit on sunken wells).
     rasterFillRect(s, rectNew(r.x, r.y + r.h - t, r.w, t), clip, botRight, opacity);
     rasterFillRect(s, rectNew(r.x + r.w - t, r.y + t, t, r.h - t), clip, botRight, opacity);
 }
@@ -316,19 +380,34 @@ fn rasterFillRoundRect(*Surface s, Rect r, float radius, Rect clip, Color c, flo
     float cx = r.x + hw;
     float cy = r.y + hh;
     float rad = clampFloat(radius, 0.0, minFloat(hw, hh));
+    float innerHx = hw - rad - 0.5;
+    float innerHy = hh - rad - 0.5;
+    u32 solidPx = (((255 << 24) | (cr << 16) | (cg << 8) | cb) as u32);
     int y = y0;
     while y < y1 {
         float py = (y as float) + 0.5;
+        float ady = absFloat(py - cy);
+        bool inYCore = ady <= innerHy;
         int row = y * s.stride;
         int x = x0;
         while x < x1 {
             float px = (x as float) + 0.5;
-            float d = sdfRoundRect(px, py, cx, cy, hw, hh, rad);
-            if d < 0.5 {
-                float covF = clampFloat(0.5 - d, 0.0, 1.0);
-                int cov = round(covF * 255.0) as int;
-                if cov > 0 {
-                    blendPixel(&s.pixels[row + x], cr, cg, cb, a, cov);
+            float adx = absFloat(px - cx);
+            // Skip sqrtFloat completely for interior pixels outside the corner arcs.
+            if inYCore && adx <= hw - 0.5 {
+                if a >= 255 { s.pixels[row + x] = solidPx; }
+                else { blendPixel(&s.pixels[row + x], cr, cg, cb, a, 255); }
+            } else if adx <= innerHx && ady <= hh - 0.5 {
+                if a >= 255 { s.pixels[row + x] = solidPx; }
+                else { blendPixel(&s.pixels[row + x], cr, cg, cb, a, 255); }
+            } else {
+                float d = sdfRoundRect(px, py, cx, cy, hw, hh, rad);
+                if d < 0.5 {
+                    float covF = clampFloat(0.5 - d, 0.0, 1.0);
+                    int cov = round(covF * 255.0) as int;
+                    if cov > 0 {
+                        blendPixel(&s.pixels[row + x], cr, cg, cb, a, cov);
+                    }
                 }
             }
             x += 1;
@@ -439,16 +518,25 @@ fn rasterFillCircle(*Surface s, float cx, float cy, float radius, Rect clip, Col
     int cr = c.r as int;
     int cg = c.g as int;
     int cb = c.b as int;
+    float rIn = maxFloat(radius - 0.5, 0.0);
+    float rInSq = rIn * rIn;
+    float rOut = radius + 0.5;
+    float rOutSq = rOut * rOut;
+    u32 solidPx = (((255 << 24) | (cr << 16) | (cg << 8) | cb) as u32);
     int y = y0;
     while y < y1 {
         float dy = ((y as float) + 0.5) - cy;
+        float dySq = dy * dy;
         int row = y * s.stride;
         int x = x0;
         while x < x1 {
             float dx = ((x as float) + 0.5) - cx;
-            float dist = sqrtFloat(dx * dx + dy * dy);
-            float d = dist - radius;
-            if d < 0.5 {
+            float distSq = dx * dx + dySq;
+            if distSq <= rInSq {
+                if a >= 255 { s.pixels[row + x] = solidPx; }
+                else { blendPixel(&s.pixels[row + x], cr, cg, cb, a, 255); }
+            } else if distSq < rOutSq {
+                float d = sqrtFloat(distSq) - radius;
                 float covF = clampFloat(0.5 - d, 0.0, 1.0);
                 int cov = round(covF * 255.0) as int;
                 if cov > 0 {
@@ -516,6 +604,13 @@ fn rasterDrawText(*Surface s, float startX, float startY, str text, float fontSi
     int cr = c.r as int;
     int cg = c.g as int;
     int cb = c.b as int;
+    u32 solidPx = (((255 << 24) | (cr << 16) | (cg << 8) | cb) as u32);
+    bool isOpaque = a >= 255;
+    float dotSz = maxFloat(sc, 1.0);
+    int minDx = s.width;
+    int minDy = s.height;
+    int maxDx = 0;
+    int maxDy = 0;
     float curX = startX;
     float curY = startY;
     int pos = 0;
@@ -531,7 +626,6 @@ fn rasterDrawText(*Surface s, float startX, float startY, str text, float fontSi
         }
         if cp == 13 { continue; }
         if cp != 32 {
-            // Skip glyph entirely if outside active clip rectangle.
             if curX + fm.cellW >= clip.x && curX < clip.x + clip.w
                 && curY + fm.cellH >= clip.y && curY < clip.y + clip.h {
                 int gy = 0;
@@ -541,24 +635,28 @@ fn rasterDrawText(*Surface s, float startX, float startY, str text, float fontSi
                         int gx = 0;
                         while gx < GLYPH_W {
                             if ((mask >> (GLYPH_W - 1 - gx)) & 1) != 0 {
-                                Rect dot = rectNew(curX + (gx as float) * sc, curY + (gy as float) * sc, maxFloat(sc, 1.0), maxFloat(sc, 1.0));
+                                Rect dot = rectNew(curX + (gx as float) * sc, curY + (gy as float) * sc, dotSz, dotSz);
                                 Rect ir = rectIntersect(dot, clip);
                                 int px0 = clampInt(floor(ir.x) as int, 0, s.width);
                                 int py0 = clampInt(floor(ir.y) as int, 0, s.height);
                                 int px1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
                                 int py1 = clampInt(ceil(ir.y + ir.h) as int, 0, s.height);
-                                int y = py0;
-                                while y < py1 {
-                                    int row = y * s.stride;
-                                    int x = px0;
-                                    while x < px1 {
-                                        blendPixel(&s.pixels[row + x], cr, cg, cb, a, 255);
-                                        x += 1;
-                                    }
-                                    y += 1;
-                                }
                                 if px1 > px0 && py1 > py0 {
-                                    surfaceMarkDirty(s, px0, py0, px1, py1);
+                                    if px0 < minDx { minDx = px0; }
+                                    if py0 < minDy { minDy = py0; }
+                                    if px1 > maxDx { maxDx = px1; }
+                                    if py1 > maxDy { maxDy = py1; }
+                                    int y = py0;
+                                    while y < py1 {
+                                        int row = y * s.stride;
+                                        int x = px0;
+                                        if isOpaque {
+                                            while x < px1 { s.pixels[row + x] = solidPx; x += 1; }
+                                        } else {
+                                            while x < px1 { blendPixel(&s.pixels[row + x], cr, cg, cb, a, 255); x += 1; }
+                                        }
+                                        y += 1;
+                                    }
                                 }
                             }
                             gx += 1;
@@ -570,6 +668,9 @@ fn rasterDrawText(*Surface s, float startX, float startY, str text, float fontSi
         }
         curX = curX + fm.cellW;
     }
+    if maxDx > minDx && maxDy > minDy {
+        surfaceMarkDirty(s, minDx, minDy, maxDx, maxDy);
+    }
 }
 
 fn rasterDrawImage(*Surface s, Rect dst, *u32 imgPx, int imgW, int imgH, Rect clip, float opacity) => void {
@@ -580,6 +681,8 @@ fn rasterDrawImage(*Surface s, Rect dst, *u32 imgPx, int imgW, int imgH, Rect cl
     int x1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
     int y1 = clampInt(ceil(ir.y + ir.h) as int, 0, s.height);
     if x1 <= x0 || y1 <= y0 { return; }
+    int op255 = clampInt(round(opacity * 255.0) as int, 0, 255);
+    if op255 <= 0 { return; }
     int y = y0;
     while y < y1 {
         float v = (((y as float) + 0.5) - dst.y) / dst.h;
@@ -592,12 +695,11 @@ fn rasterDrawImage(*Surface s, Rect dst, *u32 imgPx, int imgW, int imgH, Rect cl
             int sx = clampInt(floor(u * (imgW as float)) as int, 0, imgW - 1);
             int sp = imgPx[srcRow + sx] as int;
             int sa = (sp >> 24) & 255;
-            int sr = (sp >> 16) & 255;
-            int sg = (sp >> 8) & 255;
-            int sb = sp & 255;
-            int ea = clampInt(round((sa as float) * opacity) as int, 0, 255);
-            if ea > 0 {
-                blendPixel(&s.pixels[dstRow + x], sr, sg, sb, ea, 255);
+            if sa > 0 {
+                int sr = (sp >> 16) & 255;
+                int sg = (sp >> 8) & 255;
+                int sb = sp & 255;
+                blendPremulPixel(&s.pixels[dstRow + x], sr, sg, sb, sa, op255);
             }
             x += 1;
         }
@@ -607,15 +709,27 @@ fn rasterDrawImage(*Surface s, Rect dst, *u32 imgPx, int imgW, int imgH, Rect cl
 }
 
 /// Executes a `DisplayList` onto `surface` at logical-to-physical DPI scale `scale`.
+/// Uses persistent scratch stacks on `Surface` and tracks clip/opacity overflow counters
+/// so unbalanced pops never discard parent clips or opacities.
 pub fn rasterizeDisplayList(*Surface s, *DisplayList dl, float scale) => void {
     if s == null || s.pixels == null || dl == null { return; }
     float sc = if scale <= 0.1 { 1.0 } else { scale };
 
-    *Rect clipStack = allocArray<Rect>(MAX_CLIP_STACK);
-    *float opStack = allocArray<float>(MAX_OPACITY_STACK);
+    if s.clipScratch == null {
+        s.clipScratch = allocArray<Rect>(MAX_CLIP_STACK);
+    }
+    if s.opScratch == null {
+        s.opScratch = allocArray<float>(MAX_OPACITY_STACK);
+    }
+    if s.clipScratch == null || s.opScratch == null { return; }
+
+    *Rect clipStack = s.clipScratch;
+    *float opStack = s.opScratch;
     int clipDepth = 1;
+    int clipOverflow = 0;
     clipStack[0] = rectNew(0.0, 0.0, s.width as float, s.height as float);
     int opDepth = 1;
+    int opOverflow = 0;
     opStack[0] = 1.0;
 
     int i = 0;
@@ -654,24 +768,29 @@ pub fn rasterizeDisplayList(*Surface s, *DisplayList dl, float scale) => void {
             if clipDepth < MAX_CLIP_STACK {
                 clipStack[clipDepth] = rectIntersect(curClip, sr);
                 clipDepth += 1;
+            } else {
+                clipOverflow += 1;
             }
         } else if c.kind == CMD_POP_CLIP {
-            if clipDepth > 1 {
+            if clipOverflow > 0 {
+                clipOverflow -= 1;
+            } else if clipDepth > 1 {
                 clipDepth -= 1;
             }
         } else if c.kind == CMD_PUSH_OPACITY {
             if opDepth < MAX_OPACITY_STACK {
                 opStack[opDepth] = curOp * clampFloat(c.radius, 0.0, 1.0);
                 opDepth += 1;
+            } else {
+                opOverflow += 1;
             }
         } else if c.kind == CMD_POP_OPACITY {
-            if opDepth > 1 {
+            if opOverflow > 0 {
+                opOverflow -= 1;
+            } else if opDepth > 1 {
                 opDepth -= 1;
             }
         }
         i += 1;
     }
-
-    free(clipStack as *u8);
-    free(opStack as *u8);
 }

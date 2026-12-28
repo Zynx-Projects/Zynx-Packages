@@ -1,14 +1,19 @@
 //! Linux x64 static ELF64 pure-Zynx window backend (`linux_syscall6`, zero `dlopen`, zero C libs).
 //! Connects directly over `AF_UNIX` to:
-//! 1. Wayland compositor (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`) using `wl_shm` shared memory (`memfd_create`);
-//! 2. X11 fallback (`/tmp/.X11-unix/X<n>`) using raw X11 wire protocol + `PutImage` (`ZPixmap`).
+//! 1. Wayland compositor (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`) using double-buffered `wl_shm`
+//!    (`memfd_create` + `wl_buffer.release`), `wl_seat.capabilities`, pointer coordinate tracking,
+//!    `wl_pointer.axis`, `xdg_surface.configure` gating, and stream reassembly;
+//! 2. X11 fallback (`/tmp/.X11-unix/X<n>`) using raw X11 wire protocol with looped setup read,
+//!    16 KiB `PutImage` cap, `KeyPress`/`KeyRelease`/`Expose`/`LeaveNotify`/`FocusIn`/`FocusOut`/
+//!    `WM_DELETE_WINDOW`, button detail/wheel, signed i16 coords, and `ChangeProperty` `WM_NAME`.
 //!
 //! Runtime note: live Linux desktop verification is pending on a Linux x64 Wayland/X11 host;
-//! this module is cross-compiled and format-verified on Windows as part of the package build.
+//! this module is experimental (compile/format-verified only on Windows).
 
 import "std/mem";
 import "std/os";
 import "std/result";
+import "zx-core" as zx_core;
 import "./core";
 import "./raster";
 import "./platform";
@@ -33,6 +38,10 @@ val int LIN_MAP_SHARED = 1;
 val int LIN_SOL_SOCKET = 1;
 val int LIN_SCM_RIGHTS = 1;
 val int LIN_POLLIN = 1;
+val int LIN_EINTR = -4;
+
+val int LIN_RX_CAP = 16384;
+val int LIN_X11_MAX_PUT_BYTES = 16384;
 
 struct LinuxState {
     int mode; // BACKEND_WAYLAND or BACKEND_X11
@@ -42,7 +51,11 @@ struct LinuxState {
     int shmSize;
     int nextId;
 
-    // Wayland object IDs
+    // Stream reassembly buffer for partial Wayland/X11 packets
+    *u8 rxBuf;
+    int rxLen;
+
+    // Wayland object IDs & double-buffered shm slots
     int wlRegistry;
     int wlCompositor;
     int wlShm;
@@ -52,10 +65,15 @@ struct LinuxState {
     int xdgSurface;
     int xdgToplevel;
     int wlPool;
-    int wlBuffer;
+    int wlBuf0;
+    int wlBuf1;
+    bool bufBusy0;
+    bool bufBusy1;
     int wlPointer;
     int wlKeyboard;
     bool configured;
+    float ptrX;
+    float ptrY;
 
     // X11 IDs
     int xResBase;
@@ -70,23 +88,12 @@ struct LinuxState {
     *PlatformWindow owner;
 }
 
-fn linWriteU32(*u8 b, int off, int v) => void {
-    b[off] = (v & 255) as u8;
-    b[off + 1] = ((v >> 8) & 255) as u8;
-    b[off + 2] = ((v >> 16) & 255) as u8;
-    b[off + 3] = ((v >> 24) & 255) as u8;
-}
-
-fn linWriteU16(*u8 b, int off, int v) => void {
-    b[off] = (v & 255) as u8;
-    b[off + 1] = ((v >> 8) & 255) as u8;
-}
-
-fn linReadU32(*u8 b, int off) => int {
-    return (b[off] as int)
-         | ((b[off + 1] as int) << 8)
-         | ((b[off + 2] as int) << 16)
-         | ((b[off + 3] as int) << 24);
+fn linReadI16Le(*u8 b, int off) => int {
+    int u = zx_core::readU16Le(&b[off]);
+    if (u & 0x8000) != 0 {
+        return u - 0x10000;
+    }
+    return u;
 }
 
 fn linConnectUnix(str path) => int {
@@ -94,7 +101,11 @@ fn linConnectUnix(str path) => int {
     int fd = linux_syscall6(LIN_SYS_SOCKET, LIN_AF_UNIX, LIN_SOCK_STREAM, 0, 0, 0, 0);
     if fd < 0 { return -1; }
     *u8 addr = allocZeroed<u8>(110);
-    linWriteU16(addr, 0, LIN_AF_UNIX);
+    if addr == null {
+        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        return -1;
+    }
+    zx_core::writeU16Le(&addr[0], LIN_AF_UNIX);
     copy_bytes(&addr[2], path.ptr, path.len);
     addr[2 + path.len] = 0;
     int rc = linux_syscall6(LIN_SYS_CONNECT, fd, addr as int, 2 + path.len + 1, 0, 0, 0);
@@ -110,20 +121,32 @@ fn linSendAll(int fd, *u8 data, int len) => bool {
     int sent = 0;
     while sent < len {
         int n = linux_syscall6(LIN_SYS_WRITE, fd, (&data[sent]) as int, len - sent, 0, 0, 0);
+        if n == LIN_EINTR { continue; }
         if n <= 0 { return false; }
         sent += n;
     }
     return true;
 }
 
-// Wayland wire message encoder helpers
+fn linReadExact(int fd, *u8 out, int len) => bool {
+    int got = 0;
+    while got < len {
+        int n = linux_syscall6(LIN_SYS_READ, fd, (&out[got]) as int, len - got, 0, 0, 0);
+        if n == LIN_EINTR { continue; }
+        if n <= 0 { return false; }
+        got += n;
+    }
+    return true;
+}
+
 fn wlPad4(int n) => int => (n + 3) & (~3);
 
 fn wlSendMsg(int fd, int objId, int opcode, *u8 payload, int payLen) => bool {
     int total = 8 + payLen;
     *u8 pkt = allocZeroed<u8>(total);
-    linWriteU32(pkt, 0, objId);
-    linWriteU32(pkt, 4, (total << 16) | (opcode & 0xFFFF));
+    if pkt == null { return false; }
+    zx_core::writeU32Le(&pkt[0], objId);
+    zx_core::writeU32Le(&pkt[4], (total << 16) | (opcode & 0xFFFF));
     if payLen > 0 && payload != null {
         copy_bytes(&pkt[8], payload, payLen);
     }
@@ -135,32 +158,36 @@ fn wlSendMsg(int fd, int objId, int opcode, *u8 payload, int payLen) => bool {
 fn wlSendMsgWithFd(int fd, int objId, int opcode, *u8 payload, int payLen, int passFd) => bool {
     int total = 8 + payLen;
     *u8 pkt = allocZeroed<u8>(total);
-    linWriteU32(pkt, 0, objId);
-    linWriteU32(pkt, 4, (total << 16) | (opcode & 0xFFFF));
+    *u8 iov = allocZeroed<u8>(16);
+    *u8 cmsg = allocZeroed<u8>(24);
+    *u8 hdr = allocZeroed<u8>(56);
+    if pkt == null || iov == null || cmsg == null || hdr == null {
+        if pkt != null { free(pkt); }
+        if iov != null { free(iov); }
+        if cmsg != null { free(cmsg); }
+        if hdr != null { free(hdr); }
+        return false;
+    }
+    zx_core::writeU32Le(&pkt[0], objId);
+    zx_core::writeU32Le(&pkt[4], (total << 16) | (opcode & 0xFFFF));
     if payLen > 0 && payload != null {
         copy_bytes(&pkt[8], payload, payLen);
     }
-    // struct iovec (16B), cmsg buffer (24B: len=20, level=SOL_SOCKET, type=SCM_RIGHTS, fd), struct msghdr (56B)
-    *u8 iov = allocZeroed<u8>(16);
-    linWriteU32(iov, 0, (pkt as int) & 0xFFFFFFFF);
-    linWriteU32(iov, 4, ((pkt as int) >> 32) & 0xFFFFFFFF);
-    linWriteU32(iov, 8, total);
-
-    *u8 cmsg = allocZeroed<u8>(24);
-    linWriteU32(cmsg, 0, 20);
-    linWriteU32(cmsg, 8, LIN_SOL_SOCKET);
-    linWriteU32(cmsg, 12, LIN_SCM_RIGHTS);
-    linWriteU32(cmsg, 16, passFd);
-
-    *u8 hdr = allocZeroed<u8>(56);
-    linWriteU32(hdr, 16, (iov as int) & 0xFFFFFFFF);
-    linWriteU32(hdr, 20, ((iov as int) >> 32) & 0xFFFFFFFF);
-    linWriteU32(hdr, 24, 1); // msg_iovlen
-    linWriteU32(hdr, 32, (cmsg as int) & 0xFFFFFFFF);
-    linWriteU32(hdr, 36, ((cmsg as int) >> 32) & 0xFFFFFFFF);
-    linWriteU32(hdr, 40, 24); // msg_controllen
+    zx_core::writeU64Le(&iov[0], pkt as int);
+    zx_core::writeU64Le(&iov[8], total);
+    zx_core::writeU64Le(&cmsg[0], 20);
+    zx_core::writeU32Le(&cmsg[8], LIN_SOL_SOCKET);
+    zx_core::writeU32Le(&cmsg[12], LIN_SCM_RIGHTS);
+    zx_core::writeU32Le(&cmsg[16], passFd);
+    zx_core::writeU64Le(&hdr[16], iov as int);
+    zx_core::writeU64Le(&hdr[24], 1);
+    zx_core::writeU64Le(&hdr[32], cmsg as int);
+    zx_core::writeU64Le(&hdr[40], 24);
 
     int rc = linux_syscall6(LIN_SYS_SENDMSG, fd, hdr as int, 0, 0, 0, 0);
+    while rc == LIN_EINTR {
+        rc = linux_syscall6(LIN_SYS_SENDMSG, fd, hdr as int, 0, 0, 0, 0);
+    }
     free(hdr);
     free(cmsg);
     free(iov);
@@ -180,19 +207,25 @@ fn wlBindRegistry(*LinuxState st, int name, str iface, int version) => int {
     int padded = wlPad4(slen);
     int plen = 4 + 4 + padded + 4 + 4;
     *u8 pay = allocZeroed<u8>(plen);
-    linWriteU32(pay, 0, name);
-    linWriteU32(pay, 4, slen);
+    if pay == null { return 0; }
+    zx_core::writeU32Le(&pay[0], name);
+    zx_core::writeU32Le(&pay[4], slen);
     copy_bytes(&pay[8], iface.ptr, iface.len);
-    linWriteU32(pay, 8 + padded, version);
-    linWriteU32(pay, 12 + padded, id);
+    zx_core::writeU32Le(&pay[8 + padded], version);
+    zx_core::writeU32Le(&pay[12 + padded], id);
     wlSendMsg(st.sockFd, st.wlRegistry, 0, pay, plen);
     free(pay);
     return id;
 }
 
-fn wlCreateShmBuffer(*LinuxState st, int w, int h) => bool {
-    int bytes = w * h * 4;
-    if bytes <= 0 { return false; }
+fn wlCreateShmBuffers(*LinuxState st, int w, int h) => bool {
+    if w <= 0 || h <= 0 { return false; }
+    int maxBytes = (~(1 << 63)) / 8;
+    if w > (maxBytes / h) { return false; }
+    int frameBytes = w * h * 4;
+    int poolBytes = frameBytes * 2; // double-buffered shm pool
+    if frameBytes <= 0 || poolBytes <= 0 { return false; }
+
     if st.shmMap != null && st.shmSize > 0 {
         linux_syscall6(LIN_SYS_MUNMAP, st.shmMap as int, st.shmSize, 0, 0, 0, 0);
         st.shmMap = null;
@@ -205,48 +238,71 @@ fn wlCreateShmBuffer(*LinuxState st, int w, int h) => bool {
     str mname = "zx-ui-shm";
     int mfd = linux_syscall6(LIN_SYS_MEMFD_CREATE, mname.ptr as int, 0, 0, 0, 0, 0);
     if mfd < 0 { return false; }
-    if linux_syscall6(LIN_SYS_FTRUNCATE, mfd, bytes, 0, 0, 0, 0) < 0 {
+    if linux_syscall6(LIN_SYS_FTRUNCATE, mfd, poolBytes, 0, 0, 0, 0) < 0 {
         linux_syscall6(LIN_SYS_CLOSE, mfd, 0, 0, 0, 0, 0);
         return false;
     }
-    int mapAddr = linux_syscall6(LIN_SYS_MMAP, 0, bytes, LIN_PROT_READ_WRITE, LIN_MAP_SHARED, mfd, 0);
+    int mapAddr = linux_syscall6(LIN_SYS_MMAP, 0, poolBytes, LIN_PROT_READ_WRITE, LIN_MAP_SHARED, mfd, 0);
     if mapAddr < 0 && mapAddr >= -4095 {
         linux_syscall6(LIN_SYS_CLOSE, mfd, 0, 0, 0, 0, 0);
         return false;
     }
     st.shmFd = mfd;
     st.shmMap = mapAddr as *u8;
-    st.shmSize = bytes;
+    st.shmSize = poolBytes;
+    st.bufBusy0 = false;
+    st.bufBusy1 = false;
 
     st.wlPool = wlAllocId(st);
     *u8 poolPay = allocZeroed<u8>(8);
-    linWriteU32(poolPay, 0, st.wlPool);
-    linWriteU32(poolPay, 4, bytes);
+    if poolPay == null { return false; }
+    zx_core::writeU32Le(&poolPay[0], st.wlPool);
+    zx_core::writeU32Le(&poolPay[4], poolBytes);
     bool okPool = wlSendMsgWithFd(st.sockFd, st.wlShm, 0, poolPay, 8, mfd);
     free(poolPay);
     if !okPool { return false; }
 
-    st.wlBuffer = wlAllocId(st);
+    st.wlBuf0 = wlAllocId(st);
+    st.wlBuf1 = wlAllocId(st);
     *u8 bufPay = allocZeroed<u8>(24);
-    linWriteU32(bufPay, 0, st.wlBuffer);
-    linWriteU32(bufPay, 4, 0); // offset
-    linWriteU32(bufPay, 8, w);
-    linWriteU32(bufPay, 12, h);
-    linWriteU32(bufPay, 16, w * 4);
-    linWriteU32(bufPay, 20, 0); // WL_SHM_FORMAT_ARGB8888
-    bool okBuf = wlSendMsg(st.sockFd, st.wlPool, 0, bufPay, 24);
+    if bufPay == null { return false; }
+    zx_core::writeU32Le(&bufPay[0], st.wlBuf0);
+    zx_core::writeU32Le(&bufPay[4], 0);
+    zx_core::writeU32Le(&bufPay[8], w);
+    zx_core::writeU32Le(&bufPay[12], h);
+    zx_core::writeU32Le(&bufPay[16], w * 4);
+    zx_core::writeU32Le(&bufPay[20], 0); // WL_SHM_FORMAT_ARGB8888
+    bool ok0 = wlSendMsg(st.sockFd, st.wlPool, 0, bufPay, 24);
+    zx_core::writeU32Le(&bufPay[0], st.wlBuf1);
+    zx_core::writeU32Le(&bufPay[4], frameBytes);
+    bool ok1 = wlSendMsg(st.sockFd, st.wlPool, 0, bufPay, 24);
     free(bufPay);
     st.curW = w;
     st.curH = h;
-    return okBuf;
+    return ok0 && ok1;
+}
+
+fn wlMapEvdevKey(int key) => int {
+    if key == 15 { return KEY_TAB; }
+    if key == 28 { return KEY_ENTER; }
+    if key == 57 { return KEY_SPACE; }
+    if key == 14 { return KEY_BACKSPACE; }
+    if key == 111 { return KEY_DELETE; }
+    if key == 105 { return KEY_LEFT; }
+    if key == 106 { return KEY_RIGHT; }
+    if key == 103 { return KEY_UP; }
+    if key == 108 { return KEY_DOWN; }
+    if key == 102 { return KEY_HOME; }
+    if key == 107 { return KEY_END; }
+    if key == 1 { return KEY_ESCAPE; }
+    return KEY_NONE;
 }
 
 fn wlProcessPacket(*LinuxState st, int objId, int opcode, *u8 pay, int payLen) => void {
     *PlatformWindow win = st.owner;
     if objId == st.wlRegistry && opcode == 0 && payLen >= 12 {
-        // wl_registry.global(name, interface_str, version)
-        int name = linReadU32(pay, 0);
-        int slen = linReadU32(pay, 4);
+        int name = zx_core::readU32Le(&pay[0]);
+        int slen = zx_core::readU32Le(&pay[4]);
         if slen > 1 && 8 + slen <= payLen {
             str iface = str_from_parts(&pay[8], slen - 1);
             if iface == "wl_compositor" && st.wlCompositor == 0 {
@@ -259,60 +315,80 @@ fn wlProcessPacket(*LinuxState st, int objId, int opcode, *u8 pay, int payLen) =
                 st.wlSeat = wlBindRegistry(st, name, iface, 5);
             }
         }
+    } else if objId == st.wlSeat && opcode == 0 && payLen >= 4 {
+        // wl_seat.capabilities(bitmask): 1=pointer, 2=keyboard
+        int caps = zx_core::readU32Le(&pay[0]);
+        if (caps & 1) != 0 && st.wlPointer == 0 {
+            st.wlPointer = wlAllocId(st);
+            *u8 idPay = allocZeroed<u8>(4);
+            if idPay != null {
+                zx_core::writeU32Le(&idPay[0], st.wlPointer);
+                wlSendMsg(st.sockFd, st.wlSeat, 0, idPay, 4); // get_pointer
+                free(idPay);
+            }
+        }
+        if (caps & 2) != 0 && st.wlKeyboard == 0 {
+            st.wlKeyboard = wlAllocId(st);
+            *u8 idPay = allocZeroed<u8>(4);
+            if idPay != null {
+                zx_core::writeU32Le(&idPay[0], st.wlKeyboard);
+                wlSendMsg(st.sockFd, st.wlSeat, 1, idPay, 4); // get_keyboard
+                free(idPay);
+            }
+        }
+    } else if objId == st.wlBuf0 && opcode == 0 {
+        st.bufBusy0 = false;
+    } else if objId == st.wlBuf1 && opcode == 0 {
+        st.bufBusy1 = false;
     } else if objId == st.xdgWmBase && opcode == 0 && payLen >= 4 {
-        // xdg_wm_base.ping(serial) -> pong(serial)
-        wlSendMsg(st.sockFd, st.xdgWmBase, 3, pay, 4);
+        wlSendMsg(st.sockFd, st.xdgWmBase, 3, pay, 4); // pong
     } else if objId == st.xdgSurface && opcode == 0 && payLen >= 4 {
-        // xdg_surface.configure(serial) -> ack_configure(serial)
-        wlSendMsg(st.sockFd, st.xdgSurface, 4, pay, 4);
+        wlSendMsg(st.sockFd, st.xdgSurface, 4, pay, 4); // ack_configure
         st.configured = true;
     } else if objId == st.xdgToplevel && opcode == 0 && payLen >= 8 {
-        int nw = linReadU32(pay, 0);
-        int nh = linReadU32(pay, 4);
+        int nw = zx_core::readU32Le(&pay[0]);
+        int nh = zx_core::readU32Le(&pay[4]);
         if nw > 0 && nh > 0 && win != null && (nw != win.width || nh != win.height) {
             win.width = nw;
             win.height = nh;
             eventQueuePush(&win.events, evResize(nw, nh, win.scale));
         }
     } else if objId == st.xdgToplevel && opcode == 1 && win != null {
-        // xdg_toplevel.close
         eventQueuePush(&win.events, evCloseRequested());
     } else if objId == st.wlPointer && win != null {
         if opcode == 0 && payLen >= 20 { // enter
-            float px = (linReadU32(pay, 12) as float) / 256.0;
-            float py = (linReadU32(pay, 16) as float) / 256.0;
-            eventQueuePush(&win.events, evPointerMove(px, py));
+            st.ptrX = (zx_core::readU32Le(&pay[12]) as float) / 256.0;
+            st.ptrY = (zx_core::readU32Le(&pay[16]) as float) / 256.0;
+            eventQueuePush(&win.events, evPointerMove(st.ptrX, st.ptrY));
         } else if opcode == 1 { // leave
             eventQueuePush(&win.events, evPointerLeave());
         } else if opcode == 2 && payLen >= 12 { // motion
-            float px = (linReadU32(pay, 4) as float) / 256.0;
-            float py = (linReadU32(pay, 8) as float) / 256.0;
-            eventQueuePush(&win.events, evPointerMove(px, py));
-        } else if opcode == 3 && payLen >= 16 { // button
-            int btn = linReadU32(pay, 8);
-            int state = linReadU32(pay, 12);
+            st.ptrX = (zx_core::readU32Le(&pay[4]) as float) / 256.0;
+            st.ptrY = (zx_core::readU32Le(&pay[8]) as float) / 256.0;
+            eventQueuePush(&win.events, evPointerMove(st.ptrX, st.ptrY));
+        } else if opcode == 3 && payLen >= 16 { // button (uses tracked ptrX/ptrY)
+            int btn = zx_core::readU32Le(&pay[8]);
+            int state = zx_core::readU32Le(&pay[12]);
             int mapped = if btn == 272 { BTN_LEFT } else if btn == 273 { BTN_RIGHT } else { BTN_MIDDLE };
             if state != 0 {
-                eventQueuePush(&win.events, evPointerDown(0.0, 0.0, mapped));
+                eventQueuePush(&win.events, evPointerDown(st.ptrX, st.ptrY, mapped));
             } else {
-                eventQueuePush(&win.events, evPointerUp(0.0, 0.0, mapped));
+                eventQueuePush(&win.events, evPointerUp(st.ptrX, st.ptrY, mapped));
+            }
+        } else if opcode == 4 && payLen >= 12 { // axis
+            int axis = zx_core::readU32Le(&pay[4]);
+            int valRaw = zx_core::readU32Le(&pay[8]);
+            float delta = (valRaw as float) / 256.0;
+            if axis == 0 {
+                eventQueuePush(&win.events, evPointerWheel(st.ptrX, st.ptrY, 0.0, 0.0 - delta / 15.0));
+            } else {
+                eventQueuePush(&win.events, evPointerWheel(st.ptrX, st.ptrY, delta / 15.0, 0.0));
             }
         }
     } else if objId == st.wlKeyboard && opcode == 3 && payLen >= 16 && win != null {
-        // wl_keyboard.key(serial, time, evdev_key, state)
-        int key = linReadU32(pay, 8);
-        int state = linReadU32(pay, 12);
-        int mapped = KEY_NONE;
-        if key == 15 { mapped = KEY_TAB; }
-        else if key == 28 { mapped = KEY_ENTER; }
-        else if key == 57 { mapped = KEY_SPACE; }
-        else if key == 14 { mapped = KEY_BACKSPACE; }
-        else if key == 111 { mapped = KEY_DELETE; }
-        else if key == 105 { mapped = KEY_LEFT; }
-        else if key == 106 { mapped = KEY_RIGHT; }
-        else if key == 103 { mapped = KEY_UP; }
-        else if key == 108 { mapped = KEY_DOWN; }
-        else if key == 1 { mapped = KEY_ESCAPE; }
+        int key = zx_core::readU32Le(&pay[8]);
+        int state = zx_core::readU32Le(&pay[12]);
+        int mapped = wlMapEvdevKey(key);
         if mapped != KEY_NONE {
             if state != 0 { eventQueuePush(&win.events, evKeyDown(mapped, 0)); }
             else { eventQueuePush(&win.events, evKeyUp(mapped, 0)); }
@@ -322,101 +398,155 @@ fn wlProcessPacket(*LinuxState st, int objId, int opcode, *u8 pay, int payLen) =
 
 fn linPoll(*PlatformWindow w, int timeoutMs) => void {
     *LinuxState st = w.nativeState as *LinuxState;
-    if st == null || st.sockFd < 0 { return; }
+    if st == null || st.sockFd < 0 || st.rxBuf == null { return; }
     *u8 pfd = allocZeroed<u8>(8);
-    linWriteU32(pfd, 0, st.sockFd);
-    linWriteU16(pfd, 4, LIN_POLLIN);
+    if pfd == null { return; }
+    zx_core::writeU32Le(&pfd[0], st.sockFd);
+    zx_core::writeU16Le(&pfd[4], LIN_POLLIN);
     int ready = linux_syscall6(LIN_SYS_POLL, pfd as int, 1, timeoutMs, 0, 0, 0);
     free(pfd);
     if ready <= 0 { return; }
 
-    *u8 buf = alloc(4096);
-    int n = linux_syscall6(LIN_SYS_READ, st.sockFd, buf as int, 4096, 0, 0, 0);
+    int avail = LIN_RX_CAP - st.rxLen;
+    if avail <= 0 {
+        st.rxLen = 0;
+        avail = LIN_RX_CAP;
+    }
+    int n = linux_syscall6(LIN_SYS_READ, st.sockFd, (&st.rxBuf[st.rxLen]) as int, avail, 0, 0, 0);
+    if n == LIN_EINTR { return; }
     if n <= 0 {
-        free(buf);
         w.open = false;
         return;
     }
+    st.rxLen += n;
+
+    int off = 0;
     if st.mode == BACKEND_WAYLAND {
-        int off = 0;
-        while off + 8 <= n {
-            int oid = linReadU32(buf, off);
-            int word = linReadU32(buf, off + 4);
+        while off + 8 <= st.rxLen {
+            int oid = zx_core::readU32Le(&st.rxBuf[off]);
+            int word = zx_core::readU32Le(&st.rxBuf[off + 4]);
             int size = (word >> 16) & 0xFFFF;
             int op = word & 0xFFFF;
-            if size < 8 || off + size > n { break; }
-            wlProcessPacket(st, oid, op, &buf[off + 8], size - 8);
+            if size < 8 || off + size > st.rxLen { break; }
+            wlProcessPacket(st, oid, op, &st.rxBuf[off + 8], size - 8);
             off += size;
         }
     } else if st.mode == BACKEND_X11 {
-        int off = 0;
-        while off + 32 <= n {
-            int evType = (buf[off] as int) & 0x7F;
-            if evType == 6 { // MotionNotify
-                int x = (buf[off + 24] as int) | ((buf[off + 25] as int) << 8);
-                int y = (buf[off + 26] as int) | ((buf[off + 27] as int) << 8);
+        while off + 32 <= st.rxLen {
+            int evType = (st.rxBuf[off] as int) & 0x7F;
+            if evType == 2 || evType == 3 { // KeyPress / KeyRelease (evdev = X11 keycode - 8)
+                int kc = (st.rxBuf[off + 1] as int) - 8;
+                int mapped = wlMapEvdevKey(kc);
+                if mapped != KEY_NONE {
+                    if evType == 2 { eventQueuePush(&w.events, evKeyDown(mapped, 0)); }
+                    else { eventQueuePush(&w.events, evKeyUp(mapped, 0)); }
+                }
+            } else if evType == 6 { // MotionNotify (signed i16 coords)
+                int x = linReadI16Le(st.rxBuf, off + 24);
+                int y = linReadI16Le(st.rxBuf, off + 26);
                 eventQueuePush(&w.events, evPointerMove(x as float, y as float));
             } else if evType == 4 || evType == 5 { // ButtonPress / Release
-                int x = (buf[off + 24] as int) | ((buf[off + 25] as int) << 8);
-                int y = (buf[off + 26] as int) | ((buf[off + 27] as int) << 8);
-                if evType == 4 { eventQueuePush(&w.events, evPointerDown(x as float, y as float, BTN_LEFT)); }
-                else { eventQueuePush(&w.events, evPointerUp(x as float, y as float, BTN_LEFT)); }
+                int detail = st.rxBuf[off + 1] as int;
+                int x = linReadI16Le(st.rxBuf, off + 24);
+                int y = linReadI16Le(st.rxBuf, off + 26);
+                if evType == 4 && detail == 4 {
+                    eventQueuePush(&w.events, evPointerWheel(x as float, y as float, 0.0, 1.0));
+                } else if evType == 4 && detail == 5 {
+                    eventQueuePush(&w.events, evPointerWheel(x as float, y as float, 0.0, -1.0));
+                } else {
+                    int btn = if detail == 3 { BTN_RIGHT } else if detail == 2 { BTN_MIDDLE } else { BTN_LEFT };
+                    if evType == 4 { eventQueuePush(&w.events, evPointerDown(x as float, y as float, btn)); }
+                    else { eventQueuePush(&w.events, evPointerUp(x as float, y as float, btn)); }
+                }
+            } else if evType == 8 { // LeaveNotify
+                eventQueuePush(&w.events, evPointerLeave());
+            } else if evType == 9 { // FocusIn
+                eventQueuePush(&w.events, evFocusChanged(true));
+            } else if evType == 10 { // FocusOut
+                eventQueuePush(&w.events, evFocusChanged(false));
+            } else if evType == 12 { // Expose
+                eventQueuePush(&w.events, evResize(w.width, w.height, w.scale));
             } else if evType == 22 { // ConfigureNotify
-                int nw = (buf[off + 20] as int) | ((buf[off + 21] as int) << 8);
-                int nh = (buf[off + 22] as int) | ((buf[off + 23] as int) << 8);
+                int nw = zx_core::readU16Le(&st.rxBuf[off + 20]);
+                int nh = zx_core::readU16Le(&st.rxBuf[off + 22]);
                 if nw > 0 && nh > 0 && (nw != w.width || nh != w.height) {
                     w.width = nw;
                     w.height = nh;
                     eventQueuePush(&w.events, evResize(nw, nh, w.scale));
                 }
+            } else if evType == 33 { // ClientMessage (WM_DELETE_WINDOW)
+                eventQueuePush(&w.events, evCloseRequested());
             }
             off += 32;
         }
     }
-    free(buf);
+    int rem = st.rxLen - off;
+    if rem > 0 && off > 0 {
+        copy_bytes(st.rxBuf, &st.rxBuf[off], rem);
+    }
+    st.rxLen = rem;
 }
 
 fn linPresent(*PlatformWindow w, *Surface s) => void {
     *LinuxState st = w.nativeState as *LinuxState;
     if st == null || s == null || s.pixels == null || s.width <= 0 || s.height <= 0 { return; }
     if st.mode == BACKEND_WAYLAND {
-        if st.wlBuffer == 0 || s.width != st.curW || s.height != st.curH {
-            if !wlCreateShmBuffer(st, s.width, s.height) { return; }
+        // Wayland xdg-shell requires waiting for the initial xdg_surface.configure before attaching shm buffers.
+        if !st.configured { return; }
+        if st.wlBuf0 == 0 || s.width != st.curW || s.height != st.curH {
+            if !wlCreateShmBuffers(st, s.width, s.height) { return; }
         }
-        int bytes = s.width * s.height * 4;
-        if st.shmMap != null && bytes <= st.shmSize {
-            copy_bytes(st.shmMap, s.pixels as *u8, bytes);
+        int frameBytes = s.width * s.height * 4;
+        if st.shmMap != null && frameBytes * 2 <= st.shmSize {
+            int bufId = 0;
+            int offset = 0;
+            if !st.bufBusy0 {
+                bufId = st.wlBuf0;
+                offset = 0;
+                st.bufBusy0 = true;
+            } else if !st.bufBusy1 {
+                bufId = st.wlBuf1;
+                offset = frameBytes;
+                st.bufBusy1 = true;
+            } else {
+                return; // Both buffers currently owned by compositor.
+            }
+            copy_bytes(&st.shmMap[offset], s.pixels as *u8, frameBytes);
             *u8 att = allocZeroed<u8>(12);
-            linWriteU32(att, 0, st.wlBuffer);
-            wlSendMsg(st.sockFd, st.wlSurface, 1, att, 12); // attach
-            free(att);
             *u8 dmg = allocZeroed<u8>(16);
-            linWriteU32(dmg, 8, s.width);
-            linWriteU32(dmg, 12, s.height);
-            wlSendMsg(st.sockFd, st.wlSurface, 9, dmg, 16); // damage_buffer
-            free(dmg);
-            wlSendMsg(st.sockFd, st.wlSurface, 6, null, 0); // commit
+            if att != null && dmg != null {
+                zx_core::writeU32Le(&att[0], bufId);
+                wlSendMsg(st.sockFd, st.wlSurface, 1, att, 12); // attach
+                zx_core::writeU32Le(&dmg[8], s.width);
+                zx_core::writeU32Le(&dmg[12], s.height);
+                wlSendMsg(st.sockFd, st.wlSurface, 9, dmg, 16); // damage_buffer
+                wlSendMsg(st.sockFd, st.wlSurface, 6, null, 0); // commit
+            }
+            if att != null { free(att); }
+            if dmg != null { free(dmg); }
         }
     } else if st.mode == BACKEND_X11 {
-        // Chunked X11 PutImage (opcode 72, ZPixmap=2) keeping each request well below 64 KiB.
-        int maxRows = 65536 / (s.width * 4);
+        int rowBytes = s.width * 4;
+        if rowBytes <= 0 { return; }
+        int maxRows = LIN_X11_MAX_PUT_BYTES / rowBytes;
         if maxRows < 1 { maxRows = 1; }
         int y = 0;
         while y < s.height {
             int rows = if y + maxRows <= s.height { maxRows } else { s.height - y };
-            int dataBytes = rows * s.width * 4;
+            int dataBytes = rows * rowBytes;
             int totalBytes = 24 + dataBytes;
             *u8 req = allocZeroed<u8>(totalBytes);
+            if req == null { return; }
             req[0] = 72; // PutImage
             req[1] = 2;  // ZPixmap
-            linWriteU16(req, 2, totalBytes / 4);
-            linWriteU32(req, 4, st.xWin);
-            linWriteU32(req, 8, st.xGc);
-            linWriteU16(req, 12, s.width);
-            linWriteU16(req, 14, rows);
-            linWriteU16(req, 16, 0);
-            linWriteU16(req, 18, y);
-            req[20] = 0; // left-pad
+            zx_core::writeU16Le(&req[2], totalBytes / 4);
+            zx_core::writeU32Le(&req[4], st.xWin);
+            zx_core::writeU32Le(&req[8], st.xGc);
+            zx_core::writeU16Le(&req[12], s.width);
+            zx_core::writeU16Le(&req[14], rows);
+            zx_core::writeU16Le(&req[16], 0);
+            zx_core::writeU16Le(&req[18], y);
+            req[20] = 0;
             req[21] = st.xRootDepth as u8;
             copy_bytes(&req[24], (&s.pixels[y * s.width]) as *u8, dataBytes);
             linSendAll(st.sockFd, req, totalBytes);
@@ -429,14 +559,34 @@ fn linPresent(*PlatformWindow w, *Surface s) => void {
 
 fn linSetTitle(*PlatformWindow w, str title) => void {
     *LinuxState st = w.nativeState as *LinuxState;
-    if st == null || st.mode != BACKEND_WAYLAND || st.xdgToplevel == 0 { return; }
-    int slen = title.len + 1;
-    int padded = wlPad4(slen);
-    *u8 pay = allocZeroed<u8>(4 + padded);
-    linWriteU32(pay, 0, slen);
-    copy_bytes(&pay[4], title.ptr, title.len);
-    wlSendMsg(st.sockFd, st.xdgToplevel, 2, pay, 4 + padded); // set_title
-    free(pay);
+    if st == null { return; }
+    if st.mode == BACKEND_WAYLAND && st.xdgToplevel != 0 {
+        int slen = title.len + 1;
+        int padded = wlPad4(slen);
+        *u8 pay = allocZeroed<u8>(4 + padded);
+        if pay == null { return; }
+        zx_core::writeU32Le(&pay[0], slen);
+        if title.len > 0 { copy_bytes(&pay[4], title.ptr, title.len); }
+        wlSendMsg(st.sockFd, st.xdgToplevel, 2, pay, 4 + padded); // set_title
+        free(pay);
+    } else if st.mode == BACKEND_X11 && st.xWin != 0 {
+        // ChangeProperty(mode=Replace, window, property=WM_NAME(39), type=STRING(31), format=8)
+        int padded = wlPad4(title.len);
+        int total = 24 + padded;
+        *u8 req = allocZeroed<u8>(total);
+        if req == null { return; }
+        req[0] = 18; // ChangeProperty
+        req[1] = 0;  // PropModeReplace
+        zx_core::writeU16Le(&req[2], total / 4);
+        zx_core::writeU32Le(&req[4], st.xWin);
+        zx_core::writeU32Le(&req[8], 39);  // XA_WM_NAME
+        zx_core::writeU32Le(&req[12], 31); // XA_STRING
+        req[16] = 8;
+        zx_core::writeU32Le(&req[20], title.len);
+        if title.len > 0 { copy_bytes(&req[24], title.ptr, title.len); }
+        linSendAll(st.sockFd, req, total);
+        free(req);
+    }
 }
 
 fn linClose(*PlatformWindow w) => void {
@@ -447,6 +597,7 @@ fn linClose(*PlatformWindow w) => void {
     }
     if st.shmFd >= 0 { linux_syscall6(LIN_SYS_CLOSE, st.shmFd, 0, 0, 0, 0, 0); }
     if st.sockFd >= 0 { linux_syscall6(LIN_SYS_CLOSE, st.sockFd, 0, 0, 0, 0, 0); }
+    if st.rxBuf != null { free(st.rxBuf); st.rxBuf = null; }
     free(st as *u8);
     w.nativeState = null;
 }
@@ -454,6 +605,7 @@ fn linClose(*PlatformWindow w) => void {
 fn linJoinPath(str a, str b) => str {
     if a.len == 0 { return b; }
     *u8 buf = allocZeroed<u8>(a.len + b.len + 2);
+    if buf == null { return ""; }
     copy_bytes(buf, a.ptr, a.len);
     int w = a.len;
     if a[a.len - 1] != 47 {
@@ -472,6 +624,9 @@ fn linOpenWayland(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
         return Result::Err(UiError::PlatformUnavailable("WAYLAND_DISPLAY or XDG_RUNTIME_DIR not set"));
     }
     str sockPath = linJoinPath(xdgDir, disp);
+    if sockPath.len == 0 {
+        return Result::Err(UiError::OutOfMemory);
+    }
     int fd = linConnectUnix(sockPath);
     str_free(sockPath);
     if fd < 0 {
@@ -479,12 +634,21 @@ fn linOpenWayland(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     }
 
     *LinuxState st = allocZeroed<LinuxState>(1);
+    *u8 rx = alloc(LIN_RX_CAP);
+    *PlatformWindow win = allocZeroed<PlatformWindow>(1);
+    if st == null || rx == null || win == null {
+        if st != null { free(st as *u8); }
+        if rx != null { free(rx); }
+        if win != null { free(win as *u8); }
+        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        return Result::Err(UiError::OutOfMemory);
+    }
     st.mode = BACKEND_WAYLAND;
     st.sockFd = fd;
     st.shmFd = -1;
     st.nextId = 2;
+    st.rxBuf = rx;
 
-    *PlatformWindow win = allocZeroed<PlatformWindow>(1);
     *win = PlatformWindow {
         kind: BACKEND_WAYLAND,
         width: cfg.width,
@@ -503,9 +667,11 @@ fn linOpenWayland(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
 
     st.wlRegistry = wlAllocId(st);
     *u8 regPay = allocZeroed<u8>(4);
-    linWriteU32(regPay, 0, st.wlRegistry);
-    wlSendMsg(fd, 1, 1, regPay, 4); // wl_display.get_registry
-    free(regPay);
+    if regPay != null {
+        zx_core::writeU32Le(&regPay[0], st.wlRegistry);
+        wlSendMsg(fd, 1, 1, regPay, 4); // wl_display.get_registry
+        free(regPay);
+    }
 
     int rounds = 0;
     while rounds < 8 && (st.wlCompositor == 0 || st.wlShm == 0 || st.xdgWmBase == 0) {
@@ -520,30 +686,36 @@ fn linOpenWayland(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
 
     st.wlSurface = wlAllocId(st);
     *u8 sfPay = allocZeroed<u8>(4);
-    linWriteU32(sfPay, 0, st.wlSurface);
-    wlSendMsg(fd, st.wlCompositor, 0, sfPay, 4); // create_surface
-    free(sfPay);
+    if sfPay != null {
+        zx_core::writeU32Le(&sfPay[0], st.wlSurface);
+        wlSendMsg(fd, st.wlCompositor, 0, sfPay, 4);
+        free(sfPay);
+    }
 
     st.xdgSurface = wlAllocId(st);
     *u8 xsPay = allocZeroed<u8>(8);
-    linWriteU32(xsPay, 0, st.xdgSurface);
-    linWriteU32(xsPay, 4, st.wlSurface);
-    wlSendMsg(fd, st.xdgWmBase, 2, xsPay, 8); // get_xdg_surface
-    free(xsPay);
+    if xsPay != null {
+        zx_core::writeU32Le(&xsPay[0], st.xdgSurface);
+        zx_core::writeU32Le(&xsPay[4], st.wlSurface);
+        wlSendMsg(fd, st.xdgWmBase, 2, xsPay, 8);
+        free(xsPay);
+    }
 
     st.xdgToplevel = wlAllocId(st);
     *u8 xtPay = allocZeroed<u8>(4);
-    linWriteU32(xtPay, 0, st.xdgToplevel);
-    wlSendMsg(fd, st.xdgSurface, 1, xtPay, 4); // get_toplevel
-    free(xtPay);
+    if xtPay != null {
+        zx_core::writeU32Le(&xtPay[0], st.xdgToplevel);
+        wlSendMsg(fd, st.xdgSurface, 1, xtPay, 4);
+        free(xtPay);
+    }
 
     linSetTitle(win, cfg.title);
-    wlSendMsg(fd, st.wlSurface, 6, null, 0); // initial empty commit to trigger configure
-    wlCreateShmBuffer(st, cfg.width, cfg.height);
+    wlSendMsg(fd, st.wlSurface, 6, null, 0); // initial empty commit to trigger xdg_surface.configure
     return Result::Ok(win);
 }
 
 fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
+    // Note: `std/os::env_get` returns a borrowed process-lifetime string; never call `str_free`.
     str disp = env_get("DISPLAY");
     if disp.len < 2 || disp[0] != 58 {
         return Result::Err(UiError::PlatformUnavailable("DISPLAY not set for X11 fallback"));
@@ -553,6 +725,7 @@ fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     while dot < num.len && num[dot] != 46 { dot += 1; }
     str dnum = str_from_parts(num.ptr, dot);
     *u8 spBuf = allocZeroed<u8>(32 + dnum.len);
+    if spBuf == null { return Result::Err(UiError::OutOfMemory); }
     str prefix = "/tmp/.X11-unix/X";
     copy_bytes(spBuf, prefix.ptr, prefix.len);
     copy_bytes(&spBuf[prefix.len], dnum.ptr, dnum.len);
@@ -564,36 +737,58 @@ fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     }
 
     *u8 hello = allocZeroed<u8>(12);
-    hello[0] = 108; // 'l' little-endian
-    linWriteU16(hello, 2, 11); // protocol major 11
-    linWriteU16(hello, 4, 0);  // protocol minor 0
-    linSendAll(fd, hello, 12);
-    free(hello);
-
     *u8 hdr = allocZeroed<u8>(8);
-    int hn = linux_syscall6(LIN_SYS_READ, fd, hdr as int, 8, 0, 0, 0);
-    if hn < 8 || hdr[0] != 1 {
+    if hello == null || hdr == null {
+        if hello != null { free(hello); }
+        if hdr != null { free(hdr); }
+        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        return Result::Err(UiError::OutOfMemory);
+    }
+    hello[0] = 108; // 'l' little-endian
+    zx_core::writeU16Le(&hello[2], 11);
+    zx_core::writeU16Le(&hello[4], 0);
+    bool sentHello = linSendAll(fd, hello, 12);
+    free(hello);
+    if !sentHello || !linReadExact(fd, hdr, 8) || hdr[0] != 1 {
         free(hdr);
         linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
         return Result::Err(UiError::WindowCreateFailed("X11 connection setup rejected"));
     }
-    int bodyLen = ((hdr[6] as int) | ((hdr[7] as int) << 8)) * 4;
+    int bodyLen = zx_core::readU16Le(&hdr[6]) * 4;
     free(hdr);
+    if bodyLen < 32 || bodyLen > 1048576 {
+        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        return Result::Err(UiError::WindowCreateFailed("invalid X11 setup length"));
+    }
     *u8 setup = allocZeroed<u8>(bodyLen);
-    linux_syscall6(LIN_SYS_READ, fd, setup as int, bodyLen, 0, 0, 0);
-    int resBase = linReadU32(setup, 4);
-    int vendorLen = (setup[16] as int) | ((setup[17] as int) << 8);
+    if setup == null || !linReadExact(fd, setup, bodyLen) {
+        if setup != null { free(setup); }
+        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        return Result::Err(UiError::WindowCreateFailed("truncated X11 setup payload"));
+    }
+    int resBase = zx_core::readU32Le(&setup[4]);
+    int vendorLen = zx_core::readU16Le(&setup[16]);
     int numFormats = setup[21] as int;
     int off = 32 + wlPad4(vendorLen) + numFormats * 8;
-    int rootWin = if off + 24 <= bodyLen { linReadU32(setup, off) } else { 0 };
+    int rootWin = if off + 24 <= bodyLen { zx_core::readU32Le(&setup[off]) } else { 0 };
     int rootDepth = if off + 39 <= bodyLen { setup[off + 38] as int } else { 24 };
-    int rootVisual = if off + 36 <= bodyLen { linReadU32(setup, off + 32) } else { 0 };
+    int rootVisual = if off + 36 <= bodyLen { zx_core::readU32Le(&setup[off + 32]) } else { 0 };
     free(setup);
 
     *LinuxState st = allocZeroed<LinuxState>(1);
+    *u8 rx = alloc(LIN_RX_CAP);
+    *PlatformWindow win = allocZeroed<PlatformWindow>(1);
+    if st == null || rx == null || win == null {
+        if st != null { free(st as *u8); }
+        if rx != null { free(rx); }
+        if win != null { free(win as *u8); }
+        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        return Result::Err(UiError::OutOfMemory);
+    }
     st.mode = BACKEND_X11;
     st.sockFd = fd;
     st.shmFd = -1;
+    st.rxBuf = rx;
     st.xResBase = resBase;
     st.xRootWin = rootWin;
     st.xRootDepth = rootDepth;
@@ -601,40 +796,40 @@ fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     st.xWin = resBase + 1;
     st.xGc = resBase + 2;
 
-    // CreateWindow (opcode 1, 36 bytes incl. EventMask attribute)
     *u8 cw = allocZeroed<u8>(36);
-    cw[0] = 1;
-    cw[1] = rootDepth as u8;
-    linWriteU16(cw, 2, 9);
-    linWriteU32(cw, 4, st.xWin);
-    linWriteU32(cw, 8, rootWin);
-    linWriteU16(cw, 16, cfg.width);
-    linWriteU16(cw, 18, cfg.height);
-    linWriteU16(cw, 22, 1); // InputOutput
-    linWriteU32(cw, 24, rootVisual);
-    linWriteU32(cw, 28, 0x00000800); // CWEventMask
-    linWriteU32(cw, 32, 0x0002804D); // Exposure | StructureNotify | PointerMotion | ButtonPress/Release | KeyPress/Release
-    linSendAll(fd, cw, 36);
-    free(cw);
-
-    // CreateGC (opcode 55, 16 bytes)
+    if cw != null {
+        cw[0] = 1;
+        cw[1] = rootDepth as u8;
+        zx_core::writeU16Le(&cw[2], 9);
+        zx_core::writeU32Le(&cw[4], st.xWin);
+        zx_core::writeU32Le(&cw[8], rootWin);
+        zx_core::writeU16Le(&cw[16], cfg.width);
+        zx_core::writeU16Le(&cw[18], cfg.height);
+        zx_core::writeU16Le(&cw[22], 1);
+        zx_core::writeU32Le(&cw[24], rootVisual);
+        zx_core::writeU32Le(&cw[28], 0x00000800); // CWEventMask
+        zx_core::writeU32Le(&cw[32], 0x0022806F); // KeyPress/Rel|BtnPress/Rel|Leave|Motion|Expose|FocusChange|StructureNotify
+        linSendAll(fd, cw, 36);
+        free(cw);
+    }
     *u8 gc = allocZeroed<u8>(16);
-    gc[0] = 55;
-    linWriteU16(gc, 2, 4);
-    linWriteU32(gc, 4, st.xGc);
-    linWriteU32(gc, 8, st.xWin);
-    linSendAll(fd, gc, 16);
-    free(gc);
-
-    // MapWindow (opcode 8, 8 bytes)
+    if gc != null {
+        gc[0] = 55;
+        zx_core::writeU16Le(&gc[2], 4);
+        zx_core::writeU32Le(&gc[4], st.xGc);
+        zx_core::writeU32Le(&gc[8], st.xWin);
+        linSendAll(fd, gc, 16);
+        free(gc);
+    }
     *u8 mw = allocZeroed<u8>(8);
-    mw[0] = 8;
-    linWriteU16(mw, 2, 2);
-    linWriteU32(mw, 4, st.xWin);
-    linSendAll(fd, mw, 8);
-    free(mw);
+    if mw != null {
+        mw[0] = 8;
+        zx_core::writeU16Le(&mw[2], 2);
+        zx_core::writeU32Le(&mw[4], st.xWin);
+        linSendAll(fd, mw, 8);
+        free(mw);
+    }
 
-    *PlatformWindow win = allocZeroed<PlatformWindow>(1);
     *win = PlatformWindow {
         kind: BACKEND_X11,
         width: cfg.width,
@@ -650,6 +845,7 @@ fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
         setImeRectFn: null,
     };
     st.owner = win;
+    linSetTitle(win, cfg.title);
     return Result::Ok(win);
 }
 

@@ -62,18 +62,16 @@ function Parse-Manifest {
         Name = ""
         Version = ""
         Kind = ""
+        Dependencies = @()
     }
-    $inSection = $false
+    $section = ""
     foreach ($rawLine in [System.IO.File]::ReadAllLines($ManifestPath)) {
         $line = $rawLine.Trim()
         if ($line.Length -eq 0 -or $line.StartsWith("#") -or $line.StartsWith("//")) {
             continue
         }
-        if ($line.StartsWith("[")) {
-            $inSection = $true
-            continue
-        }
-        if ($inSection) {
+        if ($line.StartsWith("[") -and $line.EndsWith("]")) {
+            $section = $line.Substring(1, $line.Length - 2).Trim()
             continue
         }
         $eq = $line.IndexOf("=")
@@ -82,6 +80,13 @@ function Parse-Manifest {
         }
         $k = $line.Substring(0, $eq).Trim()
         $v = $line.Substring($eq + 1).Trim().Trim('"')
+        if ($section -eq "dependencies") {
+            $meta.Dependencies += $k
+            continue
+        }
+        if ($section.Length -gt 0) {
+            continue
+        }
         switch ($k) {
             "name" { $meta.Name = $v }
             "version" { $meta.Version = $v }
@@ -89,6 +94,36 @@ function Parse-Manifest {
         }
     }
     return $meta
+}
+
+function Get-TransitiveDeps {
+    param(
+        [string]$RootName,
+        [hashtable]$AllMeta
+    )
+    $visited = @{}
+    $order = New-Object System.Collections.Generic.List[string]
+    function Visit-Dep([string]$Name) {
+        if ($visited.ContainsKey($Name)) {
+            if ($visited[$Name] -eq 1) {
+                throw "Dependency cycle detected involving '$Name'"
+            }
+            return
+        }
+        $visited[$Name] = 1
+        foreach ($dep in $AllMeta[$Name].Dependencies) {
+            if (-not $AllMeta.ContainsKey($dep)) {
+                throw "Unknown dependency '$dep' referenced by '$Name'"
+            }
+            Visit-Dep $dep
+        }
+        $visited[$Name] = 2
+        if ($Name -ne $RootName) {
+            $order.Add($Name)
+        }
+    }
+    Visit-Dep $RootName
+    return $order
 }
 
 function Test-CrossPlatformZp {
@@ -272,6 +307,15 @@ if ($pkgDirs.Count -eq 0) {
     throw "No zx-* package directories found under $PackagesRoot."
 }
 
+$allMeta = @{}
+foreach ($candDir in (Get-ChildItem -Path $PackagesRoot -Directory | Where-Object { $_.Name.StartsWith("zx-") } | Sort-Object Name)) {
+    $cmf = Join-Path $candDir.FullName "manifest.zm"
+    if (Test-Path $cmf -PathType Leaf) {
+        $cm = Parse-Manifest -ManifestPath $cmf
+        $allMeta[$cm.Name] = $cm
+    }
+}
+
 $WorkDir = Join-Path $RepoRoot ".work/verify-$PID"
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
@@ -312,9 +356,21 @@ try {
         }
         Write-Host "[ok] Deterministic rebuild verified for $($meta.Name)"
 
-        # 2. Offline zxpkg import / verify / list in isolated consumer workspace.
+        # 2. Offline zxpkg import / verify / list in isolated consumer workspace (import transitive deps first).
         $consumer = Join-Path $WorkDir "consumer-$($meta.Name)"
         New-Item -ItemType Directory -Force -Path $consumer | Out-Null
+
+        foreach ($depName in (Get-TransitiveDeps -RootName $meta.Name -AllMeta $allMeta)) {
+            $depMeta = $allMeta[$depName]
+            $depZpName = "$($depMeta.Name)-$($depMeta.Version).zp"
+            $depZpPath = Join-Path $OutDir $depZpName
+            if (-not (Test-Path $depZpPath -PathType Leaf)) {
+                throw "Built dependency not found: $depZpPath (required by $($meta.Name))"
+            }
+            $depSha = (Get-FileHash -Path $depZpPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            & $ZxPkg import $depZpPath --dir $consumer --sha256 $depSha
+            if ($LASTEXITCODE -ne 0) { throw "zxpkg import failed for dependency $depName of $($meta.Name)" }
+        }
 
         & $ZxPkg import $zpPath --dir $consumer --sha256 $actualSha
         if ($LASTEXITCODE -ne 0) { throw "zxpkg import failed for $($meta.Name)" }

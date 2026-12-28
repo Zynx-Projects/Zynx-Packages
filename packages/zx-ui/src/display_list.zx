@@ -207,8 +207,9 @@ pub fn dlFillCircle(*DisplayList dl, float cx, float cy, float radius, Color col
 }
 
 pub fn dlDrawLine(*DisplayList dl, float x0, float y0, float x1, float y1, Color color, float thickness) => void {
+    // Store raw endpoints without clamping negative coordinates via rectNew.
     dlPushCmd(dl, DrawCmd {
-        kind: CMD_DRAW_LINE, rect: rectNew(x0, y0, x1, y1), color: color, color2: rgba(0, 0, 0, 0),
+        kind: CMD_DRAW_LINE, rect: Rect { x: x0, y: y0, w: x1, h: y1 }, color: color, color2: rgba(0, 0, 0, 0),
         radius: 0.0, thickness: thickness, p0: x0, p1: y0,
         textOff: 0, textLen: 0, imagePixels: null, imageW: 0, imageH: 0,
     });
@@ -284,6 +285,22 @@ pub fn displayListHash(*DisplayList dl) => u64 {
         h = uiHashFloat(h, c.thickness);
         h = uiHashFloat(h, c.p0);
         h = uiHashFloat(h, c.p1);
+        if c.kind == CMD_DRAW_IMAGE {
+            h = uiHashInt(h, c.imageW);
+            h = uiHashInt(h, c.imageH);
+            if c.imagePixels != null && c.imageW > 0 && c.imageH > 0 {
+                int total = c.imageW * c.imageH;
+                int pi = 0;
+                while pi < total {
+                    int px = c.imagePixels[pi] as int;
+                    h = uiHashByte(h, (px & 255) as u8);
+                    h = uiHashByte(h, ((px >> 8) & 255) as u8);
+                    h = uiHashByte(h, ((px >> 16) & 255) as u8);
+                    h = uiHashByte(h, ((px >> 24) & 255) as u8);
+                    pi += 1;
+                }
+            }
+        }
         if c.textLen > 0 {
             h = uiHashStr(h, dlGetText(dl, c.textOff, c.textLen));
         }

@@ -201,7 +201,7 @@ fn testRetainedEventsAndRender() => bool {
     u64 dlH1 = displayListHash(&ctx.dl);
     u64 sfH1 = surfaceHash(&surf);
 
-    // Corner pixel should match theme background (0xFF11151C)
+    // Corner pixel should match themeDark background (0xFF202020)
     u32 bgPx = surfaceGetPixel(&surf, 2, 2);
     if bgPx != colorPackPremul(ctx.theme.bg) {
         printf("FAIL bg pixel\n");
@@ -346,6 +346,148 @@ fn testNativeBevelAndPress() => bool {
     return true;
 }
 
+fn testExtendedUiFeatures() => bool {
+    // 1. Strict UTF-8 (overlong, surrogate, >0x10FFFF, valid 4-byte emoji U+1F600)
+    *u8 ubuf = alloc(8);
+    int n4 = uiEncodeUtf8(0x1F600, ubuf);
+    int cp = 0; int nxt = 0;
+    cp, nxt = uiDecodeUtf8(str_from_parts(ubuf, n4), 0);
+    if n4 != 4 || cp != 0x1F600 || nxt != 4 { free(ubuf); printf("FAIL utf8 4-byte\n"); return false; }
+    // Overlong 2-byte C0 AF
+    ubuf[0] = 0xC0; ubuf[1] = 0xAF;
+    cp, nxt = uiDecodeUtf8(str_from_parts(ubuf, 2), 0);
+    if cp != 0xFFFD || nxt != 1 { free(ubuf); printf("FAIL utf8 overlong\n"); return false; }
+    // Surrogate ED A0 80 (U+D800)
+    ubuf[0] = 0xED; ubuf[1] = 0xA0; ubuf[2] = 0x80;
+    cp, nxt = uiDecodeUtf8(str_from_parts(ubuf, 3), 0);
+    if cp != 0xFFFD || nxt != 1 { free(ubuf); printf("FAIL utf8 surrogate\n"); return false; }
+    free(ubuf);
+
+    // 2. uiFormatInt edge cases (0, negative, INT64_MIN)
+    str s0 = uiFormatInt(0);
+    str sn = uiFormatInt(-42);
+    str sm = uiFormatInt(1 << 63);
+    bool fmtOk = s0 == "0" && sn == "-42" && sm == "-9223372036854775808";
+    if s0.len > 0 { str_free(s0); }
+    if sn.len > 0 { str_free(sn); }
+    if sm.len > 0 { str_free(sm); }
+    if !fmtOk { printf("FAIL uiFormatInt\n"); return false; }
+
+    // 3. UiEventQueue ring-buffer wraparound (push/pop > 200 items)
+    UiEventQueue q = eventQueueNew();
+    int qi = 0;
+    while qi < 200 {
+        eventQueuePush(&q, evTextInput(qi));
+        if qi % 2 == 1 {
+            bool h = false; UiEvent ev = evTick(0);
+            h, ev = eventQueuePop(&q);
+            if !h || ev.a != (qi / 2) { eventQueueFree(&q); printf("FAIL eventQueue order\n"); return false; }
+        }
+        qi += 1;
+    }
+    int expected = 100;
+    while q.len > 0 {
+        bool h = false; UiEvent ev = evTick(0);
+        h, ev = eventQueuePop(&q);
+        if !h || ev.a != expected { eventQueueFree(&q); printf("FAIL eventQueue drain\n"); return false; }
+        expected += 1;
+    }
+    eventQueueFree(&q);
+
+    // 4. Paired clip & opacity overflow push/pop preserves parent clip
+    DisplayList dl = displayListNew();
+    Surface s = surfaceNew(80, 80);
+    dlPushClip(&dl, rectNew(0.0, 0.0, 30.0, 30.0));
+    int pi = 0;
+    while pi < 40 { dlPushClip(&dl, rectNew(0.0, 0.0, 30.0, 30.0)); pi += 1; }
+    pi = 0;
+    while pi < 40 { dlPopClip(&dl); pi += 1; }
+    dlFillRect(&dl, rectNew(50.0, 50.0, 10.0, 10.0), rgb(255, 0, 0)); // must stay clipped by outer 30x30
+    // Round rect, circle, shadow, negative-endpoint line smoke + premultiplied image blend
+    dlDrawLine(&dl, -5.0, -5.0, 20.0, 20.0, rgb(0, 255, 0), 2.0);
+    dlShadowRoundRect(&dl, rectNew(4.0, 4.0, 16.0, 16.0), 4.0, 2.0, rgba(0, 0, 0, 80));
+    dlFillRoundRect(&dl, rectNew(4.0, 4.0, 16.0, 16.0), 4.0, rgb(10, 20, 30));
+    dlFillCircle(&dl, 12.0, 12.0, 6.0, rgb(200, 100, 50));
+    rasterizeDisplayList(&s, &dl, 1.0);
+    if surfaceGetPixel(&s, 55, 55) != (0 as u32) {
+        surfaceFree(&s); displayListFree(&dl); printf("FAIL clip overflow pop\n"); return false;
+    }
+    // Premultiplied image draw (50% opaque red premul = 0x80800000 over black -> red ~128, NOT 64!)
+    DisplayList imgDl1 = displayListNew();
+    DisplayList imgDl2 = displayListNew();
+    *u32 px1 = allocZeroed<u32>(4);
+    *u32 px2 = allocZeroed<u32>(4);
+    int ii = 0;
+    while ii < 4 { px1[ii] = 0x80800000 as u32; px2[ii] = 0x80400000 as u32; ii += 1; }
+    dlDrawImage(&imgDl1, rectNew(0.0, 0.0, 2.0, 2.0), px1, 2, 2);
+    dlDrawImage(&imgDl2, rectNew(0.0, 0.0, 2.0, 2.0), px2, 2, 2);
+    if displayListHash(&imgDl1) == displayListHash(&imgDl2) {
+        free(px1 as *u8); free(px2 as *u8); displayListFree(&imgDl1); displayListFree(&imgDl2);
+        surfaceFree(&s); displayListFree(&dl); printf("FAIL displayListHash CMD_DRAW_IMAGE\n"); return false;
+    }
+    Surface imgS = surfaceNew(4, 4);
+    rasterizeDisplayList(&imgS, &imgDl1, 1.0);
+    int imgR = ((surfaceGetPixel(&imgS, 0, 0) as int) >> 16) & 255;
+    free(px1 as *u8); free(px2 as *u8); displayListFree(&imgDl1); displayListFree(&imgDl2); surfaceFree(&imgS);
+    if imgR < 120 || imgR > 136 {
+        surfaceFree(&s); displayListFree(&dl); printf("FAIL premul image blend r={}\n", imgR); return false;
+    }
+    // dlDrawLine negative coords preserved (not clamped to 0)
+    DisplayList lnDl = displayListNew();
+    dlDrawLine(&lnDl, -10.0, -20.0, -3.0, -4.0, rgb(255, 255, 255), 1.0);
+    bool lineOk = lnDl.cmds[0].rect.w == -3.0 && lnDl.cmds[0].rect.h == -4.0;
+    displayListFree(&lnDl);
+    surfaceFree(&s); displayListFree(&dl);
+    if !lineOk { printf("FAIL dlDrawLine negative coords\n"); return false; }
+
+    // 5. Disabled widget ignores keyboard & TextInput preedit copies/renders safely + reuse after free
+    UiContext ctx = uiContextNew(240.0, 180.0, themeLight());
+    uiBeginTree(&ctx);
+    int bId = uiButton(&ctx, 701, "No", false);
+    uiNodeSetDisabled(&ctx, bId, true);
+    int inpId = uiTextInput(&ctx, 702, "hint", 160.0);
+    uiLayout(&ctx);
+    ctx.focusedKey = 701;
+    uiDispatchEvent(&ctx, evKeyDown(KEY_ENTER, 0));
+    bool gotAct = false; UiAction act = UiAction { kind: 0, key: 0, boolVal: false, floatVal: 0.0 };
+    gotAct, act = uiPollAction(&ctx);
+    if gotAct { uiContextFree(&ctx); printf("FAIL disabled key emitted action\n"); return false; }
+    ctx.focusedKey = 702;
+    uiDispatchEvent(&ctx, evImePreedit("ni", 2));
+    uiRenderToDisplayList(&ctx);
+    uiContextFree(&ctx);
+    // Reuse after uiContextFree must not crash or observe stale cap
+    uiBeginTree(&ctx);
+    uiButton(&ctx, 703, "After", false);
+    uiRenderToDisplayList(&ctx);
+    uiContextFree(&ctx);
+
+    // 6. ImContext ID stack + "##" disambiguation
+    ImContext im = imContextNew(240.0, 120.0, themeLight());
+    defer imContextFree(&im);
+    imBegin(&im, 8.0, 8.0, 200.0);
+    imPushId(&im, 1);
+    imButton(&im, "Same##a", false);
+    imPopId(&im);
+    imPushId(&im, 2);
+    imButton(&im, "Same##b", false);
+    imPopId(&im);
+    imEnd(&im);
+    if uiDisplayLabel("Same##a") != "Same" || uiWidgetIdWithScope(1, "Same") == uiWidgetIdWithScope(2, "Same") {
+        printf("FAIL ImContext ID stack/##\n");
+        return false;
+    }
+
+    // 7. Headless UiApp smoke check
+    WindowConfig cfg = makeWindowConfig("Test", 120, 80);
+    UiApp app = UiApp(cfg, false, true);
+    if !app.isRunning() || app.surface.width != 120 || app.surface.height != 80 {
+        printf("FAIL UiApp headless\n");
+        return false;
+    }
+    return true;
+}
+
 fn main() => int {
     if !testGeometryAndColor() { return 1; }
     if !testFlexLayout() { return 2; }
@@ -353,6 +495,7 @@ fn main() => int {
     if !testImmediateMode() { return 4; }
     if !testSafetyEdges() { return 5; }
     if !testNativeBevelAndPress() { return 6; }
+    if !testExtendedUiFeatures() { return 7; }
     printf("zx-ui: OK\n");
     return 0;
 }

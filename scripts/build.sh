@@ -66,6 +66,95 @@ WORK_DIR="$REPO_ROOT/.work/build-$$"
 mkdir -p "$WORK_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
+parse_manifest_field() {
+  local file="$1" field="$2"
+  python3 - "$file" "$field" <<'PY'
+import re, sys
+path, field = sys.argv[1], sys.argv[2]
+section = ""
+for raw in open(path, encoding="utf-8"):
+    line = raw.strip()
+    if not line or line.startswith("#") or line.startswith("//"):
+        continue
+    if line.startswith("[") and line.endswith("]"):
+        section = line[1:-1].strip()
+        continue
+    if "=" not in line:
+        continue
+    k, v = [p.strip() for p in line.split("=", 1)]
+    if field == "dependencies":
+        if section == "dependencies":
+            print(k)
+        continue
+    if section:
+        continue
+    if k == field:
+        if field == "exports":
+            for m in re.findall(r'"([^"]+)"', v):
+                print(m)
+        else:
+            print(v.strip('"'))
+        break
+PY
+}
+
+topo_sort_packages() {
+  python3 - "$PACKAGES_ROOT" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+pkgs = {}
+for d in sorted(p for p in root.iterdir() if p.is_dir() and p.name.startswith("zx-")):
+    mf = d / "manifest.zm"
+    if not mf.is_file():
+        raise SystemExit(f"Missing manifest.zm in {d}")
+    name = ""
+    deps = []
+    sec = ""
+    for raw in mf.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip()
+            continue
+        if "=" not in line:
+            continue
+        k, v = (p.strip() for p in line.split("=", 1))
+        if sec == "dependencies":
+            deps.append(k)
+        elif not sec and k == "name":
+            name = v.strip('"')
+    if name != d.name:
+        raise SystemExit(f"Manifest name {name!r} does not match directory {d.name!r}")
+    pkgs[name] = deps
+if not pkgs:
+    raise SystemExit(f"No zx-* package directories found under {root}")
+indeg = {n: 0 for n in pkgs}
+adj = {n: [] for n in pkgs}
+for n, deps in pkgs.items():
+    for dep in deps:
+        if dep not in pkgs:
+            raise SystemExit(f"Package {n!r} declares unknown dependency {dep!r}")
+        adj[dep].append(n)
+        indeg[n] += 1
+ready = sorted(n for n, d in indeg.items() if d == 0)
+out = []
+while ready:
+    cur = ready.pop(0)
+    out.append(cur)
+    for nxt in adj[cur]:
+        indeg[nxt] -= 1
+        if indeg[nxt] == 0:
+            ready.append(nxt)
+    ready.sort()
+if len(out) != len(pkgs):
+    stuck = ", ".join(sorted(n for n, d in indeg.items() if d > 0))
+    raise SystemExit(f"Dependency cycle detected among packages: {stuck}")
+for n in out:
+    print(n)
+PY
+}
+
 PACKAGES_ROOT="$REPO_ROOT/packages"
 PKG_DIRS=()
 if [[ -n "$PKG_FILTER" ]]; then
@@ -79,9 +168,10 @@ if [[ -n "$PKG_FILTER" ]]; then
   fi
   PKG_DIRS=("$PACKAGES_ROOT/$PKG_FILTER")
 else
-  while IFS= read -r d; do
-    PKG_DIRS+=("$d")
-  done < <(find "$PACKAGES_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'zx-*' | sort)
+  while IFS= read -r pname; do
+    [[ -z "$pname" ]] && continue
+    PKG_DIRS+=("$PACKAGES_ROOT/$pname")
+  done < <(topo_sort_packages)
 fi
 
 if [[ ${#PKG_DIRS[@]} -eq 0 ]]; then
@@ -95,32 +185,6 @@ sha256_file() {
   else
     shasum -a 256 "$1" | awk '{print tolower($1)}'
   fi
-}
-
-parse_manifest_field() {
-  local file="$1" field="$2"
-  python3 - "$file" "$field" <<'PY'
-import re, sys
-path, field = sys.argv[1], sys.argv[2]
-in_sec = False
-for raw in open(path, encoding="utf-8"):
-    line = raw.strip()
-    if not line or line.startswith("#") or line.startswith("//"):
-        continue
-    if line.startswith("["):
-        in_sec = True
-        continue
-    if in_sec or "=" not in line:
-        continue
-    k, v = [p.strip() for p in line.split("=", 1)]
-    if k == field:
-        if field == "exports":
-            for m in re.findall(r'"([^"]+)"', v):
-                print(m)
-        else:
-            print(v.strip('"'))
-        break
-PY
 }
 
 for dir in "${PKG_DIRS[@]}"; do
@@ -149,6 +213,21 @@ for dir in "${PKG_DIRS[@]}"; do
   dep_lib_dir="$WORK_DIR/deps"
   rm -rf "$dep_lib_dir"
   mkdir -p "$dep_lib_dir"
+  while IFS= read -r dep_name; do
+    [[ -z "$dep_name" ]] && continue
+    dmf="$PACKAGES_ROOT/$dep_name/manifest.zm"
+    if [[ ! -f "$dmf" ]]; then
+      echo "Missing dependency manifest: $dmf (required by $name)" >&2
+      exit 1
+    fi
+    dver="$(parse_manifest_field "$dmf" version)"
+    dep_zp="$OUT_DIR/${dep_name}-${dver}.zp"
+    if [[ ! -f "$dep_zp" ]]; then
+      echo "Missing built dependency '$dep_name' ($dep_zp) required by '$name'. Build dependencies first or omit --package." >&2
+      exit 1
+    fi
+    cp -f "$dep_zp" "$dep_lib_dir/${dep_name}.zp"
+  done < <(parse_manifest_field "$mf" dependencies)
   for cand_dir in "$PACKAGES_ROOT"/zx-*; do
     [[ -d "$cand_dir" ]] || continue
     cmf="$cand_dir/manifest.zm"
@@ -156,7 +235,7 @@ for dir in "${PKG_DIRS[@]}"; do
     cname="$(parse_manifest_field "$cmf" name)"
     cver="$(parse_manifest_field "$cmf" version)"
     cand_zp="$OUT_DIR/${cname}-${cver}.zp"
-    if [[ "$cname" != "$name" && -f "$cand_zp" ]]; then
+    if [[ "$cname" != "$name" && -f "$cand_zp" && ! -f "$dep_lib_dir/${cname}.zp" ]]; then
       cp -f "$cand_zp" "$dep_lib_dir/${cname}.zp"
     fi
   done

@@ -2,6 +2,7 @@
 
 import "std/math";
 import "std/mem";
+import "zx-core" as zx_core;
 
 /// Error variants produced by `zx-ui` APIs.
 pub enum UiError {
@@ -382,9 +383,33 @@ pub fn uiWidgetId(str label) => int {
     return if v == 0 { 1 } else { v };
 }
 
-/// Encodes a Unicode scalar value (`0..0x10FFFF`) into UTF-8 bytes inside `outBuf` (len >= 4).
+/// Computes a scoped widget ID mixing `scope` and `label` (honoring `##` disambiguation).
+pub fn uiWidgetIdWithScope(int scope, str label) => int {
+    if scope == 0 {
+        return uiWidgetId(label);
+    }
+    u64 h = uiHashInt(uiHashInit(), scope);
+    h = uiHashStr(h, label);
+    int v = (h & (0x7FFFFFFFFFFFFFFF as u64)) as int;
+    return if v == 0 { 1 } else { v };
+}
+
+/// Returns the visible prefix of `label` before any `##` ID disambiguator.
+pub fn uiDisplayLabel(str label) => str {
+    int i = 0;
+    while i + 1 < label.len {
+        if label[i] == 35 && label[i + 1] == 35 {
+            if i == 0 { return ""; }
+            return str_from_parts(label.ptr, i);
+        }
+        i += 1;
+    }
+    return label;
+}
+
+/// Encodes a Unicode scalar value (`0..0x10FFFF`, excluding UTF-16 surrogates) into UTF-8.
 pub fn uiEncodeUtf8(int cp, *u8 outBuf) => int {
-    if cp < 0 { return 0; }
+    if outBuf == null || cp < 0 || (cp >= 0xD800 && cp <= 0xDFFF) { return 0; }
     if cp <= 0x7F {
         outBuf[0] = cp as u8;
         return 1;
@@ -410,76 +435,76 @@ pub fn uiEncodeUtf8(int cp, *u8 outBuf) => int {
     return 0;
 }
 
-/// Decodes one UTF-8 codepoint starting at `pos`; returns `(codepoint, nextPos)`.
+/// Strictly decodes one UTF-8 scalar value starting at `pos`; rejects overlong encodings,
+/// invalid continuation bytes, UTF-16 surrogates (`0xD800..0xDFFF`), and values `> 0x10FFFF`.
+/// Returns `(codepoint, nextPos)`, substituting `0xFFFD` and advancing 1 byte on invalid sequences.
 pub fn uiDecodeUtf8(str s, int pos) => (int, int) {
+    if pos < 0 { return (0xFFFD, 0); }
     if pos >= s.len { return (0, s.len); }
     int b0 = s[pos] as int;
     if (b0 & 0x80) == 0 {
         return (b0, pos + 1);
     }
-    if (b0 & 0xE0) == 0xC0 && pos + 1 < s.len {
-        int b1 = s[pos + 1] as int;
-        return (((b0 & 0x1F) << 6) | (b1 & 0x3F), pos + 2);
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if pos + 1 < s.len {
+            int b1 = s[pos + 1] as int;
+            if (b1 & 0xC0) == 0x80 {
+                return (((b0 & 0x1F) << 6) | (b1 & 0x3F), pos + 2);
+            }
+        }
+        return (0xFFFD, pos + 1);
     }
-    if (b0 & 0xF0) == 0xE0 && pos + 2 < s.len {
-        int b1 = s[pos + 1] as int;
-        int b2 = s[pos + 2] as int;
-        return (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), pos + 3);
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if pos + 2 < s.len {
+            int b1 = s[pos + 1] as int;
+            int b2 = s[pos + 2] as int;
+            bool contOk = (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80;
+            bool rangeOk = !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0);
+            if contOk && rangeOk {
+                return (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), pos + 3);
+            }
+        }
+        return (0xFFFD, pos + 1);
     }
-    if (b0 & 0xF8) == 0xF0 && pos + 3 < s.len {
-        int b1 = s[pos + 1] as int;
-        int b2 = s[pos + 2] as int;
-        int b3 = s[pos + 3] as int;
-        return (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), pos + 4);
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if pos + 3 < s.len {
+            int b1 = s[pos + 1] as int;
+            int b2 = s[pos + 2] as int;
+            int b3 = s[pos + 3] as int;
+            bool contOk = (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80;
+            bool rangeOk = !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 >= 0x90);
+            if contOk && rangeOk {
+                return (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), pos + 4);
+            }
+        }
+        return (0xFFFD, pos + 1);
     }
     return (0xFFFD, pos + 1);
 }
 
-/// Formats a signed integer into a newly allocated heap `str` (caller calls `str_free`).
+/// Formats a signed 64-bit integer into a newly allocated heap `str` (caller calls `str_free`).
+/// Delegates to `zx_core::formatIntOwned` (`INT64_MIN`-safe, no scratch heap allocation).
 pub fn uiFormatInt(int valIn) => str {
-    *u8 tmp = alloc(32);
-    if tmp == null { return ""; }
-    int n = 0;
-    bool neg = valIn < 0;
-    int v = valIn;
-    if v == 0 {
-        tmp[0] = 48;
-        n = 1;
-    } else {
-        while v != 0 {
-            int rem = v % 10;
-            if rem < 0 { rem = 0 - rem; }
-            tmp[n] = (48 + rem) as u8;
-            v = v / 10;
-            n += 1;
-        }
-    }
-    int total = if neg { n + 1 } else { n };
-    *u8 out = alloc(total + 1);
-    int w = 0;
-    if neg {
-        out[0] = 45;
-        w = 1;
-    }
-    int r = n - 1;
-    while r >= 0 {
-        out[w] = tmp[r];
-        w += 1;
-        r -= 1;
-    }
-    out[total] = 0;
-    free(tmp);
-    return str_from_parts(out, total);
+    return zx_core::formatIntOwned(valIn);
 }
 
 /// Formats `prefix + int` into a newly allocated heap `str` (caller calls `str_free`).
 pub fn uiFormatLabelInt(str prefix, int v) => str {
-    str num = uiFormatInt(v);
-    *u8 out = alloc(prefix.len + num.len + 1);
+    int dlen = zx_core::decimalLen(v);
+    if prefix.len > zx_core::MAX_I64 - 1 - dlen {
+        return "";
+    }
+    int total = prefix.len + dlen;
+    *u8 out = alloc(total + 1);
+    if out == null {
+        return "";
+    }
     if prefix.len > 0 { copy_bytes(out, prefix.ptr, prefix.len); }
-    if num.len > 0 { copy_bytes(&out[prefix.len], num.ptr, num.len); }
-    out[prefix.len + num.len] = 0;
-    int total = prefix.len + num.len;
-    str_free(num);
-    return str_from_parts(out, total);
+    int written = zx_core::formatIntInto(&out[prefix.len], dlen, v);
+    if written < 0 {
+        free(out);
+        return "";
+    }
+    out[prefix.len + written] = 0;
+    return str_from_parts(out, prefix.len + written);
 }

@@ -1,14 +1,20 @@
-//! Windows x64 Win32 native window backend (`user32.dll` + `gdi32.dll` + `kernel32.dll`).
+//! Windows x64 Win32 native window backend (`user32.dll` + `gdi32.dll` + `kernel32.dll` + `imm32.dll`).
 //! Dynamically loaded via `std/ffi` (no external C compiler or static CRT import additions).
-//! Uses `@export("c")` for `WNDPROC` and `ffi_call_abi` for 12-arg `CreateWindowExW` / `SetDIBitsToDevice`.
+//! Uses per-window `GWLP_USERDATA` context storage (multi-window safe), `@export("c")` `WNDPROC`,
+//! `TrackMouseEvent(TME_LEAVE)`, dirty-rect `SetDIBitsToDevice`, `WM_DPICHANGED` `RECT*` handling,
+//! `WM_CAPTURECHANGED`/`WM_CANCELMODE`, `WM_QUIT`, lone low-surrogate filtering, and persistent
+//! scratch buffers to avoid per-frame allocations.
 
 import "std/ffi";
 import "std/mem";
 import "std/os";
 import "std/result";
+import "zx-core" as zx_core;
 import "./core";
 import "./raster";
 import "./platform";
+
+val int GWLP_USERDATA = -21;
 
 struct Win32State {
     *u8 user32;
@@ -43,47 +49,37 @@ struct Win32State {
     *u8 fnGetDpiForWindow;
     *u8 fnSetProcessDpiAwarenessContext;
     *u8 fnInvalidateRect;
+    *u8 fnSetWindowLongPtrW;
+    *u8 fnGetWindowLongPtrW;
+    *u8 fnSetWindowPos;
+    *u8 fnTrackMouseEvent;
     *u8 fnImmGetContext;
     *u8 fnImmReleaseContext;
     *u8 fnImmSetCompositionWindow;
 
     int hwnd;
     int highSurrogate;
+    bool mouseTracking;
+    bool captured;
     *u32 lastPixels;
     int lastW;
     int lastH;
-    bool classRegistered;
     *PlatformWindow owner;
+
+    // Persistent scratch buffers (avoids alloc/free churn on every paint/poll/blit/wheel/IME).
+    *u8 msgBuf;
+    *u8 psBuf;
+    *u8 bmiBuf;
+    *int abiArgs;
+    *u8 ptBuf;
+    *u8 cfBuf;
+    *u8 tmeBuf;
 }
 
-// Active Win32 backend instance for the `@export("c")` WndProc trampoline (single window MVP).
-*Win32State g_win32_active = null;
-
-fn w32WriteU16(*u8 buf, int off, int v) => void {
-    buf[off] = (v & 255) as u8;
-    buf[off + 1] = ((v >> 8) & 255) as u8;
-}
-
-fn w32WriteU32(*u8 buf, int off, int v) => void {
-    buf[off] = (v & 255) as u8;
-    buf[off + 1] = ((v >> 8) & 255) as u8;
-    buf[off + 2] = ((v >> 16) & 255) as u8;
-    buf[off + 3] = ((v >> 24) & 255) as u8;
-}
-
-fn w32WriteI64(*u8 buf, int off, int v) => void {
-    int k = 0;
-    while k < 8 {
-        buf[off + k] = ((v >> (k * 8)) & 255) as u8;
-        k += 1;
-    }
-}
+bool g_w32_class_registered = false;
 
 fn w32ReadI32(*u8 buf, int off) => int {
-    int u = (buf[off] as int)
-          | ((buf[off + 1] as int) << 8)
-          | ((buf[off + 2] as int) << 16)
-          | ((buf[off + 3] as int) << 24);
+    int u = zx_core::readU32Le(&buf[off]);
     if (u & 0x80000000) != 0 {
         return u - 0x100000000;
     }
@@ -96,6 +92,28 @@ fn w32SignExt16(int v) => int {
         return u - 0x10000;
     }
     return u;
+}
+
+fn w32AllocScratch(*Win32State st) => bool {
+    st.msgBuf = allocZeroed<u8>(48);
+    st.psBuf = allocZeroed<u8>(80);
+    st.bmiBuf = allocZeroed<u8>(40);
+    st.abiArgs = allocArray<int>(12);
+    st.ptBuf = allocZeroed<u8>(8);
+    st.cfBuf = allocZeroed<u8>(32);
+    st.tmeBuf = allocZeroed<u8>(24);
+    return st.msgBuf != null && st.psBuf != null && st.bmiBuf != null
+        && st.abiArgs != null && st.ptBuf != null && st.cfBuf != null && st.tmeBuf != null;
+}
+
+fn w32FreeScratch(*Win32State st) => void {
+    if st.msgBuf != null { free(st.msgBuf); st.msgBuf = null; }
+    if st.psBuf != null { free(st.psBuf); st.psBuf = null; }
+    if st.bmiBuf != null { free(st.bmiBuf); st.bmiBuf = null; }
+    if st.abiArgs != null { free(st.abiArgs as *u8); st.abiArgs = null; }
+    if st.ptBuf != null { free(st.ptBuf); st.ptBuf = null; }
+    if st.cfBuf != null { free(st.cfBuf); st.cfBuf = null; }
+    if st.tmeBuf != null { free(st.tmeBuf); st.tmeBuf = null; }
 }
 
 /// Converts UTF-8 string into null-terminated UTF-16LE buffer (caller frees).
@@ -111,16 +129,16 @@ fn w32Utf8ToUtf16(str s) => *u8 {
         cp, next = uiDecodeUtf8(s, pos);
         pos = next;
         if cp <= 0xFFFF {
-            w32WriteU16(out, w, cp);
+            zx_core::writeU16Le(&out[w], cp);
             w += 2;
         } else if cp <= 0x10FFFF {
             int adj = cp - 0x10000;
-            w32WriteU16(out, w, 0xD800 + (adj >> 10));
-            w32WriteU16(out, w + 2, 0xDC00 + (adj & 0x3FF));
+            zx_core::writeU16Le(&out[w], 0xD800 + (adj >> 10));
+            zx_core::writeU16Le(&out[w + 2], 0xDC00 + (adj & 0x3FF));
             w += 4;
         }
     }
-    w32WriteU16(out, w, 0);
+    zx_core::writeU16Le(&out[w], 0);
     return out;
 }
 
@@ -156,33 +174,37 @@ fn w32MapVk(int vk) => int {
     return KEY_NONE;
 }
 
-fn w32BlitPixels(*Win32State st, int hdc, *u32 pixels, int w, int h) => void {
-    if st == null || hdc == 0 || pixels == null || w <= 0 || h <= 0 { return; }
-    *u8 bmi = allocZeroed<u8>(40);
-    if bmi == null { return; }
-    w32WriteU32(bmi, 0, 40);
-    w32WriteU32(bmi, 4, w);
-    w32WriteU32(bmi, 8, 0 - h); // negative height = top-down DIB
-    w32WriteU16(bmi, 12, 1);
-    w32WriteU16(bmi, 14, 32);
-    w32WriteU32(bmi, 16, 0); // BI_RGB
+fn w32BlitRect(*Win32State st, int hdc, *u32 pixels, int fullW, int fullH, int dx, int dy, int dw, int dh) => void {
+    if st == null || hdc == 0 || pixels == null || fullW <= 0 || fullH <= 0 || dw <= 0 || dh <= 0 { return; }
+    if st.bmiBuf == null || st.abiArgs == null { return; }
+    int x0 = clampInt(dx, 0, fullW);
+    int y0 = clampInt(dy, 0, fullH);
+    int x1 = clampInt(dx + dw, 0, fullW);
+    int y1 = clampInt(dy + dh, 0, fullH);
+    int cw = x1 - x0;
+    int ch = y1 - y0;
+    if cw <= 0 || ch <= 0 { return; }
 
-    *int args = allocArray<int>(12);
-    args[0] = hdc;
-    args[1] = 0;
-    args[2] = 0;
-    args[3] = w;
-    args[4] = h;
-    args[5] = 0;
-    args[6] = 0;
-    args[7] = 0;
-    args[8] = h;
-    args[9] = pixels as int;
-    args[10] = bmi as int;
-    args[11] = 0; // DIB_RGB_COLORS
-    ffi_call_abi(st.fnSetDIBitsToDevice, args, null, 12);
-    free(args as *u8);
-    free(bmi);
+    zx_core::writeU32Le(&st.bmiBuf[0], 40);
+    zx_core::writeU32Le(&st.bmiBuf[4], fullW);
+    zx_core::writeU32Le(&st.bmiBuf[8], 0 - fullH); // negative height = top-down DIB
+    zx_core::writeU16Le(&st.bmiBuf[12], 1);
+    zx_core::writeU16Le(&st.bmiBuf[14], 32);
+    zx_core::writeU32Le(&st.bmiBuf[16], 0); // BI_RGB
+
+    st.abiArgs[0] = hdc;
+    st.abiArgs[1] = x0;
+    st.abiArgs[2] = y0;
+    st.abiArgs[3] = cw;
+    st.abiArgs[4] = ch;
+    st.abiArgs[5] = x0;
+    st.abiArgs[6] = y0;
+    st.abiArgs[7] = 0;
+    st.abiArgs[8] = fullH;
+    st.abiArgs[9] = pixels as int;
+    st.abiArgs[10] = st.bmiBuf as int;
+    st.abiArgs[11] = 0; // DIB_RGB_COLORS
+    ffi_call_abi(st.fnSetDIBitsToDevice, st.abiArgs, null, 12);
 }
 
 fn w32QueryScale(*Win32State st, int hwnd) => float {
@@ -194,10 +216,39 @@ fn w32QueryScale(*Win32State st, int hwnd) => float {
     return (dpi as float) / 96.0;
 }
 
-/// Win32 `WNDPROC` callback using Zynx's `@export("c")` ABI wrapper.
+fn w32GetState(int hwnd) => *Win32State {
+    *u8 user32 = openLib("user32.dll");
+    if user32 == null { return null; }
+    *u8 fnGet = loadSym(user32, "GetWindowLongPtrW");
+    if fnGet == null { return null; }
+    return ffiCall2(fnGet, hwnd, GWLP_USERDATA) as *Win32State;
+}
+
+/// Win32 `WNDPROC` callback using Zynx's `@export("c")` ABI wrapper and per-window `GWLP_USERDATA`.
 @export("c") pub fn zxUiWin32WndProc(int hwnd, int msg, int wParam, int lParam) => int {
-    *Win32State st = g_win32_active;
+    // WM_NCCREATE: capture `lpCreateParams` (*Win32State) into GWLP_USERDATA.
+    if msg == 0x0081 && lParam != 0 {
+        *int cs = lParam as *int;
+        *Win32State created = cs[0] as *Win32State;
+        if created != null && created.fnSetWindowLongPtrW != null {
+            ffiCall3(created.fnSetWindowLongPtrW, hwnd, GWLP_USERDATA, created as int);
+            created.hwnd = hwnd;
+        }
+        if created != null && created.fnDefWindowProcW != null {
+            return ffiCall4(created.fnDefWindowProcW, hwnd, msg, wParam, lParam);
+        }
+        return 1;
+    }
+
+    *Win32State st = w32GetState(hwnd);
     if st == null || st.fnDefWindowProcW == null {
+        *u8 u32 = openLib("user32.dll");
+        if u32 != null {
+            *u8 defFn = loadSym(u32, "DefWindowProcW");
+            if defFn != null {
+                return ffiCall4(defFn, hwnd, msg, wParam, lParam);
+            }
+        }
         return 0;
     }
     *PlatformWindow win = st.owner;
@@ -214,34 +265,53 @@ fn w32QueryScale(*Win32State st, int hwnd) => float {
     }
     if msg == 0x0002 { // WM_DESTROY
         win.open = false;
+        st.captured = false;
+        st.mouseTracking = false;
         return 0;
     }
     if msg == 0x000F { // WM_PAINT
-        *u8 ps = allocZeroed<u8>(80);
-        int hdc = ffiCall2(st.fnBeginPaint, hwnd, ps as int);
+        int hdc = ffiCall2(st.fnBeginPaint, hwnd, st.psBuf as int);
         if hdc != 0 && st.lastPixels != null && st.lastW > 0 && st.lastH > 0 {
-            w32BlitPixels(st, hdc, st.lastPixels, st.lastW, st.lastH);
+            w32BlitRect(st, hdc, st.lastPixels, st.lastW, st.lastH, 0, 0, st.lastW, st.lastH);
         }
-        ffiCall2(st.fnEndPaint, hwnd, ps as int);
-        free(ps);
+        ffiCall2(st.fnEndPaint, hwnd, st.psBuf as int);
         return 0;
     }
     if msg == 0x0005 { // WM_SIZE
         int pw = lParam & 0xFFFF;
         int ph = (lParam >> 16) & 0xFFFF;
+        if pw == 0 || ph == 0 {
+            return 0; // Minimized; preserve previous logical dimensions.
+        }
         float sc = w32QueryScale(st, hwnd);
-        win.scale = sc;
-        win.width = (pw as float / sc) as int;
-        win.height = (ph as float / sc) as int;
+        win.scale = if sc <= 0.1 { 1.0 } else { sc };
+        win.width = ((pw as float) / win.scale) as int;
+        win.height = ((ph as float) / win.scale) as int;
         if win.width < 1 { win.width = 1; }
         if win.height < 1 { win.height = 1; }
-        eventQueuePush(&win.events, evResize(win.width, win.height, sc));
+        eventQueuePush(&win.events, evResize(win.width, win.height, win.scale));
         return 0;
     }
     if msg == 0x02E0 { // WM_DPICHANGED
         int dpiX = wParam & 0xFFFF;
         if dpiX > 0 {
             win.scale = (dpiX as float) / 96.0;
+        }
+        if lParam != 0 && st.fnSetWindowPos != null {
+            *u8 rc = lParam as *u8;
+            int left = w32ReadI32(rc, 0);
+            int top = w32ReadI32(rc, 4);
+            int right = w32ReadI32(rc, 8);
+            int bottom = w32ReadI32(rc, 12);
+            st.abiArgs[0] = hwnd;
+            st.abiArgs[1] = 0;
+            st.abiArgs[2] = left;
+            st.abiArgs[3] = top;
+            st.abiArgs[4] = right - left;
+            st.abiArgs[5] = bottom - top;
+            st.abiArgs[6] = 0x0004 | 0x0010; // SWP_NOZORDER | SWP_NOACTIVATE
+            ffi_call_abi(st.fnSetWindowPos, st.abiArgs, null, 7);
+        } else {
             eventQueuePush(&win.events, evResize(win.width, win.height, win.scale));
         }
         return 0;
@@ -251,23 +321,44 @@ fn w32QueryScale(*Win32State st, int hwnd) => float {
         return 0;
     }
     if msg == 0x0008 { // WM_KILLFOCUS
+        st.captured = false;
         eventQueuePush(&win.events, evFocusChanged(false));
         return 0;
     }
+    if msg == 0x0215 || msg == 0x001F { // WM_CAPTURECHANGED / WM_CANCELMODE
+        if st.captured {
+            st.captured = false;
+            eventQueuePush(&win.events, evPointerUp(-1.0, -1.0, BTN_LEFT));
+        }
+        return ffiCall4(st.fnDefWindowProcW, hwnd, msg, wParam, lParam);
+    }
     if msg == 0x0200 { // WM_MOUSEMOVE
+        if !st.mouseTracking && st.fnTrackMouseEvent != null && st.tmeBuf != null {
+            zx_core::writeU32Le(&st.tmeBuf[0], 24);
+            zx_core::writeU32Le(&st.tmeBuf[4], 0x0002); // TME_LEAVE
+            zx_core::writeU64Le(&st.tmeBuf[8], hwnd);
+            zx_core::writeU32Le(&st.tmeBuf[16], 0);
+            if ffiCall1(st.fnTrackMouseEvent, st.tmeBuf as int) != 0 {
+                st.mouseTracking = true;
+            }
+        }
         float x = (w32SignExt16(lParam) as float) / win.scale;
         float y = (w32SignExt16(lParam >> 16) as float) / win.scale;
         eventQueuePush(&win.events, evPointerMove(x, y));
         return 0;
     }
     if msg == 0x0201 { // WM_LBUTTONDOWN
-        if st.fnSetCapture != null { ffiCall1(st.fnSetCapture, hwnd); }
+        if st.fnSetCapture != null {
+            ffiCall1(st.fnSetCapture, hwnd);
+            st.captured = true;
+        }
         float x = (w32SignExt16(lParam) as float) / win.scale;
         float y = (w32SignExt16(lParam >> 16) as float) / win.scale;
         eventQueuePush(&win.events, evPointerDown(x, y, BTN_LEFT));
         return 0;
     }
     if msg == 0x0202 { // WM_LBUTTONUP
+        st.captured = false;
         if st.fnReleaseCapture != null { ffiCall0(st.fnReleaseCapture); }
         float x = (w32SignExt16(lParam) as float) / win.scale;
         float y = (w32SignExt16(lParam >> 16) as float) / win.scale;
@@ -288,17 +379,16 @@ fn w32QueryScale(*Win32State st, int hwnd) => float {
     }
     if msg == 0x020A { // WM_MOUSEWHEEL
         int delta = w32SignExt16(wParam >> 16);
-        *u8 pt = allocZeroed<u8>(8);
-        w32WriteU32(pt, 0, w32SignExt16(lParam));
-        w32WriteU32(pt, 4, w32SignExt16(lParam >> 16));
-        if st.fnScreenToClient != null { ffiCall2(st.fnScreenToClient, hwnd, pt as int); }
-        float x = (w32ReadI32(pt, 0) as float) / win.scale;
-        float y = (w32ReadI32(pt, 4) as float) / win.scale;
-        free(pt);
+        zx_core::writeU32Le(&st.ptBuf[0], w32SignExt16(lParam));
+        zx_core::writeU32Le(&st.ptBuf[4], w32SignExt16(lParam >> 16));
+        if st.fnScreenToClient != null { ffiCall2(st.fnScreenToClient, hwnd, st.ptBuf as int); }
+        float x = (w32ReadI32(st.ptBuf, 0) as float) / win.scale;
+        float y = (w32ReadI32(st.ptBuf, 4) as float) / win.scale;
         eventQueuePush(&win.events, evPointerWheel(x, y, 0.0, (delta as float) / 120.0));
         return 0;
     }
     if msg == 0x02A3 { // WM_MOUSELEAVE
+        st.mouseTracking = false;
         eventQueuePush(&win.events, evPointerLeave());
         return 0;
     }
@@ -323,7 +413,11 @@ fn w32QueryScale(*Win32State st, int hwnd) => float {
             return 0;
         }
         int cp = ch;
-        if ch >= 0xDC00 && ch <= 0xDFFF && st.highSurrogate != 0 {
+        if ch >= 0xDC00 && ch <= 0xDFFF {
+            if st.highSurrogate == 0 {
+                // Filter stray lone low surrogate.
+                return 0;
+            }
             cp = 0x10000 + ((st.highSurrogate - 0xD800) << 10) + (ch - 0xDC00);
             st.highSurrogate = 0;
         } else {
@@ -339,32 +433,40 @@ fn w32QueryScale(*Win32State st, int hwnd) => float {
 
 fn w32Poll(*PlatformWindow w, int timeoutMs) => void {
     *Win32State st = w.nativeState as *Win32State;
-    if st == null { return; }
+    if st == null || st.msgBuf == null { return; }
     if timeoutMs > 0 && st.fnMsgWaitForMultipleObjects != null {
         ffiCall5(st.fnMsgWaitForMultipleObjects, 0, 0, 0, timeoutMs, 0x04FF);
     }
-    *u8 msgBuf = allocZeroed<u8>(48);
-    if msgBuf == null { return; }
     int limit = 128;
     while limit > 0 {
-        int got = ffiCall5(st.fnPeekMessageW, msgBuf as int, 0, 0, 0, 1); // PM_REMOVE = 1
+        int got = ffiCall5(st.fnPeekMessageW, st.msgBuf as int, 0, 0, 0, 1); // PM_REMOVE = 1
         if got == 0 { break; }
-        ffiCall1(st.fnTranslateMessage, msgBuf as int);
-        ffiCall1(st.fnDispatchMessageW, msgBuf as int);
+        int msgId = zx_core::readU32Le(&st.msgBuf[8]);
+        if msgId == 0x0012 { // WM_QUIT
+            w.open = false;
+            eventQueuePush(&w.events, evCloseRequested());
+            break;
+        }
+        ffiCall1(st.fnTranslateMessage, st.msgBuf as int);
+        ffiCall1(st.fnDispatchMessageW, st.msgBuf as int);
         limit -= 1;
     }
-    free(msgBuf);
 }
 
 fn w32Present(*PlatformWindow w, *Surface s) => void {
     *Win32State st = w.nativeState as *Win32State;
     if st == null || st.hwnd == 0 || s == null || s.pixels == null { return; }
+    bool sizeChanged = st.lastW != s.width || st.lastH != s.height;
     st.lastPixels = s.pixels;
     st.lastW = s.width;
     st.lastH = s.height;
     int hdc = ffiCall1(st.fnGetDC, st.hwnd);
     if hdc != 0 {
-        w32BlitPixels(st, hdc, s.pixels, s.width, s.height);
+        if sizeChanged || !s.hasDirty {
+            w32BlitRect(st, hdc, s.pixels, s.width, s.height, 0, 0, s.width, s.height);
+        } else {
+            w32BlitRect(st, hdc, s.pixels, s.width, s.height, s.dirtyX0, s.dirtyY0, s.dirtyX1 - s.dirtyX0, s.dirtyY1 - s.dirtyY0);
+        }
         ffiCall2(st.fnReleaseDC, st.hwnd, hdc);
     }
     surfaceClearDirty(s);
@@ -382,17 +484,15 @@ fn w32SetTitle(*PlatformWindow w, str title) => void {
 
 fn w32SetImeRect(*PlatformWindow w, Rect r) => void {
     *Win32State st = w.nativeState as *Win32State;
-    if st == null || st.hwnd == 0 || st.fnImmGetContext == null || st.fnImmSetCompositionWindow == null {
+    if st == null || st.hwnd == 0 || st.cfBuf == null || st.fnImmGetContext == null || st.fnImmSetCompositionWindow == null {
         return;
     }
     int himc = ffiCall1(st.fnImmGetContext, st.hwnd);
     if himc == 0 { return; }
-    *u8 cf = allocZeroed<u8>(32); // COMPOSITIONFORM
-    w32WriteU32(cf, 0, 0x0002); // CFS_POINT
-    w32WriteU32(cf, 4, (r.x * w.scale) as int);
-    w32WriteU32(cf, 8, (r.y * w.scale) as int);
-    ffiCall2(st.fnImmSetCompositionWindow, himc, cf as int);
-    free(cf);
+    zx_core::writeU32Le(&st.cfBuf[0], 0x0002); // CFS_POINT
+    zx_core::writeU32Le(&st.cfBuf[4], (r.x * w.scale) as int);
+    zx_core::writeU32Le(&st.cfBuf[8], (r.y * w.scale) as int);
+    ffiCall2(st.fnImmSetCompositionWindow, himc, st.cfBuf as int);
     if st.fnImmReleaseContext != null {
         ffiCall2(st.fnImmReleaseContext, st.hwnd, himc);
     }
@@ -401,13 +501,18 @@ fn w32SetImeRect(*PlatformWindow w, Rect r) => void {
 fn w32Close(*PlatformWindow w) => void {
     *Win32State st = w.nativeState as *Win32State;
     if st == null { return; }
-    if st.hwnd != 0 && st.fnDestroyWindow != null {
-        ffiCall1(st.fnDestroyWindow, st.hwnd);
+    if st.hwnd != 0 {
+        if st.fnSetWindowLongPtrW != null {
+            ffiCall3(st.fnSetWindowLongPtrW, st.hwnd, GWLP_USERDATA, 0);
+        }
+        if st.fnDestroyWindow != null {
+            ffiCall1(st.fnDestroyWindow, st.hwnd);
+        }
         st.hwnd = 0;
     }
-    if g_win32_active == st {
-        g_win32_active = null;
-    }
+    st.owner = null;
+    st.lastPixels = null;
+    w32FreeScratch(st);
     free(st as *u8);
     w.nativeState = null;
 }
@@ -420,11 +525,17 @@ pub fn win32OpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     if st == null {
         return Result::Err(UiError::OutOfMemory);
     }
+    if !w32AllocScratch(st) {
+        w32FreeScratch(st);
+        free(st as *u8);
+        return Result::Err(UiError::OutOfMemory);
+    }
     st.user32 = openLib("user32.dll");
     st.gdi32 = openLib("gdi32.dll");
     st.kernel32 = openLib("kernel32.dll");
     st.imm32 = openLib("imm32.dll");
     if st.user32 == null || st.gdi32 == null || st.kernel32 == null {
+        w32FreeScratch(st);
         free(st as *u8);
         return Result::Err(UiError::WindowCreateFailed("failed to load user32/gdi32/kernel32"));
     }
@@ -456,6 +567,10 @@ pub fn win32OpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     st.fnGetDpiForWindow = loadSym(st.user32, "GetDpiForWindow");
     st.fnSetProcessDpiAwarenessContext = loadSym(st.user32, "SetProcessDpiAwarenessContext");
     st.fnInvalidateRect = loadSym(st.user32, "InvalidateRect");
+    st.fnSetWindowLongPtrW = loadSym(st.user32, "SetWindowLongPtrW");
+    st.fnGetWindowLongPtrW = loadSym(st.user32, "GetWindowLongPtrW");
+    st.fnSetWindowPos = loadSym(st.user32, "SetWindowPos");
+    st.fnTrackMouseEvent = loadSym(st.user32, "TrackMouseEvent");
     if st.imm32 != null {
         st.fnImmGetContext = loadSym(st.imm32, "ImmGetContext");
         st.fnImmReleaseContext = loadSym(st.imm32, "ImmReleaseContext");
@@ -463,7 +578,9 @@ pub fn win32OpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     }
 
     if st.fnGetModuleHandleW == null || st.fnRegisterClassExW == null || st.fnCreateWindowExW == null
-        || st.fnDefWindowProcW == null || st.fnSetDIBitsToDevice == null {
+        || st.fnDefWindowProcW == null || st.fnSetDIBitsToDevice == null
+        || st.fnSetWindowLongPtrW == null || st.fnGetWindowLongPtrW == null {
+        w32FreeScratch(st);
         free(st as *u8);
         return Result::Err(UiError::WindowCreateFailed("missing required Win32 symbols"));
     }
@@ -475,18 +592,45 @@ pub fn win32OpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     int hinst = ffiCall1(st.fnGetModuleHandleW, 0);
     *u8 classNameW = w32Utf8ToUtf16("ZynxUiWindowClass");
     *u8 titleW = w32Utf8ToUtf16(cfg.title);
-    int hcursor = if st.fnLoadCursorW != null { ffiCall2(st.fnLoadCursorW, 0, 32512) } else { 0 };
+    if classNameW == null || titleW == null {
+        if classNameW != null { free(classNameW); }
+        if titleW != null { free(titleW); }
+        w32FreeScratch(st);
+        free(st as *u8);
+        return Result::Err(UiError::OutOfMemory);
+    }
 
-    *u8 wc = allocZeroed<u8>(80);
-    w32WriteU32(wc, 0, 80); // cbSize
-    w32WriteU32(wc, 4, 3);  // CS_HREDRAW | CS_VREDRAW
-    fn(int, int, int, int) => int procFn = zxUiWin32WndProc;
-    w32WriteI64(wc, 8, procFn as int);
-    w32WriteI64(wc, 24, hinst);
-    w32WriteI64(wc, 40, hcursor);
-    w32WriteI64(wc, 64, classNameW as int);
+    if !g_w32_class_registered {
+        int hcursor = if st.fnLoadCursorW != null { ffiCall2(st.fnLoadCursorW, 0, 32512) } else { 0 };
+        *u8 wc = allocZeroed<u8>(80);
+        if wc == null {
+            free(classNameW); free(titleW);
+            w32FreeScratch(st); free(st as *u8);
+            return Result::Err(UiError::OutOfMemory);
+        }
+        zx_core::writeU32Le(&wc[0], 80); // cbSize
+        zx_core::writeU32Le(&wc[4], 3);  // CS_HREDRAW | CS_VREDRAW
+        fn(int, int, int, int) => int procFn = zxUiWin32WndProc;
+        zx_core::writeI64Le(&wc[8], procFn as int);
+        zx_core::writeI64Le(&wc[24], hinst);
+        zx_core::writeI64Le(&wc[40], hcursor);
+        zx_core::writeI64Le(&wc[64], classNameW as int);
+        int atom = ffiCall1(st.fnRegisterClassExW, wc as int);
+        free(wc);
+        if atom == 0 {
+            free(classNameW); free(titleW);
+            w32FreeScratch(st); free(st as *u8);
+            return Result::Err(UiError::WindowCreateFailed("RegisterClassExW failed"));
+        }
+        g_w32_class_registered = true;
+    }
 
     *PlatformWindow win = allocZeroed<PlatformWindow>(1);
+    if win == null {
+        free(classNameW); free(titleW);
+        w32FreeScratch(st); free(st as *u8);
+        return Result::Err(UiError::OutOfMemory);
+    }
     *win = PlatformWindow {
         kind: BACKEND_WIN32,
         width: cfg.width,
@@ -502,17 +646,11 @@ pub fn win32OpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
         setImeRectFn: w32SetImeRect,
     };
     st.owner = win;
-    g_win32_active = st;
 
-    ffiCall1(st.fnRegisterClassExW, wc as int);
-    free(wc);
-
-    int style = if cfg.resizable { 0x00CF0000 } else { 0x00CA0000 }; // WS_OVERLAPPEDWINDOW vs non-resizable
+    int style = if cfg.resizable { 0x00CF0000 } else { 0x00CA0000 };
     *u8 rc = allocZeroed<u8>(16);
-    w32WriteU32(rc, 0, 0);
-    w32WriteU32(rc, 4, 0);
-    w32WriteU32(rc, 8, cfg.width);
-    w32WriteU32(rc, 12, cfg.height);
+    zx_core::writeU32Le(&rc[8], cfg.width);
+    zx_core::writeU32Le(&rc[12], cfg.height);
     if st.fnAdjustWindowRectEx != null {
         ffiCall4(st.fnAdjustWindowRectEx, rc as int, style, 0, 0);
     }
@@ -520,35 +658,33 @@ pub fn win32OpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     int winH = w32ReadI32(rc, 12) - w32ReadI32(rc, 4);
     free(rc);
 
-    *int args = allocArray<int>(12);
-    args[0] = 0; // dwExStyle
-    args[1] = classNameW as int;
-    args[2] = titleW as int;
-    args[3] = style;
-    args[4] = -2147483648; // CW_USEDEFAULT
-    args[5] = -2147483648;
-    args[6] = winW;
-    args[7] = winH;
-    args[8] = 0; // hWndParent
-    args[9] = 0; // hMenu
-    args[10] = hinst;
-    args[11] = 0; // lpParam
-    int hwnd = ffi_call_abi(st.fnCreateWindowExW, args, null, 12);
-    free(args as *u8);
+    st.abiArgs[0] = 0; // dwExStyle
+    st.abiArgs[1] = classNameW as int;
+    st.abiArgs[2] = titleW as int;
+    st.abiArgs[3] = style;
+    st.abiArgs[4] = -2147483648; // CW_USEDEFAULT
+    st.abiArgs[5] = -2147483648;
+    st.abiArgs[6] = winW;
+    st.abiArgs[7] = winH;
+    st.abiArgs[8] = 0;
+    st.abiArgs[9] = 0;
+    st.abiArgs[10] = hinst;
+    st.abiArgs[11] = st as int; // lpParam passed into WM_NCCREATE -> GWLP_USERDATA
+    int hwnd = ffi_call_abi(st.fnCreateWindowExW, st.abiArgs, null, 12);
     free(classNameW);
     free(titleW);
 
     if hwnd == 0 {
-        g_win32_active = null;
         eventQueueFree(&win.events);
         free(win as *u8);
+        w32FreeScratch(st);
         free(st as *u8);
         return Result::Err(UiError::WindowCreateFailed("CreateWindowExW returned NULL"));
     }
 
     st.hwnd = hwnd;
     win.scale = w32QueryScale(st, hwnd);
-    if st.fnShowWindow != null { ffiCall2(st.fnShowWindow, hwnd, 5); } // SW_SHOW
+    if st.fnShowWindow != null { ffiCall2(st.fnShowWindow, hwnd, 5); }
     if st.fnUpdateWindow != null { ffiCall1(st.fnUpdateWindow, hwnd); }
     return Result::Ok(win);
 }

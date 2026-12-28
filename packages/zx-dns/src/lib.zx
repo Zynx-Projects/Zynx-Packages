@@ -1,21 +1,27 @@
-//! Official Zynx Pure-Zynx RFC 1035 DNS Client Library (`zx-dns` 0.1.0).
+//! Official Zynx Pure-Zynx RFC 1035 / RFC 5452 DNS Client Library (`zx-dns` 0.1.1).
 //!
 //! Keeps DNS strictly outside `std/net` (which covers socket/L2 primitives only).
 //! Supports:
-//! - Strict RFC 1035 domain validation, query encoding, and response decoding
-//!   (including `0xC0` name compression pointers with loop limits and `CNAME` chains);
-//! - UDP transport via `std/net::UdpSocket` with random TXID (`std/entropy`), source validation,
-//!   timeout/retry, and automatic TCP fallback (`std/net::TcpStream`) on `TC=1` truncation;
-//! - Resolution order: IPv4 literal fast-path -> `localhost` / OS `hosts` file ->
-//!   configured server (`DnsConfig`) or `ZYNX_DNS_SERVERS` / `/etc/resolv.conf` (POSIX).
-//! - Never silently falls back to hardcoded public DNS servers (e.g. `1.1.1.1` / `8.8.8.8`).
+//! - Strict RFC 1035 hostname validation (rejects underscores in hostnames & bogus all-numeric
+//!   dotted names such as `999.999.999.999`), query encoding, and response decoding;
+//! - RFC 1035 §4.1.4 compression pointers strictly limited to backward prior occurrences
+//!   (`12 <= ptr < limit`), label character validation, and CNAME cycle detection;
+//! - RFC 5452 spoofing resilience: OS CSPRNG TXID (no fixed fallback), source IP/port matching
+//!   without burning receive tries on off-path packets, and Question section echo verification
+//!   (`QDCOUNT == 1`, `QNAME`, `QTYPE`, `QCLASS`);
+//! - UDP transport with monotonic deadline, retry, and automatic TCP fallback on `TC=1`
+//!   (with overall deadline across partial reads);
+//! - Multi-nameserver discovery: `ZYNX_DNS_SERVERS` -> Windows `iphlpapi.dll!GetNetworkParams`
+//!   or POSIX `/etc/resolv.conf` (never hardcodes public DNS servers).
 
 import "std/entropy";
+import "std/ffi";
 import "std/mem";
 import "std/net";
 import "std/os";
 import "std/result";
-import "std/string";
+import "std/time";
+import "zx-core" as zx_core;
 
 /// DNS resource record type: IPv4 address (`A`).
 pub val int DNS_TYPE_A = 1;
@@ -43,6 +49,10 @@ pub val int DNS_MAX_LABEL_LEN = 63;
 pub val int DNS_MAX_PTR_JUMPS = 16;
 /// Maximum `CNAME` indirection hops followed per lookup.
 pub val int DNS_MAX_CNAME_CHAIN = 8;
+/// Maximum system nameservers returned by `systemNameservers`.
+pub val int DNS_MAX_NAMESERVERS = 4;
+/// Maximum `hosts` file bytes scanned.
+val int DNS_MAX_HOSTS_BYTES = 2097152;
 
 /// Error variants returned by `zx-dns`.
 pub enum DnsError {
@@ -82,21 +92,6 @@ pub fn dnsConfigForServer(Ipv4Addr server, int port = DNS_DEFAULT_PORT, int time
     };
 }
 
-fn dnsToLower(u8 ch) => u8 {
-    if ch >= 65 && ch <= 90 { return (ch + 32) as u8; }
-    return ch;
-}
-
-fn dnsEqIgnoreCase(str a, str b) => bool {
-    if a.len != b.len { return false; }
-    int i = 0;
-    while i < a.len {
-        if dnsToLower(a[i]) != dnsToLower(b[i]) { return false; }
-        i += 1;
-    }
-    return true;
-}
-
 fn dnsEqIgnoreCaseTrimDot(str a, str b) => bool {
     int al = a.len;
     int bl = b.len;
@@ -105,29 +100,37 @@ fn dnsEqIgnoreCaseTrimDot(str a, str b) => bool {
     if al != bl { return false; }
     int i = 0;
     while i < al {
-        if dnsToLower(a[i]) != dnsToLower(b[i]) { return false; }
+        if zx_core::asciiToLower(a[i]) != zx_core::asciiToLower(b[i]) { return false; }
         i += 1;
     }
     return true;
 }
 
-fn dnsReadU16Be(*u8 buf, int off) => int {
-    return ((buf[off] as int) << 8) | (buf[off + 1] as int);
+fn dnsEqIgnoreCaseTrimDotRaw(*u8 a, int aLen, *u8 b, int bLen) => bool {
+    int al = aLen;
+    int bl = bLen;
+    if al > 0 && a[al - 1] == 46 { al -= 1; }
+    if bl > 0 && b[bl - 1] == 46 { bl -= 1; }
+    if al != bl { return false; }
+    int i = 0;
+    while i < al {
+        if zx_core::asciiToLower(a[i]) != zx_core::asciiToLower(b[i]) { return false; }
+        i += 1;
+    }
+    return true;
 }
 
-fn dnsWriteU16Be(*u8 buf, int off, int v) => void {
-    buf[off] = ((v >> 8) & 0xFF) as u8;
-    buf[off + 1] = (v & 0xFF) as u8;
+fn dnsIsHostnameChar(u8 ch) => bool {
+    return zx_core::asciiIsAlnum(ch) || ch == 45;
 }
 
-fn dnsIsLabelChar(u8 ch) => bool {
-    if ch >= 97 && ch <= 122 { return true; }
-    if ch >= 65 && ch <= 90 { return true; }
-    if ch >= 48 && ch <= 57 { return true; }
-    return ch == 45 || ch == 95;
+fn dnsIsLabelWireByteValid(u8 ch) => bool {
+    // Disallow embedded '.', NUL, whitespace, and CTLs inside wire labels.
+    return ch >= 33 && ch <= 126 && ch != 46;
 }
 
-/// Validates an RFC 1035 domain name (allows optional single trailing dot).
+/// Validates an RFC 1035 / RFC 1123 hostname (allows optional single trailing dot).
+/// Rejects underscores and all-numeric dotted names such as `"999.999.999.999"`.
 pub fn isValidDnsName(str name) => bool {
     if name.len == 0 { return false; }
     int effLen = name.len;
@@ -137,15 +140,18 @@ pub fn isValidDnsName(str name) => bool {
     if effLen == 0 || effLen > DNS_MAX_NAME_LEN { return false; }
     int labelLen = 0;
     u8 prev = 0;
+    bool lastLabelAllDigits = true;
     int i = 0;
     while i < effLen {
         u8 ch = name[i];
         if ch == 46 {
             if labelLen == 0 || prev == 45 { return false; }
             labelLen = 0;
+            lastLabelAllDigits = true;
         } else {
-            if !dnsIsLabelChar(ch) { return false; }
+            if !dnsIsHostnameChar(ch) { return false; }
             if labelLen == 0 && ch == 45 { return false; }
+            if !zx_core::asciiIsDigit(ch) { lastLabelAllDigits = false; }
             labelLen += 1;
             if labelLen > DNS_MAX_LABEL_LEN { return false; }
         }
@@ -153,14 +159,12 @@ pub fn isValidDnsName(str name) => bool {
         i += 1;
     }
     if labelLen == 0 || prev == 45 { return false; }
+    // RFC 1123 / RFC 3696: reject names whose TLD is strictly numeric (catches invalid IPv4 like 999.999.999.999).
+    if lastLabelAllDigits { return false; }
     return true;
 }
 
 /// Encodes a single-question RFC 1035 DNS query packet into `outBuf`.
-/// Returns bytes written on success.
-///
-/// # Safety
-/// - `outBuf` must point to at least `outCap` writable bytes (recommended `>= 512`).
 pub fn encodeDnsQuery(str name, int txid, int qtype, *u8 outBuf, int outCap) => Result<int, DnsError> {
     if outBuf == null || outCap < 18 {
         return Result::Err(DnsError::BadPacket("output buffer too small"));
@@ -175,9 +179,9 @@ pub fn encodeDnsQuery(str name, int txid, int qtype, *u8 outBuf, int outCap) => 
         return Result::Err(DnsError::BadPacket("query exceeds output buffer"));
     }
     zeroBytes(outBuf, 12);
-    dnsWriteU16Be(outBuf, 0, txid & 0xFFFF);
-    dnsWriteU16Be(outBuf, 2, 0x0100); // RD = 1
-    dnsWriteU16Be(outBuf, 4, 1);      // QDCOUNT = 1
+    zx_core::writeU16Be(outBuf, txid & 0xFFFF);
+    zx_core::writeU16Be(&outBuf[2], 0x0100); // RD = 1
+    zx_core::writeU16Be(&outBuf[4], 1);      // QDCOUNT = 1
 
     int pos = 12;
     int labelStart = 0;
@@ -203,22 +207,21 @@ pub fn encodeDnsQuery(str name, int txid, int qtype, *u8 outBuf, int outCap) => 
     }
     outBuf[pos] = 0;
     pos += 1;
-    dnsWriteU16Be(outBuf, pos, qtype & 0xFFFF);
-    dnsWriteU16Be(outBuf, pos + 2, DNS_CLASS_IN);
+    zx_core::writeU16Be(&outBuf[pos], qtype & 0xFFFF);
+    zx_core::writeU16Be(&outBuf[pos + 2], DNS_CLASS_IN);
     pos += 4;
     return Result::Ok(pos);
 }
 
-/// Decodes a wire-format DNS domain name starting at `startOff` (supporting `0xC0` compression pointers).
-/// Returns `(decodedNameLen, nextPacketOffset)` after the name field.
-///
-/// # Safety
-/// - `pkt` must expose `pktLen` readable bytes and `outName` must hold `outCap` writable bytes.
+/// Decodes a wire-format DNS domain name starting at `startOff` (RFC 1035 §4.1.4).
+/// Enforces backward-only compression pointers (`12 <= ptr < limit`), prevents loops,
+/// rejects embedded `.` / control bytes inside labels, and caps length at `253` bytes.
 pub fn decodeDnsName(*u8 pkt, int pktLen, int startOff, *u8 outName, int outCap) => Result<(int, int), DnsError> {
     if pkt == null || outName == null || startOff < 0 || startOff >= pktLen || outCap <= 0 {
         return Result::Err(DnsError::BadPacket("invalid name offset"));
     }
     int pos = startOff;
+    int curLimit = startOff;
     int nextOff = -1;
     int outLen = 0;
     int jumps = 0;
@@ -237,10 +240,12 @@ pub fn decodeDnsName(*u8 pkt, int pktLen, int startOff, *u8 outName, int outCap)
                 return Result::Err(DnsError::BadPacket("compression pointer loop"));
             }
             int ptr = ((b & 0x3F) << 8) | (pkt[pos + 1] as int);
-            if ptr >= pktLen {
-                return Result::Err(DnsError::BadPacket("compression pointer out of bounds"));
+            // RFC 1035 §4.1.4: pointer must refer to a prior occurrence after the 12-byte header.
+            if ptr < 12 || ptr >= curLimit || ptr >= pktLen {
+                return Result::Err(DnsError::BadPacket("invalid compression pointer"));
             }
             if nextOff < 0 { nextOff = pos + 2; }
+            curLimit = ptr;
             pos = ptr;
         } else if (b & 0xC0) != 0 {
             return Result::Err(DnsError::BadPacket("invalid DNS label flags"));
@@ -255,53 +260,74 @@ pub fn decodeDnsName(*u8 pkt, int pktLen, int startOff, *u8 outName, int outCap)
                 outName[outLen] = 46;
                 outLen += 1;
             }
-            if outLen + b >= outCap {
-                return Result::Err(DnsError::BadPacket("decoded name too long"));
+            if outLen + b >= outCap || outLen + b > DNS_MAX_NAME_LEN {
+                return Result::Err(DnsError::BadPacket("decoded name exceeds RFC 1035 limit"));
             }
             int j = 0;
             while j < b {
-                outName[outLen + j] = pkt[pos + 1 + j];
+                u8 ch = pkt[pos + 1 + j];
+                if !dnsIsLabelWireByteValid(ch) {
+                    return Result::Err(DnsError::BadPacket("invalid byte in DNS label"));
+                }
+                outName[outLen + j] = ch;
                 j += 1;
             }
             outLen += b;
-            if outLen > DNS_MAX_NAME_LEN + 1 {
-                return Result::Err(DnsError::BadPacket("decoded name exceeds RFC 1035 limit"));
-            }
             pos += 1 + b;
         }
     }
     return Result::Err(DnsError::BadPacket("unterminated DNS name"));
 }
 
+// Zero-allocation wire-format name skip (still enforces RFC 1035 §4.1.4 bounds).
 fn dnsSkipName(*u8 pkt, int pktLen, int startOff) => Result<int, DnsError> {
-    *u8 tmp = alloc(260);
-    if tmp == null { return Result::Err(DnsError::OutOfMemory); }
-    Result<(int, int), DnsError> r = decodeDnsName(pkt, pktLen, startOff, tmp, 260);
-    free(tmp);
-    return match r {
-        Ok(pair) => {
-            int _nl = 0; int nxt = 0;
-            _nl, nxt = pair;
-            Result::Ok(nxt)
-        },
-        Err(e) => Result::Err(e),
-    };
+    if pkt == null || startOff < 0 || startOff >= pktLen {
+        return Result::Err(DnsError::BadPacket("invalid name offset"));
+    }
+    int pos = startOff;
+    int curLimit = startOff;
+    int jumps = 0;
+    while pos < pktLen {
+        int b = pkt[pos] as int;
+        if b == 0 {
+            return Result::Ok(pos + 1);
+        }
+        if (b & 0xC0) == 0xC0 {
+            if pos + 1 >= pktLen {
+                return Result::Err(DnsError::BadPacket("truncated compression pointer"));
+            }
+            jumps += 1;
+            if jumps > DNS_MAX_PTR_JUMPS {
+                return Result::Err(DnsError::BadPacket("compression pointer loop"));
+            }
+            int ptr = ((b & 0x3F) << 8) | (pkt[pos + 1] as int);
+            if ptr < 12 || ptr >= curLimit || ptr >= pktLen {
+                return Result::Err(DnsError::BadPacket("invalid compression pointer"));
+            }
+            return Result::Ok(pos + 2);
+        }
+        if (b & 0xC0) != 0 {
+            return Result::Err(DnsError::BadPacket("invalid DNS label flags"));
+        }
+        if b > DNS_MAX_LABEL_LEN || pos + 1 + b > pktLen {
+            return Result::Err(DnsError::BadPacket("label out of bounds"));
+        }
+        pos += 1 + b;
+    }
+    return Result::Err(DnsError::BadPacket("unterminated DNS name"));
 }
 
-/// Decodes an RFC 1035 response packet and resolves `queryName` (following `CNAME` chains)
-/// to its first matching IPv4 `A` record.
-///
-/// # Safety
-/// - `pkt` must expose `pktLen` readable bytes.
+/// Decodes an RFC 1035 response packet with RFC 5452 §9.1 question verification
+/// and CNAME cycle detection, resolving `queryName` to its first matching IPv4 `A` record.
 pub fn decodeDnsARecord(*u8 pkt, int pktLen, int expectedTxid, str queryName) => Result<Ipv4Addr, DnsError> {
     if pkt == null || pktLen < 12 {
         return Result::Err(DnsError::BadPacket("response shorter than 12 bytes"));
     }
-    int txid = dnsReadU16Be(pkt, 0);
+    int txid = zx_core::readU16Be(pkt);
     if txid != (expectedTxid & 0xFFFF) {
         return Result::Err(DnsError::BadPacket("transaction ID mismatch"));
     }
-    int flags = dnsReadU16Be(pkt, 2);
+    int flags = zx_core::readU16Be(&pkt[2]);
     if (flags & 0x8000) == 0 {
         return Result::Err(DnsError::BadPacket("QR bit not set in DNS response"));
     }
@@ -315,43 +341,68 @@ pub fn decodeDnsARecord(*u8 pkt, int pktLen, int expectedTxid, str queryName) =>
     if rcode == 5 { return Result::Err(DnsError::Refused); }
     if rcode != 0 { return Result::Err(DnsError::BadPacket("non-zero DNS RCODE")); }
 
-    int qdCount = dnsReadU16Be(pkt, 4);
-    int anCount = dnsReadU16Be(pkt, 6);
-    int pos = 12;
-    int qi = 0;
-    while qi < qdCount {
-        pos = match dnsSkipName(pkt, pktLen, pos) {
-            Ok(nxt) => nxt,
-            Err(e) => { return Result::Err(e); },
-        };
-        if pos + 4 > pktLen {
-            return Result::Err(DnsError::BadPacket("truncated question section"));
-        }
-        pos += 4;
-        qi += 1;
+    int qdCount = zx_core::readU16Be(&pkt[4]);
+    int anCount = zx_core::readU16Be(&pkt[6]);
+    if qdCount != 1 {
+        return Result::Err(DnsError::BadPacket("expected exactly 1 echoed question"));
     }
 
-    int ansStart = pos;
-    *u8 curName = allocZeroed<u8>(260);
-    *u8 rrName = allocZeroed<u8>(260);
-    *u8 cnameTarget = allocZeroed<u8>(260);
-    if curName == null || rrName == null || cnameTarget == null {
-        if curName != null { free(curName); }
-        if rrName != null { free(rrName); }
-        if cnameTarget != null { free(cnameTarget); }
+    // Single scratch allocation: curName(260) + rrName(260) + cnameTarget(260) + visited(9*260).
+    int stride = 260;
+    int visitedCap = DNS_MAX_CNAME_CHAIN + 1;
+    int totalScratch = stride * (3 + visitedCap);
+    *u8 scratch = allocZeroed<u8>(totalScratch);
+    if scratch == null {
         return Result::Err(DnsError::OutOfMemory);
+    }
+    *u8 curName = scratch;
+    *u8 rrName = &scratch[stride];
+    *u8 cnameTarget = &scratch[stride * 2];
+    *u8 visited = &scratch[stride * 3];
+
+    int pos = 12;
+    int qLen = 0;
+    int afterQ = 0;
+    qLen, afterQ = match decodeDnsName(pkt, pktLen, pos, rrName, stride) {
+        Ok(pair) => pair,
+        Err(e) => { free(scratch); return Result::Err(e); },
+    };
+    if afterQ + 4 > pktLen {
+        free(scratch);
+        return Result::Err(DnsError::BadPacket("truncated question section"));
+    }
+    int qType = zx_core::readU16Be(&pkt[afterQ]);
+    int qClass = zx_core::readU16Be(&pkt[afterQ + 2]);
+    if qType != DNS_TYPE_A || qClass != DNS_CLASS_IN {
+        free(scratch);
+        return Result::Err(DnsError::BadPacket("question type/class mismatch"));
     }
     int curLen = queryName.len;
     if curLen > 0 && queryName[curLen - 1] == 46 { curLen -= 1; }
     if curLen <= 0 || curLen > DNS_MAX_NAME_LEN {
-        free(curName); free(rrName); free(cnameTarget);
+        free(scratch);
         return Result::Err(DnsError::InvalidName(queryName));
     }
+    if !dnsEqIgnoreCaseTrimDotRaw(rrName, qLen, queryName.ptr, curLen) {
+        free(scratch);
+        return Result::Err(DnsError::BadPacket("question name mismatch"));
+    }
+    pos = afterQ + 4;
+
+    int ansStart = pos;
     copy_bytes(curName, queryName.ptr, curLen);
+    // Record initial query name in visited set.
+    *int visitedLens = allocZeroed<int>(visitedCap);
+    if visitedLens == null {
+        free(scratch);
+        return Result::Err(DnsError::OutOfMemory);
+    }
+    copy_bytes(visited, curName, curLen);
+    visitedLens[0] = curLen;
+    int visitedCount = 1;
 
     int hop = 0;
     while hop <= DNS_MAX_CNAME_CHAIN {
-        str target = str_from_parts(curName, curLen);
         int rp = ansStart;
         bool followedCname = false;
         int cnameLen = 0;
@@ -359,27 +410,23 @@ pub fn decodeDnsARecord(*u8 pkt, int pktLen, int expectedTxid, str queryName) =>
         while ai < anCount {
             int nLen = 0;
             int afterName = 0;
-            nLen, afterName = match decodeDnsName(pkt, pktLen, rp, rrName, 260) {
+            nLen, afterName = match decodeDnsName(pkt, pktLen, rp, rrName, stride) {
                 Ok(pair) => pair,
-                Err(e) => {
-                    free(curName); free(rrName); free(cnameTarget);
-                    return Result::Err(e);
-                },
+                Err(e) => { free(visitedLens as *u8); free(scratch); return Result::Err(e); },
             };
             if afterName + 10 > pktLen {
-                free(curName); free(rrName); free(cnameTarget);
+                free(visitedLens as *u8); free(scratch);
                 return Result::Err(DnsError::BadPacket("truncated answer RR header"));
             }
-            int rrType = dnsReadU16Be(pkt, afterName);
-            int rrClass = dnsReadU16Be(pkt, afterName + 2);
-            int rdLen = dnsReadU16Be(pkt, afterName + 8);
+            int rrType = zx_core::readU16Be(&pkt[afterName]);
+            int rrClass = zx_core::readU16Be(&pkt[afterName + 2]);
+            int rdLen = zx_core::readU16Be(&pkt[afterName + 8]);
             int rdataOff = afterName + 10;
             if rdataOff + rdLen > pktLen {
-                free(curName); free(rrName); free(cnameTarget);
+                free(visitedLens as *u8); free(scratch);
                 return Result::Err(DnsError::BadPacket("truncated answer RDATA"));
             }
-            str recName = str_from_parts(rrName, nLen);
-            if rrClass == DNS_CLASS_IN && dnsEqIgnoreCaseTrimDot(recName, target) {
+            if rrClass == DNS_CLASS_IN && dnsEqIgnoreCaseTrimDotRaw(rrName, nLen, curName, curLen) {
                 if rrType == DNS_TYPE_A && rdLen == 4 {
                     Ipv4Addr ip = Ipv4Addr {
                         a: pkt[rdataOff],
@@ -387,20 +434,31 @@ pub fn decodeDnsARecord(*u8 pkt, int pktLen, int expectedTxid, str queryName) =>
                         c: pkt[rdataOff + 2],
                         d: pkt[rdataOff + 3],
                     };
-                    free(curName); free(rrName); free(cnameTarget);
+                    free(visitedLens as *u8);
+                    free(scratch);
                     return Result::Ok(ip);
                 }
                 if rrType == DNS_TYPE_CNAME && !followedCname {
                     int tLen = 0;
                     int _afterT = 0;
-                    tLen, _afterT = match decodeDnsName(pkt, pktLen, rdataOff, cnameTarget, 260) {
+                    tLen, _afterT = match decodeDnsName(pkt, pktLen, rdataOff, cnameTarget, stride) {
                         Ok(pair) => pair,
-                        Err(e) => {
-                            free(curName); free(rrName); free(cnameTarget);
-                            return Result::Err(e);
-                        },
+                        Err(e) => { free(visitedLens as *u8); free(scratch); return Result::Err(e); },
                     };
                     if tLen > 0 && tLen <= DNS_MAX_NAME_LEN {
+                        // Reject CNAME cycles immediately.
+                        int vi = 0;
+                        while vi < visitedCount {
+                            if dnsEqIgnoreCaseTrimDotRaw(&visited[vi * stride], visitedLens[vi], cnameTarget, tLen) {
+                                free(visitedLens as *u8); free(scratch);
+                                return Result::Err(DnsError::BadPacket("CNAME cycle detected"));
+                            }
+                            vi += 1;
+                        }
+                        if visitedCount >= visitedCap {
+                            free(visitedLens as *u8); free(scratch);
+                            return Result::Err(DnsError::NoRecord);
+                        }
                         followedCname = true;
                         cnameLen = tLen;
                     }
@@ -414,11 +472,13 @@ pub fn decodeDnsARecord(*u8 pkt, int pktLen, int expectedTxid, str queryName) =>
         }
         copy_bytes(curName, cnameTarget, cnameLen);
         curLen = cnameLen;
+        copy_bytes(&visited[visitedCount * stride], curName, curLen);
+        visitedLens[visitedCount] = curLen;
+        visitedCount += 1;
         hop += 1;
     }
-    free(curName);
-    free(rrName);
-    free(cnameTarget);
+    free(visitedLens as *u8);
+    free(scratch);
     return Result::Err(DnsError::NoRecord);
 }
 
@@ -440,7 +500,7 @@ pub fn parseHostsLine(str line, str targetHost) => Result<Ipv4Addr, DnsError> {
     str ipTok = str_from_parts(&line.ptr[pos], ipEnd - pos);
     Ipv4Addr ip = match parseIpv4(ipTok) {
         Ok(parsed) => parsed,
-        Err(e) => { return Result::Err(DnsError::NoRecord); },
+        Err(_) => { return Result::Err(DnsError::NoRecord); },
     };
     pos = ipEnd;
     while pos < end {
@@ -457,10 +517,25 @@ pub fn parseHostsLine(str line, str targetHost) => Result<Ipv4Addr, DnsError> {
     return Result::Err(DnsError::NoRecord);
 }
 
-/// Parses the first IPv4 `nameserver <ip>` directive from `/etc/resolv.conf` text.
-pub fn parseResolvConfFirstV4(str content) => Result<Ipv4Addr, DnsError> {
+fn dnsPushUniqueIp(*Ipv4Addr out, int count, int maxCount, Ipv4Addr ip) => int {
+    if count >= maxCount { return count; }
+    int i = 0;
+    while i < count {
+        if out[i].a == ip.a && out[i].b == ip.b && out[i].c == ip.c && out[i].d == ip.d {
+            return count;
+        }
+        i += 1;
+    }
+    out[count] = ip;
+    return count + 1;
+}
+
+/// Parses up to `maxCount` unique IPv4 `nameserver <ip>` directives from `/etc/resolv.conf` text.
+pub fn parseResolvConfV4(str content, *Ipv4Addr out, int maxCount) => int {
+    if out == null || maxCount <= 0 { return 0; }
+    int found = 0;
     int pos = 0;
-    while pos < content.len {
+    while pos < content.len && found < maxCount {
         int lineEnd = pos;
         while lineEnd < content.len && content[lineEnd] != 10 { lineEnd += 1; }
         int s = pos;
@@ -480,18 +555,29 @@ pub fn parseResolvConfFirstV4(str content) => Result<Ipv4Addr, DnsError> {
                 if vEnd > vStart {
                     str tok = str_from_parts(&content.ptr[vStart], vEnd - vStart);
                     match parseIpv4(tok) {
-                        Ok(ip) => { return Result::Ok(ip); },
-                        Err(err) => {},
+                        Ok(ip) => { found = dnsPushUniqueIp(out, found, maxCount, ip); },
+                        Err(_) => {},
                     }
                 }
             }
         }
         pos = lineEnd + 1;
     }
+    return found;
+}
+
+/// Parses the first IPv4 `nameserver <ip>` directive from `/etc/resolv.conf` text.
+pub fn parseResolvConfFirstV4(str content) => Result<Ipv4Addr, DnsError> {
+    *Ipv4Addr one = allocZeroed<Ipv4Addr>(1);
+    if one == null { return Result::Err(DnsError::OutOfMemory); }
+    int n = parseResolvConfV4(content, one, 1);
+    Ipv4Addr ip = one[0];
+    free(one as *u8);
+    if n > 0 { return Result::Ok(ip); }
     return Result::Err(DnsError::NoNameserver);
 }
 
-/// Checks `localhost` and the OS `hosts` file for an IPv4 mapping.
+/// Checks `localhost` and the OS `hosts` file for an IPv4 mapping (capped at `2 MiB`).
 pub fn lookupHostsFile(str host) => Result<Ipv4Addr, DnsError> {
     if dnsEqIgnoreCaseTrimDot(host, "localhost") {
         return Result::Ok(Ipv4Addr { a: 127, b: 0, c: 0, d: 1 });
@@ -503,19 +589,20 @@ pub fn lookupHostsFile(str host) => Result<Ipv4Addr, DnsError> {
     };
     str content = match fs_read_file(path) {
         Ok(txt) => txt,
-        Err(e) => { return Result::Err(DnsError::NoRecord); },
+        Err(_) => { return Result::Err(DnsError::NoRecord); },
     };
+    int limit = if content.len < DNS_MAX_HOSTS_BYTES { content.len } else { DNS_MAX_HOSTS_BYTES };
     int pos = 0;
-    while pos < content.len {
+    while pos < limit {
         int lineEnd = pos;
-        while lineEnd < content.len && content[lineEnd] != 10 { lineEnd += 1; }
+        while lineEnd < limit && content[lineEnd] != 10 { lineEnd += 1; }
         str line = str_from_parts(&content.ptr[pos], lineEnd - pos);
         match parseHostsLine(line, host) {
             Ok(ip) => {
                 str_free(content);
                 return Result::Ok(ip);
             },
-            Err(e) => {},
+            Err(_) => {},
         }
         pos = lineEnd + 1;
     }
@@ -523,65 +610,171 @@ pub fn lookupHostsFile(str host) => Result<Ipv4Addr, DnsError> {
     return Result::Err(DnsError::NoRecord);
 }
 
-/// Discovers the first configured IPv4 nameserver without hardcoding public DNS fallbacks.
-/// Checks `ZYNX_DNS_SERVERS` first (comma-separated IPv4 list), then `/etc/resolv.conf` on POSIX.
-pub fn systemNameserver() => Result<Ipv4Addr, DnsError> {
+fn dnsReadCstrLen(*u8 p, int maxLen) => int {
+    int i = 0;
+    while i < maxLen && p[i] != 0 {
+        i += 1;
+    }
+    return i;
+}
+
+// Windows native DNS server discovery via `iphlpapi.dll!GetNetworkParams`.
+// Win64 `FIXED_INFO` layout (verified against SDK `iptypes.h`):
+// - offset 0:   HostName[132]
+// - offset 132: DomainName[132]
+// - offset 264: PIP_ADDR_STRING CurrentDnsServer (8B)
+// - offset 272: IP_ADDR_STRING DnsServerList:
+//     +0: Next (8B)
+//     +8: IpAddress.String[16]
+fn dnsDiscoverWindowsServers(*Ipv4Addr out, int maxCount) => int {
+    if os_id() != OS_WINDOWS || out == null || maxCount <= 0 {
+        return 0;
+    }
+    *u8 lib = dl_open("iphlpapi.dll");
+    if lib == null { return 0; }
+    *u8 fnPtr = dl_sym(lib, "GetNetworkParams");
+    if fnPtr == null {
+        dl_close(lib);
+        return 0;
+    }
+    *u8 sizeBuf = allocZeroed<u8>(4);
+    if sizeBuf == null {
+        dl_close(lib);
+        return 0;
+    }
+    // Initial call retrieves required byte size (ERROR_BUFFER_OVERFLOW = 111).
+    int rc = ffiCall2(fnPtr, 0, sizeBuf as int);
+    int need = zx_core::readU32Le(sizeBuf);
+    if need <= 0 || need > 1048576 {
+        free(sizeBuf);
+        dl_close(lib);
+        return 0;
+    }
+    *u8 info = allocZeroed<u8>(need);
+    if info == null {
+        free(sizeBuf);
+        dl_close(lib);
+        return 0;
+    }
+    rc = ffiCall2(fnPtr, info as int, sizeBuf as int);
+    free(sizeBuf);
+    if rc != 0 {
+        free(info);
+        dl_close(lib);
+        return 0;
+    }
+    int found = 0;
+    // Walk DnsServerList linked list starting at offset 272.
+    *u8 cur = &info[272];
+    int safety = 0;
+    while cur != null && found < maxCount && safety < 32 {
+        *u8 ipCstr = &cur[8];
+        int ipLen = dnsReadCstrLen(ipCstr, 16);
+        if ipLen > 0 {
+            str ipStr = str_from_parts(ipCstr, ipLen);
+            match parseIpv4(ipStr) {
+                Ok(ip) => {
+                    if !((ip.a as int) == 0 && (ip.b as int) == 0 && (ip.c as int) == 0 && (ip.d as int) == 0) {
+                        found = dnsPushUniqueIp(out, found, maxCount, ip);
+                    }
+                },
+                Err(_) => {},
+            }
+        }
+        int nextAddr = zx_core::readU64Le(cur);
+        cur = nextAddr as *u8;
+        safety += 1;
+    }
+    free(info);
+    dl_close(lib);
+    return found;
+}
+
+/// Discovers up to `maxCount` unique configured IPv4 nameservers without hardcoding public DNS.
+/// Order: `ZYNX_DNS_SERVERS` (borrowed via `std/os::env_get`, do not free) ->
+/// Windows `GetNetworkParams` / POSIX `/etc/resolv.conf`.
+pub fn systemNameservers(*Ipv4Addr out, int maxCount) => int {
+    if out == null || maxCount <= 0 { return 0; }
+    int found = 0;
+    // `env_get` returns a borrowed process-lifetime string (per `std/os.zx`).
     str envServers = env_get("ZYNX_DNS_SERVERS");
     if envServers.len > 0 {
         int pos = 0;
-        while pos < envServers.len {
+        while pos < envServers.len && found < maxCount {
             while pos < envServers.len && (dnsIsSpace(envServers[pos]) || envServers[pos] == 44) { pos += 1; }
             int end = pos;
             while end < envServers.len && envServers[end] != 44 && !dnsIsSpace(envServers[end]) { end += 1; }
             if end > pos {
                 str tok = str_from_parts(&envServers.ptr[pos], end - pos);
                 match parseIpv4(tok) {
-                    Ok(ip) => { return Result::Ok(ip); },
-                    Err(e) => {},
+                    Ok(ip) => { found = dnsPushUniqueIp(out, found, maxCount, ip); },
+                    Err(_) => {},
                 }
             }
             pos = end + 1;
         }
+        if found > 0 {
+            return found;
+        }
     }
-    if os_id() != OS_WINDOWS {
-        str conf = match fs_read_file("/etc/resolv.conf") {
-            Ok(txt) => txt,
-            Err(e) => { return Result::Err(DnsError::NoNameserver); },
-        };
-        Result<Ipv4Addr, DnsError> res = parseResolvConfFirstV4(conf);
-        str_free(conf);
-        return res;
+    if os_id() == OS_WINDOWS {
+        return dnsDiscoverWindowsServers(out, maxCount);
     }
+    str conf = match fs_read_file("/etc/resolv.conf") {
+        Ok(txt) => txt,
+        Err(_) => { return 0; },
+    };
+    found = parseResolvConfV4(conf, out, maxCount);
+    str_free(conf);
+    return found;
+}
+
+/// Discovers the first configured IPv4 nameserver without hardcoding public DNS fallbacks.
+pub fn systemNameserver() => Result<Ipv4Addr, DnsError> {
+    *Ipv4Addr one = allocZeroed<Ipv4Addr>(1);
+    if one == null { return Result::Err(DnsError::OutOfMemory); }
+    int n = systemNameservers(one, 1);
+    Ipv4Addr ip = one[0];
+    free(one as *u8);
+    if n > 0 { return Result::Ok(ip); }
     return Result::Err(DnsError::NoNameserver);
 }
 
-fn dnsRandomTxid() => int {
+// RFC 5452: strictly requires OS CSPRNG TXID; never falls back to a fixed constant.
+fn dnsRandomTxid() => Result<int, DnsError> {
     *u8 b = allocZeroed<u8>(2);
-    if b == null { return 0x5A31; }
-    int out = 0x5A31;
+    if b == null { return Result::Err(DnsError::OutOfMemory); }
     match entropyBytesRaw(b, 2) {
-        Ok(x) => { out = ((b[0] as int) << 8) | (b[1] as int); },
-        Err(e) => {},
+        Ok(n) => {
+            if n != 2 {
+                zeroSensitiveRaw(b, 2);
+                free(b);
+                return Result::Err(DnsError::IoFailed("short entropy read"));
+            }
+            int out = ((b[0] as int) << 8) | (b[1] as int);
+            zeroSensitiveRaw(b, 2);
+            free(b);
+            return Result::Ok(out);
+        },
+        Err(_) => {
+            zeroSensitiveRaw(b, 2);
+            free(b);
+            return Result::Err(DnsError::IoFailed("OS entropy unavailable for DNS TXID"));
+        },
     }
-    free(b);
-    return out;
 }
 
-/// Sends a pre-encoded DNS query over UDP and verifies source IP, port, and TXID.
-///
-/// # Safety
-/// - `req` must expose `reqLen` readable bytes.
+/// Sends a pre-encoded DNS query over UDP with RFC 5452 source & question validation.
+/// Off-path spoofed packets do NOT consume the legitimate receive try budget.
 pub fn queryDnsUdp(Ipv4Addr server, int port, *u8 req, int reqLen, int expectedTxid, str queryName, int timeoutMs, int retries) => Result<Ipv4Addr, DnsError> {
-    if req == null || reqLen < 12 {
-        return Result::Err(DnsError::BadPacket("invalid query buffer"));
+    if req == null || reqLen < 12 || port <= 0 || port > 65535 {
+        return Result::Err(DnsError::BadPacket("invalid query buffer or port"));
     }
+    int effTimeout = if timeoutMs > 0 { timeoutMs } else { DNS_DEFAULT_TIMEOUT_MS };
     UdpSocket sock = UdpSocket();
     match sock.bind(0, 0, 0, 0, 0) {
-        Ok(fd) => {},
-        Err(e) => { return Result::Err(DnsError::IoFailed("udp bind failed")); },
-    }
-    if timeoutMs > 0 {
-        sock.setRecvTimeout(timeoutMs);
+        Ok(_) => {},
+        Err(_) => { return Result::Err(DnsError::IoFailed("udp bind failed")); },
     }
     *u8 resp = allocZeroed<u8>(DNS_MAX_UDP_BYTES);
     if resp == null {
@@ -595,35 +788,43 @@ pub fn queryDnsUdp(Ipv4Addr server, int port, *u8 req, int reqLen, int expectedT
             free(resp);
             return Result::Err(DnsError::IoFailed("udp sendTo failed"));
         }
-        int tries = 0;
-        while tries < 4 {
+        int deadlineNs = monotonicNs() + effTimeout * 1000000;
+        int badFromServer = 0;
+        while badFromServer < 4 {
+            int remMs = (deadlineNs - monotonicNs()) / 1000000;
+            if remMs <= 0 { break; }
+            sock.setRecvTimeout(remMs);
             Ipv4Addr srcIp = Ipv4Addr { a: 0, b: 0, c: 0, d: 0 };
             int srcPort = 0;
             int n = sock.recvFrom(resp, DNS_MAX_UDP_BYTES, &srcIp, &srcPort);
-            if n <= 0 {
-                break;
+            if n <= 0 { break; }
+            // Drop off-path packets without incrementing `badFromServer`.
+            if !(srcIp.a == server.a && srcIp.b == server.b && srcIp.c == server.c && srcIp.d == server.d && srcPort == port) {
+                continue;
             }
-            if srcIp.a == server.a && srcIp.b == server.b && srcIp.c == server.c && srcIp.d == server.d && srcPort == port {
-                Result<Ipv4Addr, DnsError> dec = decodeDnsARecord(resp, n, expectedTxid, queryName);
-                match dec {
-                    Ok(ip) => {
-                        free(resp);
-                        return Result::Ok(ip);
-                    },
-                    Err(e) => {
-                        match e {
-                            BadPacket(msg) => {
-                                // Ignore spoofed / stale TXID packet on same socket.
-                            },
-                            _ => {
-                                free(resp);
-                                return Result::Err(e);
-                            },
-                        }
-                    },
-                }
+            match decodeDnsARecord(resp, n, expectedTxid, queryName) {
+                Ok(ip) => {
+                    free(resp);
+                    return Result::Ok(ip);
+                },
+                Err(e) => {
+                    match e {
+                        BadPacket(msg) => {
+                            if msg == "transaction ID mismatch" {
+                                // Ignore stale/spoofed TXID without failing immediately; keep bounded by deadline.
+                                badFromServer += 1;
+                                continue;
+                            }
+                            free(resp);
+                            return Result::Err(DnsError::BadPacket(msg));
+                        },
+                        _ => {
+                            free(resp);
+                            return Result::Err(e);
+                        },
+                    }
+                },
             }
-            tries += 1;
         }
         attempt += 1;
     }
@@ -631,36 +832,42 @@ pub fn queryDnsUdp(Ipv4Addr server, int port, *u8 req, int reqLen, int expectedT
     return Result::Err(DnsError::Timeout);
 }
 
-fn dnsRecvExact(*TcpStream stream, *u8 buf, int need) => bool {
+// Returns 0=ok, 1=timeout, 2=closed/error.
+fn dnsRecvExactDeadline(*TcpStream stream, *u8 buf, int need, int deadlineNs) => int {
     int got = 0;
     while got < need {
+        int remMs = (deadlineNs - monotonicNs()) / 1000000;
+        if remMs <= 0 { return 1; }
+        stream.setRecvTimeout(remMs);
         int n = stream.recv(&buf[got], need - got);
-        if n <= 0 { return false; }
+        if n == 0 { return 2; }
+        if n < 0 {
+            if monotonicNs() >= deadlineNs { return 1; }
+            return 2;
+        }
         got += n;
     }
-    return true;
+    return 0;
 }
 
-/// Sends a pre-encoded DNS query over TCP with RFC 1035 2-byte big-endian length framing.
-///
-/// # Safety
-/// - `req` must expose `reqLen` readable bytes.
+/// Sends a pre-encoded DNS query over TCP with RFC 1035 2-byte big-endian length framing
+/// and an overall monotonic deadline across partial reads.
 pub fn queryDnsTcp(Ipv4Addr server, int port, *u8 req, int reqLen, int expectedTxid, str queryName, int timeoutMs) => Result<Ipv4Addr, DnsError> {
-    if req == null || reqLen < 12 || reqLen > DNS_MAX_TCP_BYTES {
-        return Result::Err(DnsError::BadPacket("invalid TCP query length"));
+    if req == null || reqLen < 12 || reqLen > DNS_MAX_TCP_BYTES || port <= 0 || port > 65535 {
+        return Result::Err(DnsError::BadPacket("invalid TCP query length or port"));
     }
-    int fd = match tcpConnectTimeout(server.a, server.b, server.c, server.d, port, timeoutMs) {
+    int effTimeout = if timeoutMs > 0 { timeoutMs } else { DNS_DEFAULT_TIMEOUT_MS };
+    int deadlineNs = monotonicNs() + effTimeout * 1000000;
+    int fd = match tcpConnectTimeout(server.a, server.b, server.c, server.d, port, effTimeout) {
         Ok(h) => h,
-        Err(e) => { return Result::Err(DnsError::IoFailed("tcp connect failed")); },
+        Err(_) => { return Result::Err(DnsError::IoFailed("tcp connect failed")); },
     };
     TcpStream stream = TcpStream(fd);
-    if timeoutMs > 0 {
-        stream.setRecvTimeout(timeoutMs);
-        stream.setSendTimeout(timeoutMs);
-    }
+    stream.setSendTimeout(effTimeout);
+
     *u8 frame = alloc(reqLen + 2);
     if frame == null { return Result::Err(DnsError::OutOfMemory); }
-    dnsWriteU16Be(frame, 0, reqLen);
+    zx_core::writeU16Be(frame, reqLen);
     copy_bytes(&frame[2], req, reqLen);
     int total = reqLen + 2;
     int sent = 0;
@@ -676,51 +883,41 @@ pub fn queryDnsTcp(Ipv4Addr server, int port, *u8 req, int reqLen, int expectedT
 
     *u8 lenHdr = allocZeroed<u8>(2);
     if lenHdr == null { return Result::Err(DnsError::OutOfMemory); }
-    if !dnsRecvExact(&stream, lenHdr, 2) {
+    int hdrRc = dnsRecvExactDeadline(&stream, lenHdr, 2, deadlineNs);
+    if hdrRc != 0 {
         free(lenHdr);
-        return Result::Err(DnsError::Timeout);
+        return Result::Err(if hdrRc == 1 { DnsError::Timeout } else { DnsError::IoFailed("tcp connection closed") });
     }
-    int respLen = dnsReadU16Be(lenHdr, 0);
+    int respLen = zx_core::readU16Be(lenHdr);
     free(lenHdr);
     if respLen < 12 || respLen > DNS_MAX_TCP_BYTES {
         return Result::Err(DnsError::BadPacket("invalid TCP response length"));
     }
     *u8 resp = alloc(respLen);
     if resp == null { return Result::Err(DnsError::OutOfMemory); }
-    if !dnsRecvExact(&stream, resp, respLen) {
+    int bodyRc = dnsRecvExactDeadline(&stream, resp, respLen, deadlineNs);
+    if bodyRc != 0 {
         free(resp);
-        return Result::Err(DnsError::IoFailed("truncated TCP DNS response"));
+        return Result::Err(if bodyRc == 1 { DnsError::Timeout } else { DnsError::IoFailed("truncated TCP DNS response") });
     }
     Result<Ipv4Addr, DnsError> res = decodeDnsARecord(resp, respLen, expectedTxid, queryName);
     free(resp);
     return res;
 }
 
-/// Resolves `host` to an IPv4 address using explicit `DnsConfig`.
-pub fn resolveIpv4WithConfig(str host, DnsConfig cfg) => Result<Ipv4Addr, DnsError> {
-    match parseIpv4(host) {
-        Ok(ip) => { return Result::Ok(ip); },
-        Err(e) => {},
-    }
-    if cfg.useHostsFile {
-        match lookupHostsFile(host) {
-            Ok(ip) => { return Result::Ok(ip); },
-            Err(e) => {},
-        }
-    }
-    if !isValidDnsName(host) {
-        return Result::Err(DnsError::InvalidName(host));
-    }
+fn resolveIpv4WithCfgNoPrecheck(str host, DnsConfig cfg) => Result<Ipv4Addr, DnsError> {
+    int txid = match dnsRandomTxid() {
+        Ok(id) => id,
+        Err(e) => { return Result::Err(e); },
+    };
     *u8 req = allocZeroed<u8>(DNS_MAX_UDP_BYTES);
     if req == null { return Result::Err(DnsError::OutOfMemory); }
-    int txid = dnsRandomTxid();
     int reqLen = match encodeDnsQuery(host, txid, DNS_TYPE_A, req, DNS_MAX_UDP_BYTES) {
         Ok(n) => n,
         Err(e) => { free(req); return Result::Err(e); },
     };
     int port = if cfg.port > 0 && cfg.port <= 65535 { cfg.port } else { DNS_DEFAULT_PORT };
-    Result<Ipv4Addr, DnsError> udpRes = queryDnsUdp(cfg.server, port, req, reqLen, txid, host, cfg.timeoutMs, cfg.retries);
-    match udpRes {
+    match queryDnsUdp(cfg.server, port, req, reqLen, txid, host, cfg.timeoutMs, cfg.retries) {
         Ok(ip) => {
             free(req);
             return Result::Ok(ip);
@@ -745,34 +942,75 @@ pub fn resolveIpv4WithConfig(str host, DnsConfig cfg) => Result<Ipv4Addr, DnsErr
     }
 }
 
+/// Resolves `host` to an IPv4 address using explicit `DnsConfig`.
+pub fn resolveIpv4WithConfig(str host, DnsConfig cfg) => Result<Ipv4Addr, DnsError> {
+    match parseIpv4(host) {
+        Ok(ip) => { return Result::Ok(ip); },
+        Err(_) => {},
+    }
+    if cfg.useHostsFile {
+        match lookupHostsFile(host) {
+            Ok(ip) => { return Result::Ok(ip); },
+            Err(_) => {},
+        }
+    }
+    if !isValidDnsName(host) {
+        return Result::Err(DnsError::InvalidName(host));
+    }
+    return resolveIpv4WithCfgNoPrecheck(host, cfg);
+}
+
 /// Resolves `host` against an explicit IPv4 DNS server.
 pub fn resolveIpv4WithServer(str host, Ipv4Addr server, int port = DNS_DEFAULT_PORT, int timeoutMs = DNS_DEFAULT_TIMEOUT_MS) => Result<Ipv4Addr, DnsError> {
     return resolveIpv4WithConfig(host, dnsConfigForServer(server, port: port, timeoutMs: timeoutMs));
 }
 
-/// Resolves `host` using IPv4 literal fast-path, OS `hosts`, then `ZYNX_DNS_SERVERS` / `/etc/resolv.conf`.
+/// Resolves `host` using IPv4 literal fast-path, OS `hosts`, then all discovered system nameservers.
 pub fn resolveIpv4(str host, int timeoutMs = DNS_DEFAULT_TIMEOUT_MS) => Result<Ipv4Addr, DnsError> {
     match parseIpv4(host) {
         Ok(ip) => { return Result::Ok(ip); },
-        Err(e) => {},
+        Err(_) => {},
     }
     match lookupHostsFile(host) {
         Ok(ip) => { return Result::Ok(ip); },
-        Err(e) => {},
+        Err(_) => {},
     }
     if !isValidDnsName(host) {
         return Result::Err(DnsError::InvalidName(host));
     }
-    Ipv4Addr ns = match systemNameserver() {
-        Ok(ip) => ip,
-        Err(e) => { return Result::Err(e); },
-    };
-    return resolveIpv4WithConfig(host, DnsConfig {
-        server: ns,
-        port: DNS_DEFAULT_PORT,
-        timeoutMs: if timeoutMs > 0 { timeoutMs } else { DNS_DEFAULT_TIMEOUT_MS },
-        retries: DNS_DEFAULT_RETRIES,
-        tcpFallback: true,
-        useHostsFile: false,
-    });
+    *Ipv4Addr servers = allocZeroed<Ipv4Addr>(DNS_MAX_NAMESERVERS);
+    if servers == null { return Result::Err(DnsError::OutOfMemory); }
+    int count = systemNameservers(servers, DNS_MAX_NAMESERVERS);
+    if count == 0 {
+        free(servers as *u8);
+        return Result::Err(DnsError::NoNameserver);
+    }
+    int effTimeout = if timeoutMs > 0 { timeoutMs } else { DNS_DEFAULT_TIMEOUT_MS };
+    DnsError lastErr = DnsError::Timeout;
+    int i = 0;
+    while i < count {
+        DnsConfig cfg = DnsConfig {
+            server: servers[i],
+            port: DNS_DEFAULT_PORT,
+            timeoutMs: effTimeout,
+            retries: DNS_DEFAULT_RETRIES,
+            tcpFallback: true,
+            useHostsFile: false,
+        };
+        match resolveIpv4WithCfgNoPrecheck(host, cfg) {
+            Ok(ip) => { free(servers as *u8); return Result::Ok(ip); },
+            Err(e) => {
+                lastErr = e;
+                // Do not retry secondary servers for authoritative NXDOMAIN / InvalidName.
+                match e {
+                    NxDomain => { free(servers as *u8); return Result::Err(e); },
+                    InvalidName(n) => { free(servers as *u8); return Result::Err(DnsError::InvalidName(n)); },
+                    _ => {},
+                }
+            },
+        }
+        i += 1;
+    }
+    free(servers as *u8);
+    return Result::Err(lastErr);
 }

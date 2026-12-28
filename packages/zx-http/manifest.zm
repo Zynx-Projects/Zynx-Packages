@@ -1,7 +1,8 @@
 name = "zx-http"
-version = "0.2.0"
+version = "0.2.1"
 kind = "lib"
 exports = ["src/lib.zx"]
 
 [dependencies]
+zx-core = "0.1.0"
 zx-dns = "0.1.0"

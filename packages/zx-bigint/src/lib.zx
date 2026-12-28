@@ -1,0 +1,3154 @@
+//! Official zero-dependency arbitrary-precision integer package (`zx-bigint` 0.1.0).
+//!
+//! Designed for Zynx v0.6 (signed 64-bit `int`, arithmetic `>>`, no 128-bit widening multiply)
+//! using radix-`2^30` limbs and verified against authoritative specifications & papers:
+//! - Knuth, *TAOCP Vol. 2* §4.3.1 Algorithm D (multi-precision division w/ Step D6 add-back)
+//! - Karatsuba & Ofman (1962) multiplication above 32 limbs
+//! - Montgomery (1985) & Koç, Acar & Kaliski (1996) CIOS modular multiplication
+//! - Joye & Yen (2002) Montgomery Powering Ladder constant-time exponentiation
+//! - Barrett (1986) reduction (supports even moduli)
+//! - HAC Algorithms 14.54 / 14.61 Binary GCD & Extended GCD
+//! - RFC 8017 §4.1/§4.2 (`I2OSP` / `OS2IP`)
+//! - NIST FIPS 186-5 Appendix B.3 / B.3.3 (Miller-Rabin + Strong Lucas / Baillie-PSW).
+
+import "std/entropy";
+import "std/mem";
+import "std/result";
+
+// ===== Section: core.zx =====
+//! Core radix-`2^30` arbitrary-precision signed integer type and constant-time
+//! limb primitives for `zx-bigint`.
+//!
+//! Limb design rationale (Zynx v0.6 constraints: signed 64-bit `int`, arithmetic `>>`,
+//! no 128-bit widening multiply intrinsic):
+//! - `LIMB_BITS = 30`, `LIMB_BASE = 2^30`, `LIMB_MASK = 0x3FFFFFFF`.
+//! - Single multiply-add bound: `(2^30 - 1)^2 + 2*(2^30 - 1) = 2^60 - 1 < 2^63 - 1`.
+//! - Two-limb Knuth Algorithm D dividend: `u_j * 2^30 + u_{j-1} < 2^60 < 2^63 - 1`,
+//!   so native signed `/` and `%` compute exact unsigned trial quotients with zero overflow.
+//! - Decimal chunks use `DEC_CHUNK_BASE = 10^9 < 2^30`.
+//!
+//! Constant-time caveat:
+//! Without compiler optimization barriers / volatile intrinsics in Zynx v0.6,
+//! constant-time helpers express source-level branchless intent only.
+
+
+/// Bits stored per limb (`30`).
+pub val int LIMB_BITS = 30;
+/// Limb radix (`2^30 = 1073741824`).
+pub val int LIMB_BASE = 1 << 30;
+/// Bitmask for a single limb (`0x3FFFFFFF`).
+pub val int LIMB_MASK = 0x3FFFFFFF;
+/// Decimal conversion chunk radix (`10^9 < 2^30`).
+pub val int DEC_CHUNK_BASE = 1000000000;
+/// Decimal digits per chunk (`9`).
+pub val int DEC_CHUNK_DIGITS = 9;
+/// Schoolbook-to-Karatsuba crossover threshold (in limbs; `32` limbs ≈ 960 bits).
+pub val int KARATSUBA_THRESHOLD = 32;
+
+/// Minimum signed 64-bit integer (`-9223372036854775808`).
+pub val int BI_MIN_I64 = 1 << 63;
+/// Maximum signed 64-bit integer (`9223372036854775807`).
+pub val int BI_MAX_I64 = ~BI_MIN_I64;
+
+/// Error variants returned by `zx-bigint` operations.
+pub enum BigIntError {
+    InvalidInput,
+    InvalidEncoding,
+    DivisionByZero,
+    NegativeExponent,
+    EvenModulus,
+    NoInverse,
+    IntegerTooLarge,
+    BufferTooSmall,
+    RngUnavailable,
+    RngFailed,
+    OutOfMemory,
+}
+
+// --- Self-contained private unsigned/zero helpers (keeps zx-bigint zero-dependency) ---
+
+fn biLshr64(int x, int n) => int {
+    if n <= 0 { return x; }
+    if n >= 64 { return 0; }
+    int mask = (1 << (64 - n)) - 1;
+    return (x >> n) & mask;
+}
+
+fn biUlt64(int a, int b) => bool => (a ^ BI_MIN_I64) < (b ^ BI_MIN_I64);
+
+fn biZeroLimbs(*int p, int count) => void {
+    if p == null || count <= 0 {
+        return;
+    }
+    int i = 0;
+    while i < count {
+        p[i] = 0;
+        i += 1;
+    }
+}
+
+fn biSecureZeroLimbs(*int p, int count) => void {
+    if p == null || count <= 0 {
+        return;
+    }
+    zeroSensitiveRaw(p as *u8, count * 8);
+}
+
+fn biCopyLimbs(*int dst, *int src, int count) => void {
+    if dst == null || src == null || count <= 0 || dst == src {
+        return;
+    }
+    copy_bytes(dst as *u8, src as *u8, count * 8);
+}
+
+fn biMaxInt(int a, int b) => int => if a >= b { a } else { b };
+fn biMinInt(int a, int b) => int => if a <= b { a } else { b };
+
+// --- Constant-time word & limb primitives ---
+
+/// Returns `-1` (all ones) if `x == 0`, else `0`.
+pub fn ctIsZeroMask(int x) => int {
+    int nz = x | (0 - x);
+    return (~nz) >> 63;
+}
+
+/// Returns `-1` if `x != 0`, else `0`.
+pub fn ctNonZeroMask(int x) => int {
+    int nz = x | (0 - x);
+    return nz >> 63;
+}
+
+/// Returns `-1` if unsigned 64-bit `a < b`, else `0` (Hacker's Delight borrow bit).
+pub fn ctUlt64Mask(int a, int b) => int {
+    int borrow = ((~a) & b) | (((~a) | b) & (a - b));
+    return borrow >> 63;
+}
+
+/// Returns `-1` if `a < b` for non-negative integers in `[0, 2^62 - 1]`, else `0`.
+pub fn ctLtNonNegMask(int a, int b) => int {
+    return (a - b) >> 63;
+}
+
+/// Branchlessly selects `a` when `mask == -1`, or `b` when `mask == 0`.
+pub fn ctSelectInt(int mask, int a, int b) => int {
+    return b ^ (mask & (a ^ b));
+}
+
+/// Branchlessly swaps `a[0..len)` and `b[0..len)` when `swapMask == -1` (no-op for `0`).
+pub fn ctCondSwapLimbs(*int a, *int b, int len, int swapMask) => void {
+    if a == null || b == null || len <= 0 || a == b {
+        return;
+    }
+    int i = 0;
+    while i < len {
+        int diff = (a[i] ^ b[i]) & swapMask;
+        a[i] = a[i] ^ diff;
+        b[i] = b[i] ^ diff;
+        i += 1;
+    }
+}
+
+/// Branchlessly copies `src[0..len)` into `dst[0..len)` when `condMask == -1`.
+pub fn ctCopyIfLimbs(*int dst, *int src, int len, int condMask) => void {
+    if dst == null || src == null || len <= 0 || dst == src {
+        return;
+    }
+    int i = 0;
+    while i < len {
+        dst[i] = dst[i] ^ (condMask & (dst[i] ^ src[i]));
+        i += 1;
+    }
+}
+
+/// Constant-time limb equality check over `a[0..len)` and `b[0..len)`.
+pub fn ctEqLimbs(*int a, *int b, int len) => bool {
+    if len < 0 { return false; }
+    if len == 0 { return true; }
+    if a == null || b == null { return false; }
+    int acc = 0;
+    int i = 0;
+    while i < len {
+        acc = acc | (a[i] ^ b[i]);
+        i += 1;
+    }
+    return acc == 0;
+}
+
+/// Constant-time raw magnitude comparison of equal-length non-negative limb arrays:
+/// returns `true` if `a[0..len) >= b[0..len)`.
+pub fn ctGeLimbsRaw(*int a, *int b, int len) => bool {
+    int borrow = 0;
+    int i = 0;
+    while i < len {
+        int d = a[i] - b[i] - borrow;
+        borrow = (d >> 63) & 1;
+        i += 1;
+    }
+    return borrow == 0;
+}
+
+// --- BigInt RAII class ---
+
+/// Arbitrary-precision signed integer stored in little-endian radix-`2^30` limbs.
+///
+/// Invariants:
+/// - `len == 0` represents `0` and always has `neg == false`.
+/// - When `len > 0`, `limbs[len - 1] != 0` and every `limbs[i] ∈ [0, 2^30 - 1]`.
+/// - Destructor securely zeros all allocated limb capacity before freeing.
+pub class BigInt {
+    pub int len;
+    pub int cap;
+    pub bool neg;
+    pub *int limbs;
+
+    /// Constructs `BigInt` initialized to `0` (no heap allocation).
+    pub BigInt() {
+        this.len = 0;
+        this.cap = 0;
+        this.neg = false;
+        this.limbs = null;
+    }
+
+    ~BigInt() {
+        if this.limbs != null {
+            biSecureZeroLimbs(this.limbs, this.cap);
+            free(this.limbs as *u8);
+            this.limbs = null;
+        }
+        this.len = 0;
+        this.cap = 0;
+        this.neg = false;
+    }
+
+    /// Securely wipes all allocated limbs and sets value to `0`.
+    pub fn zeroize() => void {
+        if this.limbs != null {
+            biSecureZeroLimbs(this.limbs, this.cap);
+        }
+        this.len = 0;
+        this.neg = false;
+    }
+
+    /// Sets value to `0` without releasing capacity.
+    pub fn setZero() => void {
+        this.len = 0;
+        this.neg = false;
+    }
+
+    /// Trims leading zero limbs and normalizes `-0` to `+0`.
+    pub fn normalize() => void {
+        while this.len > 0 && this.limbs[this.len - 1] == 0 {
+            this.len -= 1;
+        }
+        if this.len == 0 {
+            this.neg = false;
+        }
+    }
+
+    /// Ensures backing storage holds at least `need` limbs while preserving `0..this.len`.
+    pub fn reserve(int need) => Result<int, BigIntError> {
+        if need < 0 {
+            return Result::Err(BigIntError::InvalidInput);
+        }
+        if need <= this.cap && (need == 0 || this.limbs != null) {
+            return Result::Ok(this.cap);
+        }
+        if need > (BI_MAX_I64 >> 3) {
+            return Result::Err(BigIntError::OutOfMemory);
+        }
+        int ncap = if this.cap <= 0 { 4 } else { this.cap };
+        while ncap < need {
+            if ncap > (BI_MAX_I64 >> 4) {
+                ncap = need;
+                break;
+            }
+            ncap = ncap * 2;
+        }
+        *int np = allocZeroed<int>(ncap);
+        if np == null {
+            return Result::Err(BigIntError::OutOfMemory);
+        }
+        if this.limbs != null {
+            if this.len > 0 {
+                biCopyLimbs(np, this.limbs, this.len);
+            }
+            biSecureZeroLimbs(this.limbs, this.cap);
+            free(this.limbs as *u8);
+        }
+        this.limbs = np;
+        this.cap = ncap;
+        return Result::Ok(ncap);
+    }
+
+    /// Sets value to `1`.
+    pub fn setOne() => Result<int, BigIntError> {
+        match this.reserve(1) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        this.limbs[0] = 1;
+        this.len = 1;
+        this.neg = false;
+        return Result::Ok(1);
+    }
+
+    /// Sets value from a signed 64-bit integer (handles `INT64_MIN` safely).
+    pub fn setInt(int v) => Result<int, BigIntError> {
+        if v == 0 {
+            this.setZero();
+            return Result::Ok(0);
+        }
+        bool isNeg = v < 0;
+        int mag = 0;
+        if isNeg {
+            // Two's complement negate gives exact unsigned magnitude in `mag` (even for INT64_MIN).
+            mag = 0 - v;
+        } else {
+            mag = v;
+        }
+        match this.reserve(3) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        int n = 0;
+        int cur = mag;
+        while cur != 0 {
+            this.limbs[n] = cur & LIMB_MASK;
+            n += 1;
+            cur = biLshr64(cur, LIMB_BITS);
+        }
+        this.len = n;
+        this.neg = isNeg;
+        return Result::Ok(n);
+    }
+
+    /// Copies the value of `src` into `this` (safe when `this == src`).
+    pub fn copyFrom(*BigInt src) => Result<int, BigIntError> {
+        if src == null {
+            return Result::Err(BigIntError::InvalidInput);
+        }
+        if this == src {
+            return Result::Ok(this.len);
+        }
+        if src.len == 0 {
+            this.setZero();
+            return Result::Ok(0);
+        }
+        match this.reserve(src.len) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        biCopyLimbs(this.limbs, src.limbs, src.len);
+        this.len = src.len;
+        this.neg = src.neg;
+        return Result::Ok(this.len);
+    }
+
+    pub fn isZero() => bool => this.len == 0;
+    pub fn isOne() => bool => !this.neg && this.len == 1 && this.limbs[0] == 1;
+    pub fn isNegative() => bool => this.neg && this.len > 0;
+    pub fn isEven() => bool => this.len == 0 || (this.limbs[0] & 1) == 0;
+    pub fn isOdd() => bool => this.len > 0 && (this.limbs[0] & 1) == 1;
+
+    /// Returns the bit length of `|this|` (`0` for value `0`).
+    pub fn bitLen() => int {
+        if this.len == 0 {
+            return 0;
+        }
+        int top = this.limbs[this.len - 1];
+        int bits = (this.len - 1) * LIMB_BITS;
+        while top != 0 {
+            bits += 1;
+            top = top >> 1;
+        }
+        return bits;
+    }
+
+    /// Returns bit `idx` (`0` or `1`) of `|this|`, or `0` if out of range / negative `idx`.
+    pub fn getBit(int idx) => int {
+        if idx < 0 || this.len == 0 {
+            return 0;
+        }
+        int limbIdx = idx / LIMB_BITS;
+        if limbIdx >= this.len {
+            return 0;
+        }
+        int bitOff = idx % LIMB_BITS;
+        return (this.limbs[limbIdx] >> bitOff) & 1;
+    }
+
+    /// Sets bit `idx` of `|this|` to `1` (extends magnitude if needed).
+    pub fn setBit(int idx) => Result<int, BigIntError> {
+        if idx < 0 {
+            return Result::Err(BigIntError::InvalidInput);
+        }
+        int limbIdx = idx / LIMB_BITS;
+        int bitOff = idx % LIMB_BITS;
+        int need = limbIdx + 1;
+        if need > this.len {
+            match this.reserve(need) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+            int k = this.len;
+            while k < need {
+                this.limbs[k] = 0;
+                k += 1;
+            }
+            this.len = need;
+        }
+        this.limbs[limbIdx] = this.limbs[limbIdx] | (1 << bitOff);
+        return Result::Ok(this.len);
+    }
+
+    /// Converts `this` to a signed 64-bit `int` if it fits in `[INT64_MIN, INT64_MAX]`.
+    pub fn toIntChecked() => Result<int, BigIntError> {
+        if this.len == 0 {
+            return Result::Ok(0);
+        }
+        if this.len > 3 {
+            return Result::Err(BigIntError::IntegerTooLarge);
+        }
+        int mag = 0;
+        int i = this.len - 1;
+        while i >= 0 {
+            if i == 2 && this.limbs[2] > 0xF {
+                return Result::Err(BigIntError::IntegerTooLarge);
+            }
+            mag = (mag << LIMB_BITS) | this.limbs[i];
+            i -= 1;
+        }
+        if !this.neg {
+            if biUlt64(BI_MAX_I64, mag) {
+                return Result::Err(BigIntError::IntegerTooLarge);
+            }
+            return Result::Ok(mag);
+        }
+        if biUlt64(BI_MIN_I64, mag) {
+            return Result::Err(BigIntError::IntegerTooLarge);
+        }
+        if mag == BI_MIN_I64 {
+            return Result::Ok(BI_MIN_I64);
+        }
+        return Result::Ok(0 - mag);
+    }
+
+    /// Compares `|this|` against `|other|`, returning `-1`, `0`, or `1`.
+    pub fn cmpAbs(*BigInt other) => int {
+        if other == null { return 1; }
+        if this.len != other.len {
+            return if this.len < other.len { -1 } else { 1 };
+        }
+        int i = this.len - 1;
+        while i >= 0 {
+            if this.limbs[i] != other.limbs[i] {
+                return if this.limbs[i] < other.limbs[i] { -1 } else { 1 };
+            }
+            i -= 1;
+        }
+        return 0;
+    }
+
+    /// Compares signed `this` against `other`, returning `-1`, `0`, or `1`.
+    pub fn cmp(*BigInt other) => int {
+        if other == null { return 1; }
+        if this.len == 0 && other.len == 0 { return 0; }
+        if this.neg != other.neg {
+            return if this.neg { -1 } else { 1 };
+        }
+        int magCmp = this.cmpAbs(other);
+        return if this.neg { 0 - magCmp } else { magCmp };
+    }
+}
+
+/// Allocates a new heap-owned `BigInt` initialized from signed 64-bit `v` (caller must `delete`).
+pub fn bigIntFromInt(int v) => Result<*BigInt, BigIntError> {
+    *BigInt b = new BigInt();
+    if b == null {
+        return Result::Err(BigIntError::OutOfMemory);
+    }
+    match b.setInt(v) {
+        Ok(_) => { return Result::Ok(b); },
+        Err(e) => {
+            delete b;
+            return Result::Err(e);
+        },
+    }
+}
+
+// ===== Section: arith.zx =====
+//! Arbitrary-precision arithmetic for `zx-bigint`:
+//! - Addition, subtraction, shifts, bitwise ops
+//! - Schoolbook and Karatsuba-Ofman (1962) multiplication
+//! - Single-limb fast division & Knuth TAOCP Vol. 2 §4.3.1 Algorithm D division
+//!   (with Step D6 add-back correction; zero 128-bit emulation required at radix `2^30`).
+
+
+// --- Raw magnitude limb kernels ---
+
+fn biNormLen(*int a, int len) => int {
+    int n = len;
+    while n > 0 && a[n - 1] == 0 {
+        n -= 1;
+    }
+    return n;
+}
+
+fn biCmpAbsRaw(*int a, int aLen, *int b, int bLen) => int {
+    if aLen != bLen {
+        return if aLen < bLen { -1 } else { 1 };
+    }
+    int i = aLen - 1;
+    while i >= 0 {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 };
+        }
+        i -= 1;
+    }
+    return 0;
+}
+
+fn biAbsAddRaw(*int a, int aLen, *int b, int bLen, *int out) => int {
+    int maxLen = biMaxInt(aLen, bLen);
+    int carry = 0;
+    int i = 0;
+    while i < maxLen {
+        int av = if i < aLen { a[i] } else { 0 };
+        int bv = if i < bLen { b[i] } else { 0 };
+        int sum = av + bv + carry;
+        out[i] = sum & LIMB_MASK;
+        carry = sum >> LIMB_BITS;
+        i += 1;
+    }
+    if carry != 0 {
+        out[maxLen] = carry;
+        return maxLen + 1;
+    }
+    return biNormLen(out, maxLen);
+}
+
+// Precondition: |a| >= |b|.
+fn biAbsSubRaw(*int a, int aLen, *int b, int bLen, *int out) => int {
+    int borrow = 0;
+    int i = 0;
+    while i < aLen {
+        int bv = if i < bLen { b[i] } else { 0 };
+        int diff = a[i] - bv - borrow;
+        if diff < 0 {
+            out[i] = diff + LIMB_BASE;
+            borrow = 1;
+        } else {
+            out[i] = diff;
+            borrow = 0;
+        }
+        i += 1;
+    }
+    return biNormLen(out, aLen);
+}
+
+// Precondition: `out` has capacity `aLen + bLen` and does NOT alias `a` or `b`.
+fn biMulSchoolbookRaw(*int a, int aLen, *int b, int bLen, *int out) => int {
+    int total = aLen + bLen;
+    biZeroLimbs(out, total);
+    if aLen == 0 || bLen == 0 {
+        return 0;
+    }
+    int i = 0;
+    while i < aLen {
+        int ai = a[i];
+        if ai != 0 {
+            int carry = 0;
+            int j = 0;
+            while j < bLen {
+                // Max: (2^30 - 1)^2 + 2*(2^30 - 1) = 2^60 - 1 < 2^63 - 1.
+                int sum = out[i + j] + ai * b[j] + carry;
+                out[i + j] = sum & LIMB_MASK;
+                carry = sum >> LIMB_BITS;
+                j += 1;
+            }
+            out[i + bLen] = carry;
+        }
+        i += 1;
+    }
+    return biNormLen(out, total);
+}
+
+// Recursive Karatsuba-Ofman (1962) multiplication for non-negative limb arrays.
+// Precondition: `out` has capacity `aLen + bLen` and does NOT alias `a` or `b`.
+fn biMulKaratsubaRaw(*int a, int aLen, *int b, int bLen, *int out) => Result<int, BigIntError> {
+    if aLen == 0 || bLen == 0 {
+        return Result::Ok(0);
+    }
+    if aLen < KARATSUBA_THRESHOLD || bLen < KARATSUBA_THRESHOLD {
+        return Result::Ok(biMulSchoolbookRaw(a, aLen, b, bLen, out));
+    }
+    int half = biMaxInt(aLen, bLen) / 2;
+    if half >= aLen {
+        // Unbalanced: split only `b`.
+        int b0Len = biNormLen(b, half);
+        int b1Len = bLen - half;
+        int total = aLen + bLen;
+        biZeroLimbs(out, total);
+        *int tmp = allocZeroed<int>(aLen + biMaxInt(b0Len, b1Len));
+        if tmp == null { return Result::Err(BigIntError::OutOfMemory); }
+        int l0 = 0;
+        match biMulKaratsubaRaw(a, aLen, b, b0Len, out) {
+            Ok(n) => { l0 = n; },
+            Err(e) => { biSecureZeroLimbs(tmp, aLen + biMaxInt(b0Len, b1Len)); free(tmp as *u8); return Result::Err(e); },
+        }
+        int l1 = 0;
+        match biMulKaratsubaRaw(a, aLen, &b[half], b1Len, tmp) {
+            Ok(n) => { l1 = n; },
+            Err(e) => { biSecureZeroLimbs(tmp, aLen + biMaxInt(b0Len, b1Len)); free(tmp as *u8); return Result::Err(e); },
+        }
+        int carry = 0;
+        int k = 0;
+        while k < l1 {
+            int sum = out[half + k] + tmp[k] + carry;
+            out[half + k] = sum & LIMB_MASK;
+            carry = sum >> LIMB_BITS;
+            k += 1;
+        }
+        while carry != 0 {
+            int sum = out[half + k] + carry;
+            out[half + k] = sum & LIMB_MASK;
+            carry = sum >> LIMB_BITS;
+            k += 1;
+        }
+        biSecureZeroLimbs(tmp, aLen + biMaxInt(b0Len, b1Len));
+        free(tmp as *u8);
+        return Result::Ok(biNormLen(out, total));
+    }
+    if half >= bLen {
+        return biMulKaratsubaRaw(b, bLen, a, aLen, out);
+    }
+
+    int a0Len = biNormLen(a, half);
+    int a1Len = aLen - half;
+    int b0Len = biNormLen(b, half);
+    int b1Len = bLen - half;
+    int total = aLen + bLen;
+    biZeroLimbs(out, total);
+
+    int saCap = biMaxInt(a0Len, a1Len) + 1;
+    int sbCap = biMaxInt(b0Len, b1Len) + 1;
+    int z1Cap = saCap + sbCap;
+    int z2Cap = a1Len + b1Len;
+    int scratchCap = saCap + sbCap + z1Cap + z2Cap;
+    *int scratch = allocZeroed<int>(scratchCap);
+    if scratch == null {
+        return Result::Err(BigIntError::OutOfMemory);
+    }
+    *int sa = scratch;
+    *int sb = &scratch[saCap];
+    *int z1 = &scratch[saCap + sbCap];
+    *int z2 = &scratch[saCap + sbCap + z1Cap];
+
+    // z0 = a0 * b0 written directly into out[0..a0Len+b0Len).
+    int z0Len = 0;
+    match biMulKaratsubaRaw(a, a0Len, b, b0Len, out) {
+        Ok(n) => { z0Len = n; },
+        Err(e) => { biSecureZeroLimbs(scratch, scratchCap); free(scratch as *u8); return Result::Err(e); },
+    }
+    // z2 = a1 * b1.
+    int z2Len = 0;
+    match biMulKaratsubaRaw(&a[half], a1Len, &b[half], b1Len, z2) {
+        Ok(n) => { z2Len = n; },
+        Err(e) => { biSecureZeroLimbs(scratch, scratchCap); free(scratch as *u8); return Result::Err(e); },
+    }
+    // sa = a0 + a1, sb = b0 + b1, z1 = sa * sb.
+    int saLen = biAbsAddRaw(a, a0Len, &a[half], a1Len, sa);
+    int sbLen = biAbsAddRaw(b, b0Len, &b[half], b1Len, sb);
+    int z1Len = 0;
+    match biMulKaratsubaRaw(sa, saLen, sb, sbLen, z1) {
+        Ok(n) => { z1Len = n; },
+        Err(e) => { biSecureZeroLimbs(scratch, scratchCap); free(scratch as *u8); return Result::Err(e); },
+    }
+    // z1 = z1 - z0 - z2 (mathematically >= 0).
+    z1Len = biAbsSubRaw(z1, z1Len, out, z0Len, z1);
+    z1Len = biAbsSubRaw(z1, z1Len, z2, z2Len, z1);
+
+    // Add z2 at offset 2*half.
+    int off2 = half * 2;
+    int carry = 0;
+    int k = 0;
+    while k < z2Len {
+        int sum = out[off2 + k] + z2[k] + carry;
+        out[off2 + k] = sum & LIMB_MASK;
+        carry = sum >> LIMB_BITS;
+        k += 1;
+    }
+    while carry != 0 {
+        int sum = out[off2 + k] + carry;
+        out[off2 + k] = sum & LIMB_MASK;
+        carry = sum >> LIMB_BITS;
+        k += 1;
+    }
+
+    // Add z1 at offset half.
+    carry = 0;
+    k = 0;
+    while k < z1Len {
+        int sum = out[half + k] + z1[k] + carry;
+        out[half + k] = sum & LIMB_MASK;
+        carry = sum >> LIMB_BITS;
+        k += 1;
+    }
+    while carry != 0 {
+        int sum = out[half + k] + carry;
+        out[half + k] = sum & LIMB_MASK;
+        carry = sum >> LIMB_BITS;
+        k += 1;
+    }
+
+    biSecureZeroLimbs(scratch, scratchCap);
+    free(scratch as *u8);
+    return Result::Ok(biNormLen(out, total));
+}
+
+// --- Public signed BigInt arithmetic ---
+
+/// Computes `out = |a| + |b|` (non-negative). Safe when `out` aliases `a` or `b`.
+pub fn absAddInto(*BigInt a, *BigInt b, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || out == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    int maxLen = biMaxInt(a.len, b.len);
+    if maxLen == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    match out.reserve(maxLen + 1) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    out.len = biAbsAddRaw(a.limbs, a.len, b.limbs, b.len, out.limbs);
+    out.neg = false;
+    return Result::Ok(out.len);
+}
+
+/// Computes `out = |a| - |b|` (requires `|a| >= |b|`). Safe when `out` aliases `a` or `b`.
+pub fn absSubInto(*BigInt a, *BigInt b, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || out == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if a.cmpAbs(b) < 0 {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if a.len == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    match out.reserve(a.len) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    out.len = biAbsSubRaw(a.limbs, a.len, b.limbs, b.len, out.limbs);
+    out.neg = false;
+    return Result::Ok(out.len);
+}
+
+/// Computes signed `out = a + b`. Safe when `out` aliases `a` or `b`.
+pub fn addInto(*BigInt a, *BigInt b, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || out == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if a.len == 0 { return out.copyFrom(b); }
+    if b.len == 0 { return out.copyFrom(a); }
+    if a.neg == b.neg {
+        bool resNeg = a.neg;
+        int maxLen = biMaxInt(a.len, b.len);
+        match out.reserve(maxLen + 1) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        out.len = biAbsAddRaw(a.limbs, a.len, b.limbs, b.len, out.limbs);
+        out.neg = resNeg;
+        out.normalize();
+        return Result::Ok(out.len);
+    }
+    int c = a.cmpAbs(b);
+    if c == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    if c > 0 {
+        bool resNeg = a.neg;
+        match out.reserve(a.len) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        out.len = biAbsSubRaw(a.limbs, a.len, b.limbs, b.len, out.limbs);
+        out.neg = resNeg;
+        out.normalize();
+        return Result::Ok(out.len);
+    }
+    bool resNeg = b.neg;
+    match out.reserve(b.len) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    out.len = biAbsSubRaw(b.limbs, b.len, a.limbs, a.len, out.limbs);
+    out.neg = resNeg;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Computes signed `out = a - b`. Safe when `out` aliases `a` or `b`.
+pub fn subInto(*BigInt a, *BigInt b, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || out == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if b.len == 0 { return out.copyFrom(a); }
+    if a.len == 0 {
+        match out.copyFrom(b) {
+            Ok(n) => {
+                out.neg = !b.neg;
+                out.normalize();
+                return Result::Ok(n);
+            },
+            Err(e) => { return Result::Err(e); },
+        }
+    }
+    if a.neg != b.neg {
+        bool resNeg = a.neg;
+        int maxLen = biMaxInt(a.len, b.len);
+        match out.reserve(maxLen + 1) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        out.len = biAbsAddRaw(a.limbs, a.len, b.limbs, b.len, out.limbs);
+        out.neg = resNeg;
+        out.normalize();
+        return Result::Ok(out.len);
+    }
+    int c = a.cmpAbs(b);
+    if c == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    if c > 0 {
+        bool resNeg = a.neg;
+        match out.reserve(a.len) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        out.len = biAbsSubRaw(a.limbs, a.len, b.limbs, b.len, out.limbs);
+        out.neg = resNeg;
+        out.normalize();
+        return Result::Ok(out.len);
+    }
+    bool resNeg = !a.neg;
+    match out.reserve(b.len) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    out.len = biAbsSubRaw(b.limbs, b.len, a.limbs, a.len, out.limbs);
+    out.neg = resNeg;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Negates `x` in place (`0` stays non-negative).
+pub fn negateInPlace(*BigInt x) => void {
+    if x == null || x.len == 0 {
+        return;
+    }
+    x.neg = !x.neg;
+}
+
+/// Multiplies `a` by a single unsigned limb `m ∈ [0, 2^30 - 1]`. Alias-safe.
+pub fn mulLimbInto(*BigInt a, int m, *BigInt out) => Result<int, BigIntError> {
+    if a == null || out == null || m < 0 || m > LIMB_MASK {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if a.len == 0 || m == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    bool resNeg = a.neg;
+    match out.reserve(a.len + 1) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    int carry = 0;
+    int i = 0;
+    while i < a.len {
+        int prod = a.limbs[i] * m + carry;
+        out.limbs[i] = prod & LIMB_MASK;
+        carry = prod >> LIMB_BITS;
+        i += 1;
+    }
+    int n = a.len;
+    if carry != 0 {
+        out.limbs[n] = carry;
+        n += 1;
+    }
+    out.len = n;
+    out.neg = resNeg;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Multiplies `out = a * b` (uses Karatsuba above `KARATSUBA_THRESHOLD`). Alias-safe.
+pub fn mulInto(*BigInt a, *BigInt b, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || out == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if a.len == 0 || b.len == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    bool resNeg = a.neg != b.neg;
+    int total = a.len + b.len;
+    if out == a || out == b {
+        BigInt tmp = BigInt();
+        match tmp.reserve(total) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        int rLen = 0;
+        match biMulKaratsubaRaw(a.limbs, a.len, b.limbs, b.len, tmp.limbs) {
+            Ok(n) => { rLen = n; },
+            Err(e) => { return Result::Err(e); },
+        }
+        tmp.len = rLen;
+        tmp.neg = resNeg;
+        tmp.normalize();
+        return out.copyFrom(&tmp);
+    }
+    match out.reserve(total) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    int rLen = 0;
+    match biMulKaratsubaRaw(a.limbs, a.len, b.limbs, b.len, out.limbs) {
+        Ok(n) => { rLen = n; },
+        Err(e) => { return Result::Err(e); },
+    }
+    out.len = rLen;
+    out.neg = resNeg;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Multiplies `out = a * b` using regular schoolbook multiplication (non-Karatsuba). Alias-safe.
+pub fn mulSchoolbookInto(*BigInt a, *BigInt b, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || out == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if a.len == 0 || b.len == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    bool resNeg = a.neg != b.neg;
+    int total = a.len + b.len;
+    if out == a || out == b {
+        BigInt tmp = BigInt();
+        match tmp.reserve(total) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        tmp.len = biMulSchoolbookRaw(a.limbs, a.len, b.limbs, b.len, tmp.limbs);
+        tmp.neg = resNeg;
+        tmp.normalize();
+        return out.copyFrom(&tmp);
+    }
+    match out.reserve(total) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    out.len = biMulSchoolbookRaw(a.limbs, a.len, b.limbs, b.len, out.limbs);
+    out.neg = resNeg;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Shifts magnitude left by `bits >= 0`, preserving sign. Alias-safe.
+pub fn shlBitsInto(*BigInt a, int bits, *BigInt out) => Result<int, BigIntError> {
+    if a == null || out == null || bits < 0 {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if a.len == 0 || bits == 0 {
+        return out.copyFrom(a);
+    }
+    int limbShift = bits / LIMB_BITS;
+    int bitShift = bits % LIMB_BITS;
+    int outLen = a.len + limbShift + (if bitShift > 0 { 1 } else { 0 });
+    bool resNeg = a.neg;
+    match out.reserve(outLen) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    int oldLen = a.len;
+    if bitShift == 0 {
+        int i = oldLen - 1;
+        while i >= 0 {
+            out.limbs[i + limbShift] = a.limbs[i];
+            i -= 1;
+        }
+    } else {
+        int rShift = LIMB_BITS - bitShift;
+        int top = a.limbs[oldLen - 1] >> rShift;
+        int i = oldLen - 1;
+        while i > 0 {
+            out.limbs[i + limbShift] = ((a.limbs[i] << bitShift) & LIMB_MASK) | (a.limbs[i - 1] >> rShift);
+            i -= 1;
+        }
+        out.limbs[limbShift] = (a.limbs[0] << bitShift) & LIMB_MASK;
+        out.limbs[oldLen + limbShift] = top;
+    }
+    biZeroLimbs(out.limbs, limbShift);
+    out.len = outLen;
+    out.neg = resNeg;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Shifts magnitude right by `bits >= 0` (logical magnitude shift, preserving sign if non-zero). Alias-safe.
+pub fn shrBitsInto(*BigInt a, int bits, *BigInt out) => Result<int, BigIntError> {
+    if a == null || out == null || bits < 0 {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if a.len == 0 || bits == 0 {
+        return out.copyFrom(a);
+    }
+    int limbShift = bits / LIMB_BITS;
+    if limbShift >= a.len {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    int bitShift = bits % LIMB_BITS;
+    int newLen = a.len - limbShift;
+    bool resNeg = a.neg;
+    match out.reserve(newLen) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    if bitShift == 0 {
+        int i = 0;
+        while i < newLen {
+            out.limbs[i] = a.limbs[i + limbShift];
+            i += 1;
+        }
+    } else {
+        int lShift = LIMB_BITS - bitShift;
+        int i = 0;
+        while i < newLen - 1 {
+            out.limbs[i] = (a.limbs[i + limbShift] >> bitShift) | ((a.limbs[i + limbShift + 1] << lShift) & LIMB_MASK);
+            i += 1;
+        }
+        out.limbs[newLen - 1] = a.limbs[newLen - 1 + limbShift] >> bitShift;
+    }
+    out.len = newLen;
+    out.neg = resNeg;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Bitwise AND on non-negative `BigInt` operands.
+pub fn andInto(*BigInt a, *BigInt b, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || out == null || a.neg || b.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    int n = biMinInt(a.len, b.len);
+    if n == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    match out.reserve(n) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    int i = 0;
+    while i < n {
+        out.limbs[i] = a.limbs[i] & b.limbs[i];
+        i += 1;
+    }
+    out.len = n;
+    out.neg = false;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Bitwise OR on non-negative `BigInt` operands.
+pub fn orInto(*BigInt a, *BigInt b, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || out == null || a.neg || b.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    int n = biMaxInt(a.len, b.len);
+    if n == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    match out.reserve(n) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    int i = 0;
+    while i < n {
+        int av = if i < a.len { a.limbs[i] } else { 0 };
+        int bv = if i < b.len { b.limbs[i] } else { 0 };
+        out.limbs[i] = av | bv;
+        i += 1;
+    }
+    out.len = n;
+    out.neg = false;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Bitwise XOR on non-negative `BigInt` operands.
+pub fn xorInto(*BigInt a, *BigInt b, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || out == null || a.neg || b.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    int n = biMaxInt(a.len, b.len);
+    if n == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    match out.reserve(n) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    int i = 0;
+    while i < n {
+        int av = if i < a.len { a.limbs[i] } else { 0 };
+        int bv = if i < b.len { b.limbs[i] } else { 0 };
+        out.limbs[i] = av ^ bv;
+        i += 1;
+    }
+    out.len = n;
+    out.neg = false;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+// --- Division (single-limb & Knuth TAOCP Vol. 2 §4.3.1 Algorithm D) ---
+
+/// Divides `|a|` by a single non-zero limb `d ∈ [1, 2^30 - 1]`.
+/// `qOut` may be `null` if only the remainder is needed; `rOut` may be `null`.
+pub fn divModLimbInto(*BigInt a, int d, *BigInt qOut, *int rOut) => Result<int, BigIntError> {
+    if a == null || d <= 0 || d > LIMB_MASK {
+        return Result::Err(if d == 0 { BigIntError::DivisionByZero } else { BigIntError::InvalidInput });
+    }
+    if a.len == 0 {
+        if qOut != null { qOut.setZero(); }
+        if rOut != null { *rOut = 0; }
+        return Result::Ok(0);
+    }
+    bool resNeg = a.neg;
+    int aLen = a.len;
+    if qOut != null {
+        match qOut.reserve(aLen) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+    }
+    int rem = 0;
+    int i = aLen - 1;
+    while i >= 0 {
+        // rem < d < 2^30, so cur < 2^60 < 2^63 - 1.
+        int cur = (rem << LIMB_BITS) | a.limbs[i];
+        int q = cur / d;
+        rem = cur % d;
+        if qOut != null {
+            qOut.limbs[i] = q;
+        }
+        i -= 1;
+    }
+    if qOut != null {
+        qOut.len = aLen;
+        qOut.neg = resNeg;
+        qOut.normalize();
+    }
+    if rOut != null {
+        *rOut = rem;
+    }
+    return Result::Ok(rem);
+}
+
+/// Computes non-negative `qOut = floor(|a| / |b|)` and `rOut = |a| mod |b|`
+/// using Knuth TAOCP Vol. 2 §4.3.1 Algorithm D (with Step D6 add-back).
+/// Either `qOut` or `rOut` may be `null`; aliasing with `a` or `b` is safe.
+pub fn divModAbsInto(*BigInt a, *BigInt b, *BigInt qOut, *BigInt rOut) => Result<int, BigIntError> {
+    if a == null || b == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if b.len == 0 {
+        return Result::Err(BigIntError::DivisionByZero);
+    }
+    int cmp = a.cmpAbs(b);
+    if cmp < 0 {
+        if rOut != null {
+            match rOut.copyFrom(a) {
+                Ok(_) => { rOut.neg = false; },
+                Err(e) => { return Result::Err(e); },
+            }
+        }
+        if qOut != null { qOut.setZero(); }
+        return Result::Ok(0);
+    }
+    if cmp == 0 {
+        if qOut != null {
+            match qOut.setOne() {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+        }
+        if rOut != null { rOut.setZero(); }
+        return Result::Ok(1);
+    }
+    if b.len == 1 {
+        int rLimb = 0;
+        if qOut != null {
+            match divModLimbInto(a, b.limbs[0], qOut, &rLimb) {
+                Ok(_) => { qOut.neg = false; },
+                Err(e) => { return Result::Err(e); },
+            }
+        } else {
+            match divModLimbInto(a, b.limbs[0], null, &rLimb) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+        }
+        if rOut != null {
+            match rOut.setInt(rLimb) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+        }
+        return Result::Ok(if qOut != null { qOut.len } else { 0 });
+    }
+
+    int m = a.len;
+    int n = b.len;
+    int qLen = m - n + 1;
+
+    // Normalize divisor so vn[n-1] >= LIMB_BASE / 2.
+    int d = LIMB_BASE / (b.limbs[n - 1] + 1);
+    *int un = allocZeroed<int>(m + 1);
+    *int vn = allocZeroed<int>(n);
+    *int qBuf = allocZeroed<int>(qLen);
+    if un == null || vn == null || qBuf == null {
+        if un != null { free(un as *u8); }
+        if vn != null { free(vn as *u8); }
+        if qBuf != null { free(qBuf as *u8); }
+        return Result::Err(BigIntError::OutOfMemory);
+    }
+
+    // un = |a| * d
+    int carry = 0;
+    int i = 0;
+    while i < m {
+        int prod = a.limbs[i] * d + carry;
+        un[i] = prod & LIMB_MASK;
+        carry = prod >> LIMB_BITS;
+        i += 1;
+    }
+    un[m] = carry;
+
+    // vn = |b| * d
+    carry = 0;
+    i = 0;
+    while i < n {
+        int prod = b.limbs[i] * d + carry;
+        vn[i] = prod & LIMB_MASK;
+        carry = prod >> LIMB_BITS;
+        i += 1;
+    }
+
+    int vnTop = vn[n - 1];
+    int vnSecond = vn[n - 2];
+
+    // Step D2..D7: loop j from m - n down to 0.
+    int j = m - n;
+    while j >= 0 {
+        // Step D3: exact trial quotient in signed 64-bit (< 2^60).
+        int top2 = (un[j + n] << LIMB_BITS) | un[j + n - 1];
+        int qhat = top2 / vnTop;
+        int rhat = top2 % vnTop;
+        while qhat >= LIMB_BASE || qhat * vnSecond > (rhat << LIMB_BITS) + un[j + n - 2] {
+            qhat -= 1;
+            rhat += vnTop;
+            if rhat >= LIMB_BASE {
+                break;
+            }
+        }
+
+        // Step D4: multiply and subtract un[j..j+n] -= qhat * vn[0..n).
+        int borrow = 0;
+        int k = 0;
+        while k < n {
+            int p = qhat * vn[k] + borrow;
+            int cur = un[j + k] - (p & LIMB_MASK);
+            if cur < 0 {
+                un[j + k] = cur + LIMB_BASE;
+                borrow = (p >> LIMB_BITS) + 1;
+            } else {
+                un[j + k] = cur;
+                borrow = p >> LIMB_BITS;
+            }
+            k += 1;
+        }
+        int topDiff = un[j + n] - borrow;
+
+        // Step D5 & D6: if negative, add back vn and decrement qhat.
+        if topDiff < 0 {
+            qhat -= 1;
+            int addCarry = 0;
+            k = 0;
+            while k < n {
+                int sum = un[j + k] + vn[k] + addCarry;
+                un[j + k] = sum & LIMB_MASK;
+                addCarry = sum >> LIMB_BITS;
+                k += 1;
+            }
+            un[j + n] = topDiff + addCarry;
+        } else {
+            un[j + n] = topDiff;
+        }
+        qBuf[j] = qhat;
+        j -= 1;
+    }
+
+    // Store quotient if requested.
+    if qOut != null {
+        match qOut.reserve(qLen) {
+            Ok(_) => {},
+            Err(e) => {
+                biSecureZeroLimbs(un, m + 1);
+                biSecureZeroLimbs(vn, n);
+                biSecureZeroLimbs(qBuf, qLen);
+                free(un as *u8);
+                free(vn as *u8);
+                free(qBuf as *u8);
+                return Result::Err(e);
+            },
+        }
+        biCopyLimbs(qOut.limbs, qBuf, qLen);
+        qOut.len = qLen;
+        qOut.neg = false;
+        qOut.normalize();
+    }
+
+    // Step D8: unnormalize remainder un[0..n) / d.
+    if rOut != null {
+        match rOut.reserve(n) {
+            Ok(_) => {},
+            Err(e) => {
+                biSecureZeroLimbs(un, m + 1);
+                biSecureZeroLimbs(vn, n);
+                biSecureZeroLimbs(qBuf, qLen);
+                free(un as *u8);
+                free(vn as *u8);
+                free(qBuf as *u8);
+                return Result::Err(e);
+            },
+        }
+        int rem = 0;
+        int ri = n - 1;
+        while ri >= 0 {
+            int cur = (rem << LIMB_BITS) | un[ri];
+            rOut.limbs[ri] = cur / d;
+            rem = cur % d;
+            ri -= 1;
+        }
+        rOut.len = n;
+        rOut.neg = false;
+        rOut.normalize();
+    }
+
+    biSecureZeroLimbs(un, m + 1);
+    biSecureZeroLimbs(vn, n);
+    biSecureZeroLimbs(qBuf, qLen);
+    free(un as *u8);
+    free(vn as *u8);
+    free(qBuf as *u8);
+    return Result::Ok(if qOut != null { qOut.len } else { 0 });
+}
+
+/// Signed truncated division: `a = q * b + r` where `sign(r) == sign(a)` (if `r != 0`).
+pub fn divModInto(*BigInt a, *BigInt b, *BigInt qOut, *BigInt rOut) => Result<int, BigIntError> {
+    if a == null || b == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    bool qNeg = a.neg != b.neg;
+    bool rNeg = a.neg;
+    match divModAbsInto(a, b, qOut, rOut) {
+        Ok(n) => {
+            if qOut != null && qOut.len > 0 { qOut.neg = qNeg; }
+            if rOut != null && rOut.len > 0 { rOut.neg = rNeg; }
+            return Result::Ok(n);
+        },
+        Err(e) => { return Result::Err(e); },
+    }
+}
+
+/// Non-negative Euclidean remainder: `out = a mod m` with `0 <= out < m` (`m > 0`).
+pub fn modEuclidInto(*BigInt a, *BigInt m, *BigInt out) => Result<int, BigIntError> {
+    if a == null || m == null || out == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if m.len == 0 {
+        return Result::Err(BigIntError::DivisionByZero);
+    }
+    if m.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    bool wasNeg = a.neg;
+    match divModAbsInto(a, m, null, out) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    if wasNeg && out.len > 0 {
+        return absSubInto(m, out, out);
+    }
+    out.neg = false;
+    return Result::Ok(out.len);
+}
+
+// ===== Section: codec.zx =====
+//! RFC 8017 §4.1/§4.2 byte conversions (`I2OSP` / `OS2IP`), little-endian codecs,
+//! hexadecimal codecs, and chunked (`10^9`) decimal codecs for `zx-bigint`.
+
+
+fn biHexVal(u8 c) => int {
+    if c >= 48 && c <= 57 { return (c - 48) as int; }
+    if c >= 65 && c <= 70 { return (c - 55) as int; }
+    if c >= 97 && c <= 102 { return (c - 87) as int; }
+    return -1;
+}
+
+fn biHexChar(int n) => u8 {
+    int v = n & 15;
+    if v < 10 { return (48 + v) as u8; }
+    return (87 + v) as u8;
+}
+
+/// RFC 8017 §4.2 OS2IP: decodes an unsigned big-endian byte string into non-negative `out`.
+pub fn os2ip(*u8 bytes, int byteLen, *BigInt out) => Result<int, BigIntError> {
+    if out == null || byteLen < 0 {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if byteLen == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    if bytes == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    // Skip leading zero bytes.
+    int start = 0;
+    while start < byteLen && bytes[start] == 0 {
+        start += 1;
+    }
+    int effLen = byteLen - start;
+    if effLen == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    if effLen > (BI_MAX_I64 >> 3) {
+        return Result::Err(BigIntError::IntegerTooLarge);
+    }
+    int limbCap = ((effLen * 8) + LIMB_BITS - 1) / LIMB_BITS;
+    match out.reserve(limbCap) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    biZeroLimbs(out.limbs, limbCap);
+    int acc = 0;
+    int accBits = 0;
+    int limbIdx = 0;
+    int i = byteLen - 1;
+    while i >= start {
+        acc = acc | ((bytes[i] as int) << accBits);
+        accBits += 8;
+        if accBits >= LIMB_BITS {
+            out.limbs[limbIdx] = acc & LIMB_MASK;
+            limbIdx += 1;
+            acc = biLshr64(acc, LIMB_BITS);
+            accBits -= LIMB_BITS;
+        }
+        i -= 1;
+    }
+    if accBits > 0 && acc != 0 {
+        out.limbs[limbIdx] = acc & LIMB_MASK;
+        limbIdx += 1;
+    }
+    out.len = limbIdx;
+    out.neg = false;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Slice wrapper for RFC 8017 §4.2 `os2ip`.
+pub fn os2ipSlice([]u8 bytes, *BigInt out) => Result<int, BigIntError> {
+    if bytes.len == 0 {
+        return os2ip(null, 0, out);
+    }
+    return os2ip(&bytes[0], bytes.len, out);
+}
+
+/// RFC 8017 §4.1 I2OSP: encodes non-negative `x` as fixed-length `outLen` big-endian bytes.
+/// Returns `IntegerTooLarge` if `x >= 256^outLen`, or `InvalidInput` if `x < 0`.
+pub fn i2osp(*BigInt x, *u8 out, int outLen) => Result<int, BigIntError> {
+    if x == null || outLen < 0 || x.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if outLen == 0 {
+        if x.len != 0 {
+            return Result::Err(BigIntError::IntegerTooLarge);
+        }
+        return Result::Ok(0);
+    }
+    if out == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    int bits = x.bitLen();
+    if bits > outLen * 8 {
+        return Result::Err(BigIntError::IntegerTooLarge);
+    }
+    zeroSensitiveRaw(out, outLen);
+    if x.len == 0 {
+        return Result::Ok(outLen);
+    }
+    int acc = 0;
+    int accBits = 0;
+    int limbIdx = 0;
+    int dst = outLen - 1;
+    while dst >= 0 {
+        while accBits < 8 && limbIdx < x.len {
+            acc = acc | (x.limbs[limbIdx] << accBits);
+            accBits += LIMB_BITS;
+            limbIdx += 1;
+        }
+        out[dst] = (acc & 0xFF) as u8;
+        acc = biLshr64(acc, 8);
+        accBits = if accBits >= 8 { accBits - 8 } else { 0 };
+        dst -= 1;
+    }
+    return Result::Ok(outLen);
+}
+
+/// Slice wrapper for RFC 8017 §4.1 `i2osp`.
+pub fn i2ospSlice(*BigInt x, []u8 out) => Result<int, BigIntError> {
+    if out.len == 0 {
+        return i2osp(x, null, 0);
+    }
+    return i2osp(x, &out[0], out.len);
+}
+
+/// Decodes an unsigned little-endian byte string into non-negative `out` (X25519 / Ed25519).
+pub fn fromLeBytes(*u8 bytes, int byteLen, *BigInt out) => Result<int, BigIntError> {
+    if out == null || byteLen < 0 {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if byteLen == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    if bytes == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    int effLen = byteLen;
+    while effLen > 0 && bytes[effLen - 1] == 0 {
+        effLen -= 1;
+    }
+    if effLen == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    if effLen > (BI_MAX_I64 >> 3) {
+        return Result::Err(BigIntError::IntegerTooLarge);
+    }
+    int limbCap = ((effLen * 8) + LIMB_BITS - 1) / LIMB_BITS;
+    match out.reserve(limbCap) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    biZeroLimbs(out.limbs, limbCap);
+    int acc = 0;
+    int accBits = 0;
+    int limbIdx = 0;
+    int i = 0;
+    while i < effLen {
+        acc = acc | ((bytes[i] as int) << accBits);
+        accBits += 8;
+        if accBits >= LIMB_BITS {
+            out.limbs[limbIdx] = acc & LIMB_MASK;
+            limbIdx += 1;
+            acc = biLshr64(acc, LIMB_BITS);
+            accBits -= LIMB_BITS;
+        }
+        i += 1;
+    }
+    if accBits > 0 && acc != 0 {
+        out.limbs[limbIdx] = acc & LIMB_MASK;
+        limbIdx += 1;
+    }
+    out.len = limbIdx;
+    out.neg = false;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Encodes non-negative `x` as fixed-length `outLen` little-endian bytes.
+pub fn toLeBytes(*BigInt x, *u8 out, int outLen) => Result<int, BigIntError> {
+    if x == null || outLen < 0 || x.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if outLen == 0 {
+        if x.len != 0 {
+            return Result::Err(BigIntError::IntegerTooLarge);
+        }
+        return Result::Ok(0);
+    }
+    if out == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if x.bitLen() > outLen * 8 {
+        return Result::Err(BigIntError::IntegerTooLarge);
+    }
+    zeroSensitiveRaw(out, outLen);
+    if x.len == 0 {
+        return Result::Ok(outLen);
+    }
+    int acc = 0;
+    int accBits = 0;
+    int limbIdx = 0;
+    int dst = 0;
+    while dst < outLen {
+        while accBits < 8 && limbIdx < x.len {
+            acc = acc | (x.limbs[limbIdx] << accBits);
+            accBits += LIMB_BITS;
+            limbIdx += 1;
+        }
+        out[dst] = (acc & 0xFF) as u8;
+        acc = biLshr64(acc, 8);
+        accBits = if accBits >= 8 { accBits - 8 } else { 0 };
+        dst += 1;
+    }
+    return Result::Ok(outLen);
+}
+
+/// Parses a hexadecimal string (optional leading `-` and optional `0x`/`0X`) into `out`.
+pub fn fromHex(str hex, *BigInt out) => Result<int, BigIntError> {
+    if out == null || hex.len == 0 {
+        return Result::Err(BigIntError::InvalidEncoding);
+    }
+    int pos = 0;
+    bool isNeg = false;
+    if hex[pos] == 45 {
+        isNeg = true;
+        pos += 1;
+    }
+    if pos + 2 <= hex.len && hex[pos] == 48 && (hex[pos + 1] == 120 || hex[pos + 1] == 88) {
+        pos += 2;
+    }
+    if pos >= hex.len {
+        return Result::Err(BigIntError::InvalidEncoding);
+    }
+    // Validate all hex digits before mutating `out`.
+    int k = pos;
+    while k < hex.len {
+        if biHexVal(hex[k]) < 0 {
+            return Result::Err(BigIntError::InvalidEncoding);
+        }
+        k += 1;
+    }
+    while pos < hex.len && hex[pos] == 48 {
+        pos += 1;
+    }
+    if pos >= hex.len {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    int digits = hex.len - pos;
+    int limbCap = ((digits * 4) + LIMB_BITS - 1) / LIMB_BITS;
+    match out.reserve(limbCap) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    biZeroLimbs(out.limbs, limbCap);
+    int acc = 0;
+    int accBits = 0;
+    int limbIdx = 0;
+    int i = hex.len - 1;
+    while i >= pos {
+        int nib = biHexVal(hex[i]);
+        acc = acc | (nib << accBits);
+        accBits += 4;
+        if accBits >= LIMB_BITS {
+            out.limbs[limbIdx] = acc & LIMB_MASK;
+            limbIdx += 1;
+            acc = biLshr64(acc, LIMB_BITS);
+            accBits -= LIMB_BITS;
+        }
+        i -= 1;
+    }
+    if accBits > 0 && acc != 0 {
+        out.limbs[limbIdx] = acc & LIMB_MASK;
+        limbIdx += 1;
+    }
+    out.len = limbIdx;
+    out.neg = isNeg;
+    out.normalize();
+    return Result::Ok(out.len);
+}
+
+/// Formats `x` as a lowercase heap-owned hexadecimal string (`"0"` for zero, `"-..."` for negative).
+/// Caller must release the returned string with `str_free`.
+pub fn toHex(*BigInt x) => Result<str, BigIntError> {
+    if x == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if x.len == 0 {
+        *u8 z = alloc(2);
+        if z == null { return Result::Err(BigIntError::OutOfMemory); }
+        z[0] = 48;
+        z[1] = 0;
+        return Result::Ok(str_from_parts(z, 1));
+    }
+    int bits = x.bitLen();
+    int digits = (bits + 3) / 4;
+    int totalLen = digits + (if x.neg { 1 } else { 0 });
+    *u8 buf = alloc(totalLen + 1);
+    if buf == null {
+        return Result::Err(BigIntError::OutOfMemory);
+    }
+    int dst = totalLen - 1;
+    int acc = 0;
+    int accBits = 0;
+    int limbIdx = 0;
+    int emitted = 0;
+    while emitted < digits {
+        while accBits < 4 && limbIdx < x.len {
+            acc = acc | (x.limbs[limbIdx] << accBits);
+            accBits += LIMB_BITS;
+            limbIdx += 1;
+        }
+        buf[dst] = biHexChar(acc & 15);
+        acc = biLshr64(acc, 4);
+        accBits = if accBits >= 4 { accBits - 4 } else { 0 };
+        dst -= 1;
+        emitted += 1;
+    }
+    if x.neg {
+        buf[0] = 45;
+    }
+    buf[totalLen] = 0;
+    return Result::Ok(str_from_parts(buf, totalLen));
+}
+
+/// Parses a base-10 string (optional leading `-` or `+`) in `10^9` chunks into `out`.
+pub fn fromDecimal(str dec, *BigInt out) => Result<int, BigIntError> {
+    if out == null || dec.len == 0 {
+        return Result::Err(BigIntError::InvalidEncoding);
+    }
+    int pos = 0;
+    bool isNeg = false;
+    if dec[pos] == 45 {
+        isNeg = true;
+        pos += 1;
+    } else if dec[pos] == 43 {
+        pos += 1;
+    }
+    if pos >= dec.len {
+        return Result::Err(BigIntError::InvalidEncoding);
+    }
+    int k = pos;
+    while k < dec.len {
+        if dec[k] < 48 || dec[k] > 57 {
+            return Result::Err(BigIntError::InvalidEncoding);
+        }
+        k += 1;
+    }
+    while pos < dec.len && dec[pos] == 48 {
+        pos += 1;
+    }
+    if pos >= dec.len {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    BigInt acc = BigInt();
+    while pos < dec.len {
+        int chunk = 0;
+        int mult = 1;
+        int taken = 0;
+        while pos < dec.len && taken < DEC_CHUNK_DIGITS {
+            chunk = chunk * 10 + ((dec[pos] - 48) as int);
+            mult = mult * 10;
+            pos += 1;
+            taken += 1;
+        }
+        if acc.len > 0 {
+            match mulLimbInto(&acc, mult, &acc) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+        }
+        if chunk > 0 {
+            BigInt cBi = BigInt();
+            match cBi.setInt(chunk) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+            match absAddInto(&acc, &cBi, &acc) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+        }
+    }
+    acc.neg = isNeg;
+    acc.normalize();
+    return out.copyFrom(&acc);
+}
+
+/// Formats `x` as a heap-owned decimal string using base-`10^9` chunk division.
+/// Caller must release the returned string with `str_free`.
+pub fn toDecimal(*BigInt x) => Result<str, BigIntError> {
+    if x == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if x.len == 0 {
+        *u8 z = alloc(2);
+        if z == null { return Result::Err(BigIntError::OutOfMemory); }
+        z[0] = 48;
+        z[1] = 0;
+        return Result::Ok(str_from_parts(z, 1));
+    }
+    BigInt work = BigInt();
+    match work.copyFrom(x) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    work.neg = false;
+    // Upper bound on base-10^9 chunks: each 30-bit limb < 1.074 * 10^9 < 2 chunks.
+    int maxChunks = work.len * 2 + 2;
+    *int chunks = allocZeroed<int>(maxChunks);
+    if chunks == null {
+        return Result::Err(BigIntError::OutOfMemory);
+    }
+    int nChunks = 0;
+    while work.len > 0 {
+        int r = 0;
+        match divModLimbInto(&work, DEC_CHUNK_BASE, &work, &r) {
+            Ok(_) => {},
+            Err(e) => {
+                biSecureZeroLimbs(chunks, maxChunks);
+                free(chunks as *u8);
+                return Result::Err(e);
+            },
+        }
+        chunks[nChunks] = r;
+        nChunks += 1;
+    }
+    int top = chunks[nChunks - 1];
+    int topDigits = 0;
+    if top == 0 {
+        topDigits = 1;
+    } else {
+        int t = top;
+        while t > 0 {
+            topDigits += 1;
+            t = t / 10;
+        }
+    }
+    int totalLen = (if x.neg { 1 } else { 0 }) + topDigits + (nChunks - 1) * DEC_CHUNK_DIGITS;
+    *u8 buf = alloc(totalLen + 1);
+    if buf == null {
+        biSecureZeroLimbs(chunks, maxChunks);
+        free(chunks as *u8);
+        return Result::Err(BigIntError::OutOfMemory);
+    }
+    int pos = 0;
+    if x.neg {
+        buf[pos] = 45;
+        pos += 1;
+    }
+    // Emit most-significant chunk without leading zeros.
+    int td = topDigits - 1;
+    int tv = top;
+    while td >= 0 {
+        buf[pos + td] = (48 + (tv % 10)) as u8;
+        tv = tv / 10;
+        td -= 1;
+    }
+    pos += topDigits;
+    // Emit remaining chunks zero-padded to 9 digits.
+    int ci = nChunks - 2;
+    while ci >= 0 {
+        int cv = chunks[ci];
+        int d = DEC_CHUNK_DIGITS - 1;
+        while d >= 0 {
+            buf[pos + d] = (48 + (cv % 10)) as u8;
+            cv = cv / 10;
+            d -= 1;
+        }
+        pos += DEC_CHUNK_DIGITS;
+        ci -= 1;
+    }
+    buf[totalLen] = 0;
+    biSecureZeroLimbs(chunks, maxChunks);
+    free(chunks as *u8);
+    return Result::Ok(str_from_parts(buf, totalLen));
+}
+
+// ===== Section: modarith.zx =====
+//! Modular arithmetic for `zx-bigint`:
+//! - Basic `addMod`, `subMod`, `negMod`, `mulMod`, `powMod`
+//! - Barrett (1986) reduction (supports any positive modulus including even)
+//! - Montgomery (1985) / Koç–Acar–Kaliski (1996) CIOS multiplication
+//! - Joye–Yen (2002) Montgomery Powering Ladder constant-time modular exponentiation
+//! - HAC Algorithm 14.54 Binary GCD, HAC Algorithm 14.61 Binary Extended GCD
+//! - General modular inverse, constant-time Fermat prime inverse, and blinded odd-modulus inverse.
+
+
+// --- Basic modular operations ---
+
+/// Computes `out = (a + b) mod m` in `[0, m)`.
+pub fn addModInto(*BigInt a, *BigInt b, *BigInt m, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || m == null || out == null || m.len == 0 || m.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    BigInt ra = BigInt();
+    BigInt rb = BigInt();
+    match modEuclidInto(a, m, &ra) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match modEuclidInto(b, m, &rb) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match absAddInto(&ra, &rb, out) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    if out.cmpAbs(m) >= 0 {
+        return absSubInto(out, m, out);
+    }
+    return Result::Ok(out.len);
+}
+
+/// Computes `out = (a - b) mod m` in `[0, m)`.
+pub fn subModInto(*BigInt a, *BigInt b, *BigInt m, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || m == null || out == null || m.len == 0 || m.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    BigInt ra = BigInt();
+    BigInt rb = BigInt();
+    match modEuclidInto(a, m, &ra) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match modEuclidInto(b, m, &rb) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    if ra.cmpAbs(&rb) >= 0 {
+        return absSubInto(&ra, &rb, out);
+    }
+    match absAddInto(&ra, m, out) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    return absSubInto(out, &rb, out);
+}
+
+/// Computes `out = (-a) mod m` in `[0, m)`.
+pub fn negModInto(*BigInt a, *BigInt m, *BigInt out) => Result<int, BigIntError> {
+    if a == null || m == null || out == null || m.len == 0 || m.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    BigInt ra = BigInt();
+    match modEuclidInto(a, m, &ra) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    if ra.len == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    return absSubInto(m, &ra, out);
+}
+
+/// Computes `out = (a * b) mod m` in `[0, m)`.
+pub fn mulModInto(*BigInt a, *BigInt b, *BigInt m, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || m == null || out == null || m.len == 0 || m.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    BigInt prod = BigInt();
+    match mulInto(a, b, &prod) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    return modEuclidInto(&prod, m, out);
+}
+
+/// Public (variable-time) modular exponentiation: `out = base^exp mod m` (`exp >= 0`, `m > 0`).
+pub fn powModInto(*BigInt base, *BigInt exp, *BigInt m, *BigInt out) => Result<int, BigIntError> {
+    if base == null || exp == null || m == null || out == null || m.len == 0 || m.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if exp.neg {
+        return Result::Err(BigIntError::NegativeExponent);
+    }
+    if m.isOne() {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    if exp.len == 0 {
+        return out.setOne();
+    }
+    if m.isOdd() {
+        MontCtx ctx = MontCtx();
+        match ctx.init(m) {
+            Ok(_) => { return montPowModPublicInto(&ctx, base, exp, out); },
+            Err(e) => { return Result::Err(e); },
+        }
+    }
+    BarrettCtx bctx = BarrettCtx();
+    match bctx.init(m) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    BigInt cur = BigInt();
+    BigInt res = BigInt();
+    BigInt prod = BigInt();
+    match modEuclidInto(base, m, &cur) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match res.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    int bits = exp.bitLen();
+    int i = 0;
+    while i < bits {
+        if exp.getBit(i) == 1 {
+            match mulInto(&res, &cur, &prod) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match bctx.reduceInto(&prod, &res) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        }
+        if i + 1 < bits {
+            match mulInto(&cur, &cur, &prod) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match bctx.reduceInto(&prod, &cur) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        }
+        i += 1;
+    }
+    return out.copyFrom(&res);
+}
+
+// --- Barrett Reduction (Barrett 1986, HAC Algorithm 14.42) ---
+
+/// Precomputed Barrett reduction context for any positive modulus `m` (even or odd).
+pub class BarrettCtx {
+    pub BigInt modulus;
+    pub BigInt mu;
+    pub int k;
+
+    pub BarrettCtx() {
+        this.modulus = BigInt();
+        this.mu = BigInt();
+        this.k = 0;
+    }
+
+    ~BarrettCtx() {
+        this.modulus.zeroize();
+        this.mu.zeroize();
+        this.k = 0;
+    }
+
+    /// Initializes Barrett parameter `mu = floor(B^(2k) / m)` where `k = m.len`.
+    pub fn init(*BigInt m) => Result<int, BigIntError> {
+        if m == null || m.len == 0 || m.neg {
+            return Result::Err(BigIntError::InvalidInput);
+        }
+        match this.modulus.copyFrom(m) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        this.k = m.len;
+        BigInt b2k = BigInt();
+        match b2k.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match shlBitsInto(&b2k, this.k * 2 * LIMB_BITS, &b2k) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match divModAbsInto(&b2k, &this.modulus, &this.mu, null) {
+            Ok(_) => { return Result::Ok(this.k); },
+            Err(e) => { return Result::Err(e); },
+        }
+    }
+
+    /// Reduces `x` modulo `m` into `[0, m)`. Uses Barrett fast path when `0 <= x < B^(2k)`.
+    pub fn reduceInto(*BigInt x, *BigInt out) => Result<int, BigIntError> {
+        if x == null || out == null || this.k == 0 {
+            return Result::Err(BigIntError::InvalidInput);
+        }
+        if x.neg || x.len > this.k * 2 {
+            return modEuclidInto(x, &this.modulus, out);
+        }
+        if x.cmpAbs(&this.modulus) < 0 {
+            return out.copyFrom(x);
+        }
+        int k = this.k;
+        BigInt q1 = BigInt();
+        BigInt q2 = BigInt();
+        BigInt q3 = BigInt();
+        BigInt r1 = BigInt();
+        BigInt r2 = BigInt();
+        // q1 = floor(x / B^(k - 1))
+        match shrBitsInto(x, (k - 1) * LIMB_BITS, &q1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        // q2 = q1 * mu
+        match mulInto(&q1, &this.mu, &q2) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        // q3 = floor(q2 / B^(k + 1))
+        match shrBitsInto(&q2, (k + 1) * LIMB_BITS, &q3) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        // r1 = x mod B^(k + 1)
+        int r1Len = biMinInt(x.len, k + 1);
+        match r1.reserve(r1Len) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        biCopyLimbs(r1.limbs, x.limbs, r1Len);
+        r1.len = r1Len;
+        r1.neg = false;
+        r1.normalize();
+        // r2 = (q3 * m) mod B^(k + 1)
+        match mulInto(&q3, &this.modulus, &r2) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        if r2.len > k + 1 {
+            r2.len = k + 1;
+            r2.normalize();
+        }
+        // r = r1 - r2 (mod B^(k + 1))
+        if r1.cmpAbs(&r2) < 0 {
+            BigInt bkp1 = BigInt();
+            match bkp1.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match shlBitsInto(&bkp1, (k + 1) * LIMB_BITS, &bkp1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match absAddInto(&r1, &bkp1, &r1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        }
+        match absSubInto(&r1, &r2, out) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        while out.cmpAbs(&this.modulus) >= 0 {
+            match absSubInto(out, &this.modulus, out) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        }
+        return Result::Ok(out.len);
+    }
+}
+
+// --- Montgomery CIOS (Koç, Acar & Kaliski 1996, IEEE Micro 16(3):26-33) ---
+
+// Computes -n0^(-1) mod 2^30 using Dussé–Kaliski Newton–Hensel lifting (5 steps: 1->2->4->8->16->32 >= 30).
+fn biComputeN0Prime(int n0) => int {
+    int inv = 1;
+    int step = 0;
+    while step < 5 {
+        inv = (inv * (2 - ((n0 * inv) & LIMB_MASK))) & LIMB_MASK;
+        step += 1;
+    }
+    return (0 - inv) & LIMB_MASK;
+}
+
+/// Montgomery arithmetic context for an odd modulus `n > 1` using radix-`2^30` CIOS.
+pub class MontCtx {
+    pub BigInt n;
+    pub BigInt r2;
+    pub int nLen;
+    pub int n0Prime;
+
+    pub MontCtx() {
+        this.n = BigInt();
+        this.r2 = BigInt();
+        this.nLen = 0;
+        this.n0Prime = 0;
+    }
+
+    ~MontCtx() {
+        this.n.zeroize();
+        this.r2.zeroize();
+        this.nLen = 0;
+        this.n0Prime = 0;
+    }
+
+    /// Initializes Montgomery constants for odd modulus `modulus > 1`.
+    pub fn init(*BigInt modulus) => Result<int, BigIntError> {
+        if modulus == null || modulus.len == 0 || modulus.neg || modulus.isOne() {
+            return Result::Err(BigIntError::InvalidInput);
+        }
+        if modulus.isEven() {
+            return Result::Err(BigIntError::EvenModulus);
+        }
+        match this.n.copyFrom(modulus) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        this.nLen = this.n.len;
+        this.n0Prime = biComputeN0Prime(this.n.limbs[0]);
+        // r2 = B^(2 * nLen) mod n
+        BigInt b2s = BigInt();
+        match b2s.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match shlBitsInto(&b2s, this.nLen * 2 * LIMB_BITS, &b2s) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match modEuclidInto(&b2s, &this.n, &this.r2) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        return Result::Ok(this.nLen);
+    }
+
+    /// Constant-time CIOS Montgomery multiplication: `out = a * b * R^(-1) mod n`.
+    /// Precondition: `a`, `b`, `out` hold `nLen` limbs (`a, b < n`); `t` holds at least `nLen + 2` limbs;
+    /// `out` may alias `a` or `b` (writes into `t` first).
+    pub fn mulRaw(*int a, *int b, *int out, *int t) => void {
+        int s = this.nLen;
+        *int nLimbs = this.n.limbs;
+        int n0p = this.n0Prime;
+        biZeroLimbs(t, s + 2);
+
+        int i = 0;
+        while i < s {
+            int ai = a[i];
+            int c = 0;
+            int j = 0;
+            while j < s {
+                int sum = t[j] + ai * b[j] + c;
+                t[j] = sum & LIMB_MASK;
+                c = sum >> LIMB_BITS;
+                j += 1;
+            }
+            int sumTop = t[s] + c;
+            t[s] = sumTop & LIMB_MASK;
+            t[s + 1] = sumTop >> LIMB_BITS;
+
+            int m = (t[0] * n0p) & LIMB_MASK;
+            int sum0 = t[0] + m * nLimbs[0];
+            c = sum0 >> LIMB_BITS;
+            j = 1;
+            while j < s {
+                int sum = t[j] + m * nLimbs[j] + c;
+                t[j - 1] = sum & LIMB_MASK;
+                c = sum >> LIMB_BITS;
+                j += 1;
+            }
+            int sumEnd = t[s] + c;
+            t[s - 1] = sumEnd & LIMB_MASK;
+            t[s] = t[s + 1] + (sumEnd >> LIMB_BITS);
+            i += 1;
+        }
+
+        // Branchless conditional subtraction: subtract n if (t[s] != 0) || (t[0..s) >= n[0..s)).
+        int borrow = 0;
+        int k = 0;
+        while k < s {
+            int d = t[k] - nLimbs[k] - borrow;
+            t[k] = d & LIMB_MASK;
+            borrow = (d >> 63) & 1;
+            k += 1;
+        }
+        // Effective difference top limb is t[s] - borrow; negative iff we must keep original (add n back).
+        int addBackMask = (t[s] - borrow) >> 63; // -1 if t < n (add n back), 0 if t >= n.
+        int ac = 0;
+        k = 0;
+        while k < s {
+            int sum = t[k] + (nLimbs[k] & addBackMask) + ac;
+            out[k] = sum & LIMB_MASK;
+            ac = sum >> LIMB_BITS;
+            k += 1;
+        }
+    }
+
+    /// Constant-time modular addition of `nLen`-limb operands in `[0, n)`.
+    pub fn addRaw(*int a, *int b, *int out, *int tmp) => void {
+        int s = this.nLen;
+        *int nLimbs = this.n.limbs;
+        int c = 0;
+        int i = 0;
+        while i < s {
+            int sum = a[i] + b[i] + c;
+            tmp[i] = sum & LIMB_MASK;
+            c = sum >> LIMB_BITS;
+            i += 1;
+        }
+        int borrow = 0;
+        i = 0;
+        while i < s {
+            int d = tmp[i] - nLimbs[i] - borrow;
+            tmp[i] = d & LIMB_MASK;
+            borrow = (d >> 63) & 1;
+            i += 1;
+        }
+        int addBackMask = (c - borrow) >> 63;
+        int ac = 0;
+        i = 0;
+        while i < s {
+            int sum = tmp[i] + (nLimbs[i] & addBackMask) + ac;
+            out[i] = sum & LIMB_MASK;
+            ac = sum >> LIMB_BITS;
+            i += 1;
+        }
+    }
+
+    /// Constant-time modular subtraction of `nLen`-limb operands in `[0, n)`.
+    pub fn subRaw(*int a, *int b, *int out, *int tmp) => void {
+        int s = this.nLen;
+        *int nLimbs = this.n.limbs;
+        int borrow = 0;
+        int i = 0;
+        while i < s {
+            int d = a[i] - b[i] - borrow;
+            tmp[i] = d & LIMB_MASK;
+            borrow = (d >> 63) & 1;
+            i += 1;
+        }
+        int addBackMask = 0 - borrow;
+        int ac = 0;
+        i = 0;
+        while i < s {
+            int sum = tmp[i] + (nLimbs[i] & addBackMask) + ac;
+            out[i] = sum & LIMB_MASK;
+            ac = sum >> LIMB_BITS;
+            i += 1;
+        }
+    }
+
+    /// Converts reduced `x ∈ [0, n)` into Montgomery form (`out = x * R mod n`).
+    pub fn toMontRaw(*int xPadded, *int out, *int scratch) => void {
+        int s = this.nLen;
+        int r2Len = this.r2.len;
+        *int r2Pad = &scratch[s + 2];
+        biZeroLimbs(r2Pad, s);
+        if r2Len > 0 {
+            biCopyLimbs(r2Pad, this.r2.limbs, biMinInt(r2Len, s));
+        }
+        this.mulRaw(xPadded, r2Pad, out, scratch);
+    }
+
+    /// Converts Montgomery-domain `xM` back to standard domain (`out = xM * R^(-1) mod n`).
+    pub fn fromMontRaw(*int xM, *int out, *int scratch) => void {
+        int s = this.nLen;
+        *int onePad = &scratch[s + 2];
+        biZeroLimbs(onePad, s);
+        onePad[0] = 1;
+        this.mulRaw(xM, onePad, out, scratch);
+    }
+}
+
+/// Public (variable-time) Montgomery modular exponentiation: `out = base^exp mod ctx.n`.
+pub fn montPowModPublicInto(*MontCtx ctx, *BigInt base, *BigInt exp, *BigInt out) => Result<int, BigIntError> {
+    if ctx == null || base == null || exp == null || out == null || ctx.nLen == 0 {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if exp.neg {
+        return Result::Err(BigIntError::NegativeExponent);
+    }
+    if exp.len == 0 {
+        return out.setOne();
+    }
+    BigInt bRed = BigInt();
+    match modEuclidInto(base, &ctx.n, &bRed) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+
+    int s = ctx.nLen;
+    int scratchLen = s * 2 + 2;
+    int bufLen = s * 3 + scratchLen;
+    *int buf = allocZeroed<int>(bufLen);
+    if buf == null {
+        return Result::Err(BigIntError::OutOfMemory);
+    }
+    *int basePad = buf;
+    *int curM = &buf[s];
+    *int resM = &buf[s * 2];
+    *int scratch = &buf[s * 3];
+
+    if bRed.len > 0 {
+        biCopyLimbs(basePad, bRed.limbs, biMinInt(bRed.len, s));
+    }
+    ctx.toMontRaw(basePad, curM, scratch);
+    // resM = toMont(1)
+    biZeroLimbs(basePad, s);
+    basePad[0] = 1;
+    ctx.toMontRaw(basePad, resM, scratch);
+
+    int bits = exp.bitLen();
+    int i = bits - 1;
+    while i >= 0 {
+        ctx.mulRaw(resM, resM, resM, scratch);
+        if exp.getBit(i) == 1 {
+            ctx.mulRaw(resM, curM, resM, scratch);
+        }
+        i -= 1;
+    }
+    ctx.fromMontRaw(resM, basePad, scratch);
+
+    match out.reserve(s) {
+        Ok(_) => {},
+        Err(e) => { biSecureZeroLimbs(buf, bufLen); free(buf as *u8); return Result::Err(e); },
+    }
+    biCopyLimbs(out.limbs, basePad, s);
+    out.len = s;
+    out.neg = false;
+    out.normalize();
+    biSecureZeroLimbs(buf, bufLen);
+    free(buf as *u8);
+    return Result::Ok(out.len);
+}
+
+/// Constant-time modular exponentiation using **Joye & Yen (2002) Montgomery Powering Ladder**.
+/// Scans a fixed `expBitLen` bits (must be `>= exp.bitLen()`), executing exactly 2 CIOS
+/// multiplications and 2 branchless `ctCondSwapLimbs` per bit regardless of secret bit values.
+pub fn montPowModCtInto(*MontCtx ctx, *BigInt base, *BigInt exp, int expBitLen, *BigInt out) => Result<int, BigIntError> {
+    if ctx == null || base == null || exp == null || out == null || ctx.nLen == 0 || expBitLen < 0 {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if exp.neg {
+        return Result::Err(BigIntError::NegativeExponent);
+    }
+    if exp.bitLen() > expBitLen {
+        return Result::Err(BigIntError::IntegerTooLarge);
+    }
+    BigInt bRed = BigInt();
+    match modEuclidInto(base, &ctx.n, &bRed) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+
+    int s = ctx.nLen;
+    int scratchLen = s * 2 + 2;
+    int bufLen = s * 5 + scratchLen;
+    *int buf = allocZeroed<int>(bufLen);
+    if buf == null {
+        return Result::Err(BigIntError::OutOfMemory);
+    }
+    *int pad = buf;
+    *int r0 = &buf[s];
+    *int r1 = &buf[s * 2];
+    *int prod = &buf[s * 3];
+    *int sqr = &buf[s * 4];
+    *int scratch = &buf[s * 5];
+
+    // r0 = toMont(1), r1 = toMont(base mod n)
+    pad[0] = 1;
+    ctx.toMontRaw(pad, r0, scratch);
+    biZeroLimbs(pad, s);
+    if bRed.len > 0 {
+        biCopyLimbs(pad, bRed.limbs, biMinInt(bRed.len, s));
+    }
+    ctx.toMontRaw(pad, r1, scratch);
+
+    int i = expBitLen - 1;
+    while i >= 0 {
+        int bit = exp.getBit(i);
+        int swapMask = 0 - bit;
+        ctCondSwapLimbs(r0, r1, s, swapMask);
+        ctx.mulRaw(r0, r1, prod, scratch);
+        ctx.mulRaw(r0, r0, sqr, scratch);
+        biCopyLimbs(r0, sqr, s);
+        biCopyLimbs(r1, prod, s);
+        ctCondSwapLimbs(r0, r1, s, swapMask);
+        i -= 1;
+    }
+
+    ctx.fromMontRaw(r0, pad, scratch);
+    match out.reserve(s) {
+        Ok(_) => {},
+        Err(e) => { biSecureZeroLimbs(buf, bufLen); free(buf as *u8); return Result::Err(e); },
+    }
+    biCopyLimbs(out.limbs, pad, s);
+    out.len = s;
+    out.neg = false;
+    out.normalize();
+    biSecureZeroLimbs(buf, bufLen);
+    free(buf as *u8);
+    return Result::Ok(out.len);
+}
+
+// --- Binary GCD & Binary Extended GCD (HAC Algorithms 14.54 & 14.61) ---
+
+fn biCountTrailingZeros(*BigInt x) => int {
+    int tz = 0;
+    int i = 0;
+    while i < x.len {
+        int w = x.limbs[i];
+        if w == 0 {
+            tz += LIMB_BITS;
+            i += 1;
+        } else {
+            while (w & 1) == 0 {
+                tz += 1;
+                w = w >> 1;
+            }
+            return tz;
+        }
+    }
+    return tz;
+}
+
+/// Computes `out = gcd(|a|, |b|)` (non-negative) using Binary GCD (Stein / HAC Algorithm 14.54).
+pub fn gcdInto(*BigInt a, *BigInt b, *BigInt out) => Result<int, BigIntError> {
+    if a == null || b == null || out == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if a.len == 0 {
+        match out.copyFrom(b) { Ok(n) => { out.neg = false; return Result::Ok(n); }, Err(e) => { return Result::Err(e); } }
+    }
+    if b.len == 0 {
+        match out.copyFrom(a) { Ok(n) => { out.neg = false; return Result::Ok(n); }, Err(e) => { return Result::Err(e); } }
+    }
+    BigInt u = BigInt();
+    BigInt v = BigInt();
+    match u.copyFrom(a) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match v.copyFrom(b) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    u.neg = false;
+    v.neg = false;
+
+    int tzu = biCountTrailingZeros(&u);
+    int tzv = biCountTrailingZeros(&v);
+    int shift = biMinInt(tzu, tzv);
+    match shrBitsInto(&u, tzu, &u) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match shrBitsInto(&v, tzv, &v) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+
+    while v.len > 0 {
+        int c = u.cmpAbs(&v);
+        if c > 0 {
+            BigInt tmp = BigInt();
+            match tmp.copyFrom(&u) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match u.copyFrom(&v) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match v.copyFrom(&tmp) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        }
+        match absSubInto(&v, &u, &v) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        if v.len > 0 {
+            int tz = biCountTrailingZeros(&v);
+            match shrBitsInto(&v, tz, &v) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        }
+    }
+    return shlBitsInto(&u, shift, out);
+}
+
+/// Computes `gOut = gcd(|a|, |b|)` and Bézout coefficients `xOut`, `yOut` such that
+/// `a * xOut + b * yOut == gOut` (HAC Algorithm 14.61 Binary Extended GCD for non-zero inputs;
+/// handles signs and zero cleanly).
+pub fn xgcdInto(*BigInt a, *BigInt b, *BigInt gOut, *BigInt xOut, *BigInt yOut) => Result<int, BigIntError> {
+    if a == null || b == null || gOut == null || xOut == null || yOut == null {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if a.len == 0 && b.len == 0 {
+        gOut.setZero();
+        xOut.setZero();
+        yOut.setZero();
+        return Result::Ok(0);
+    }
+    if a.len == 0 {
+        bool bNeg = b.neg;
+        match gOut.copyFrom(b) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        gOut.neg = false;
+        xOut.setZero();
+        match yOut.setInt(if bNeg { -1 } else { 1 }) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        return Result::Ok(gOut.len);
+    }
+    if b.len == 0 {
+        bool aNeg = a.neg;
+        match gOut.copyFrom(a) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        gOut.neg = false;
+        match xOut.setInt(if aNeg { -1 } else { 1 }) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        yOut.setZero();
+        return Result::Ok(gOut.len);
+    }
+
+    bool aNeg = a.neg;
+    bool bNeg = b.neg;
+    BigInt oldR = BigInt();
+    BigInt r = BigInt();
+    BigInt oldS = BigInt();
+    BigInt s = BigInt();
+    BigInt oldT = BigInt();
+    BigInt t = BigInt();
+    BigInt q = BigInt();
+    BigInt nextR = BigInt();
+    BigInt prod = BigInt();
+    BigInt nextC = BigInt();
+
+    match oldR.copyFrom(a) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match r.copyFrom(b) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    oldR.neg = false;
+    r.neg = false;
+    match oldS.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    s.setZero();
+    oldT.setZero();
+    match t.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+
+    while r.len > 0 {
+        match divModAbsInto(&oldR, &r, &q, &nextR) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match oldR.copyFrom(&r) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match r.copyFrom(&nextR) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+
+        match mulInto(&q, &s, &prod) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match subInto(&oldS, &prod, &nextC) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match oldS.copyFrom(&s) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match s.copyFrom(&nextC) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+
+        match mulInto(&q, &t, &prod) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match subInto(&oldT, &prod, &nextC) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match oldT.copyFrom(&t) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match t.copyFrom(&nextC) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    }
+
+    if aNeg { negateInPlace(&oldS); }
+    if bNeg { negateInPlace(&oldT); }
+    match gOut.copyFrom(&oldR) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match xOut.copyFrom(&oldS) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match yOut.copyFrom(&oldT) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    return Result::Ok(gOut.len);
+}
+
+/// Computes `out = a^(-1) mod m` in `[0, m)`. Returns `NoInverse` if `gcd(a, m) != 1`.
+pub fn invModInto(*BigInt a, *BigInt m, *BigInt out) => Result<int, BigIntError> {
+    if a == null || m == null || out == null || m.len == 0 || m.neg || m.isOne() {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    BigInt ra = BigInt();
+    match modEuclidInto(a, m, &ra) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    if ra.len == 0 {
+        return Result::Err(BigIntError::NoInverse);
+    }
+    BigInt g = BigInt();
+    BigInt x = BigInt();
+    BigInt y = BigInt();
+    match xgcdInto(&ra, m, &g, &x, &y) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    if !g.isOne() {
+        return Result::Err(BigIntError::NoInverse);
+    }
+    return modEuclidInto(&x, m, out);
+}
+
+/// Constant-time modular inverse for odd prime modulus `p` via Fermat's Little Theorem:
+/// `a^(p - 2) mod p` computed with the Joye-Yen Montgomery Powering Ladder.
+pub fn invModPrimeCtInto(*BigInt a, *BigInt p, *BigInt out) => Result<int, BigIntError> {
+    if a == null || p == null || out == null || p.len == 0 || p.neg || p.isOne() {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if p.isEven() {
+        return Result::Err(BigIntError::EvenModulus);
+    }
+    BigInt ra = BigInt();
+    match modEuclidInto(a, p, &ra) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    if ra.len == 0 {
+        return Result::Err(BigIntError::NoInverse);
+    }
+    BigInt two = BigInt();
+    BigInt exp = BigInt();
+    match two.setInt(2) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match absSubInto(p, &two, &exp) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    MontCtx ctx = MontCtx();
+    match ctx.init(p) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    return montPowModCtInto(&ctx, &ra, &exp, p.bitLen(), out);
+}
+
+/// Blinded modular inverse for secret `a` modulo arbitrary odd `m > 1`:
+/// samples random invertible `r`, computes `r * (r * a)^(-1) mod m`.
+pub fn invModOddBlindedInto(*BigInt a, *BigInt m, *BigInt out) => Result<int, BigIntError> {
+    if a == null || m == null || out == null || m.len == 0 || m.neg || m.isOne() {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if m.isEven() {
+        return Result::Err(BigIntError::EvenModulus);
+    }
+    int bits = m.bitLen();
+    int nBytes = (bits + 7) / 8;
+    *u8 rnd = allocZeroed<u8>(nBytes);
+    if rnd == null {
+        return Result::Err(BigIntError::OutOfMemory);
+    }
+    BigInt r = BigInt();
+    BigInt g = BigInt();
+    int tries = 0;
+    while tries < 64 {
+        match entropyBytesRaw(rnd, nBytes) {
+            Ok(_) => {},
+            Err(e) => {
+                zeroSensitiveRaw(rnd, nBytes);
+                free(rnd as *u8);
+                match e {
+                    Unavailable => { return Result::Err(BigIntError::RngUnavailable); },
+                    _ => { return Result::Err(BigIntError::RngFailed); },
+                }
+            },
+        }
+        // Inline big-endian decode into r.
+        r.setZero();
+        int k = 0;
+        while k < nBytes {
+            match shlBitsInto(&r, 8, &r) { Ok(_) => {}, Err(e) => { zeroSensitiveRaw(rnd, nBytes); free(rnd as *u8); return Result::Err(e); } }
+            BigInt bVal = BigInt();
+            match bVal.setInt(rnd[k] as int) { Ok(_) => {}, Err(e) => { zeroSensitiveRaw(rnd, nBytes); free(rnd as *u8); return Result::Err(e); } }
+            match absAddInto(&r, &bVal, &r) { Ok(_) => {}, Err(e) => { zeroSensitiveRaw(rnd, nBytes); free(rnd as *u8); return Result::Err(e); } }
+            k += 1;
+        }
+        match modEuclidInto(&r, m, &r) { Ok(_) => {}, Err(e) => { zeroSensitiveRaw(rnd, nBytes); free(rnd as *u8); return Result::Err(e); } }
+        if r.len > 0 {
+            match gcdInto(&r, m, &g) { Ok(_) => {}, Err(e) => { zeroSensitiveRaw(rnd, nBytes); free(rnd as *u8); return Result::Err(e); } }
+            if g.isOne() {
+                break;
+            }
+        }
+        tries += 1;
+    }
+    zeroSensitiveRaw(rnd, nBytes);
+    free(rnd as *u8);
+    if !g.isOne() {
+        return Result::Err(BigIntError::RngFailed);
+    }
+    BigInt ra = BigInt();
+    BigInt invRa = BigInt();
+    match mulModInto(&r, a, m, &ra) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match invModInto(&ra, m, &invRa) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    return mulModInto(&invRa, &r, m, out);
+}
+
+// ===== Section: prime.zx =====
+//! OS-entropy random big integers, Miller-Rabin primality testing,
+//! FIPS 186-5 Appendix B.3.3 Strong Lucas probable prime test (Baillie-PSW),
+//! and prime generation for `zx-bigint`.
+
+
+fn biMapEntropyErr(EntropyError e) => BigIntError {
+    match e {
+        Unavailable => { return BigIntError::RngUnavailable; },
+        OutOfMemory => { return BigIntError::OutOfMemory; },
+        _ => { return BigIntError::RngFailed; },
+    }
+}
+
+/// Generates a uniformly random non-negative integer of up to `bits` bits using OS CSPRNG.
+/// If `setTopBit` is true, guarantees exact bit length `bits`.
+/// If `forceOdd` is true, sets bit `0` to `1`.
+pub fn randomBits(int bits, bool setTopBit, bool forceOdd, *BigInt out) => Result<int, BigIntError> {
+    if out == null || bits < 0 {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if bits == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    int nBytes = (bits + 7) / 8;
+    *u8 buf = allocZeroed<u8>(nBytes);
+    if buf == null {
+        return Result::Err(BigIntError::OutOfMemory);
+    }
+    match entropyBytesRaw(buf, nBytes) {
+        Ok(_) => {},
+        Err(e) => {
+            zeroSensitiveRaw(buf, nBytes);
+            free(buf);
+            return Result::Err(biMapEntropyErr(e));
+        },
+    }
+    int excess = nBytes * 8 - bits;
+    if excess > 0 {
+        int mask = (1 << (8 - excess)) - 1;
+        buf[0] = ((buf[0] as int) & mask) as u8;
+    }
+    if setTopBit {
+        int topBit = 7 - excess;
+        buf[0] = ((buf[0] as int) | (1 << topBit)) as u8;
+    }
+    if forceOdd {
+        buf[nBytes - 1] = ((buf[nBytes - 1] as int) | 1) as u8;
+    }
+    Result<int, BigIntError> res = os2ip(buf, nBytes, out);
+    zeroSensitiveRaw(buf, nBytes);
+    free(buf);
+    return res;
+}
+
+/// Generates a uniformly random integer in `[0, limit)` using rejection sampling (no modulo bias).
+pub fn randomBelow(*BigInt limit, *BigInt out) => Result<int, BigIntError> {
+    if limit == null || out == null || limit.len == 0 || limit.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if limit.isOne() {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    int bits = limit.bitLen();
+    int tries = 0;
+    while tries < 256 {
+        match randomBits(bits, false, false, out) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        if out.cmpAbs(limit) < 0 {
+            return Result::Ok(out.len);
+        }
+        tries += 1;
+    }
+    return Result::Err(BigIntError::RngFailed);
+}
+
+// First 168 primes <= 997 for fast composite sieving.
+fn biSmallPrime(int idx) => int {
+    int p = 0;
+    // Compact lookup table (168 entries).
+    match idx {
+        0 => { p = 2; }, 1 => { p = 3; }, 2 => { p = 5; }, 3 => { p = 7; }, 4 => { p = 11; }, 5 => { p = 13; },
+        6 => { p = 17; }, 7 => { p = 19; }, 8 => { p = 23; }, 9 => { p = 29; }, 10 => { p = 31; }, 11 => { p = 37; },
+        12 => { p = 41; }, 13 => { p = 43; }, 14 => { p = 47; }, 15 => { p = 53; }, 16 => { p = 59; }, 17 => { p = 61; },
+        18 => { p = 67; }, 19 => { p = 71; }, 20 => { p = 73; }, 21 => { p = 79; }, 22 => { p = 83; }, 23 => { p = 89; },
+        24 => { p = 97; }, 25 => { p = 101; }, 26 => { p = 103; }, 27 => { p = 107; }, 28 => { p = 109; }, 29 => { p = 113; },
+        30 => { p = 127; }, 31 => { p = 131; }, 32 => { p = 137; }, 33 => { p = 139; }, 34 => { p = 149; }, 35 => { p = 151; },
+        36 => { p = 157; }, 37 => { p = 163; }, 38 => { p = 167; }, 39 => { p = 173; }, 40 => { p = 179; }, 41 => { p = 181; },
+        42 => { p = 191; }, 43 => { p = 193; }, 44 => { p = 197; }, 45 => { p = 199; }, 46 => { p = 211; }, 47 => { p = 223; },
+        48 => { p = 227; }, 49 => { p = 229; }, 50 => { p = 233; }, 51 => { p = 239; }, 52 => { p = 241; }, 53 => { p = 251; },
+        54 => { p = 257; }, 55 => { p = 263; }, 56 => { p = 269; }, 57 => { p = 271; }, 58 => { p = 277; }, 59 => { p = 281; },
+        60 => { p = 283; }, 61 => { p = 293; }, 62 => { p = 307; }, 63 => { p = 311; }, 64 => { p = 313; }, 65 => { p = 317; },
+        66 => { p = 331; }, 67 => { p = 337; }, 68 => { p = 347; }, 69 => { p = 349; }, 70 => { p = 353; }, 71 => { p = 359; },
+        72 => { p = 367; }, 73 => { p = 373; }, 74 => { p = 379; }, 75 => { p = 383; }, 76 => { p = 389; }, 77 => { p = 397; },
+        78 => { p = 401; }, 79 => { p = 409; }, 80 => { p = 419; }, 81 => { p = 421; }, 82 => { p = 431; }, 83 => { p = 433; },
+        84 => { p = 439; }, 85 => { p = 443; }, 86 => { p = 449; }, 87 => { p = 457; }, 88 => { p = 461; }, 89 => { p = 463; },
+        90 => { p = 467; }, 91 => { p = 479; }, 92 => { p = 487; }, 93 => { p = 491; }, 94 => { p = 499; }, 95 => { p = 503; },
+        96 => { p = 509; }, 97 => { p = 521; }, 98 => { p = 523; }, 99 => { p = 541; }, 100 => { p = 547; }, 101 => { p = 557; },
+        102 => { p = 563; }, 103 => { p = 569; }, 104 => { p = 571; }, 105 => { p = 577; }, 106 => { p = 587; }, 107 => { p = 593; },
+        108 => { p = 599; }, 109 => { p = 601; }, 110 => { p = 607; }, 111 => { p = 613; }, 112 => { p = 617; }, 113 => { p = 619; },
+        114 => { p = 631; }, 115 => { p = 641; }, 116 => { p = 643; }, 117 => { p = 647; }, 118 => { p = 653; }, 119 => { p = 659; },
+        120 => { p = 661; }, 121 => { p = 673; }, 122 => { p = 677; }, 123 => { p = 683; }, 124 => { p = 691; }, 125 => { p = 701; },
+        126 => { p = 709; }, 127 => { p = 719; }, 128 => { p = 727; }, 129 => { p = 733; }, 130 => { p = 739; }, 131 => { p = 743; },
+        132 => { p = 751; }, 133 => { p = 757; }, 134 => { p = 761; }, 135 => { p = 769; }, 136 => { p = 773; }, 137 => { p = 787; },
+        138 => { p = 797; }, 139 => { p = 809; }, 140 => { p = 811; }, 141 => { p = 821; }, 142 => { p = 823; }, 143 => { p = 827; },
+        144 => { p = 829; }, 145 => { p = 839; }, 146 => { p = 853; }, 147 => { p = 857; }, 148 => { p = 859; }, 149 => { p = 863; },
+        150 => { p = 877; }, 151 => { p = 881; }, 152 => { p = 883; }, 153 => { p = 887; }, 154 => { p = 907; }, 155 => { p = 911; },
+        156 => { p = 919; }, 157 => { p = 929; }, 158 => { p = 937; }, 159 => { p = 941; }, 160 => { p = 947; }, 161 => { p = 953; },
+        162 => { p = 967; }, 163 => { p = 971; }, 164 => { p = 977; }, 165 => { p = 983; }, 166 => { p = 991; }, 167 => { p = 997; },
+        _ => { p = 0; },
+    }
+    return p;
+}
+
+// Single Miller-Rabin witness test for odd n > 3 with n - 1 = d * 2^s.
+fn biMillerRabinRound(*MontCtx ctx, *BigInt nMinus1, *BigInt d, int s, *BigInt base) => Result<bool, BigIntError> {
+    BigInt x = BigInt();
+    match montPowModPublicInto(ctx, base, d, &x) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    if x.isOne() || x.cmpAbs(nMinus1) == 0 {
+        return Result::Ok(true);
+    }
+    int r = 1;
+    BigInt sq = BigInt();
+    while r < s {
+        match mulModInto(&x, &x, &ctx.n, &sq) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        match x.copyFrom(&sq) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        if x.cmpAbs(nMinus1) == 0 {
+            return Result::Ok(true);
+        }
+        if x.isOne() {
+            return Result::Ok(false);
+        }
+        r += 1;
+    }
+    return Result::Ok(false);
+}
+
+// Computes exact integer floor(sqrt(n)) via Newton's method for n >= 0.
+fn biIsqrtInto(*BigInt n, *BigInt out) => Result<int, BigIntError> {
+    if n.len == 0 {
+        out.setZero();
+        return Result::Ok(0);
+    }
+    int bits = n.bitLen();
+    BigInt x = BigInt();
+    BigInt y = BigInt();
+    BigInt q = BigInt();
+    match x.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match shlBitsInto(&x, (bits + 1) / 2, &x) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    while true {
+        match divModAbsInto(n, &x, &q, null) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match absAddInto(&x, &q, &y) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match shrBitsInto(&y, 1, &y) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        if y.cmpAbs(&x) >= 0 {
+            return out.copyFrom(&x);
+        }
+        match x.copyFrom(&y) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    }
+    return out.copyFrom(&x);
+}
+
+fn biIsPerfectSquare(*BigInt n) => Result<bool, BigIntError> {
+    if n.neg { return Result::Ok(false); }
+    if n.len == 0 || n.isOne() { return Result::Ok(true); }
+    BigInt root = BigInt();
+    BigInt sq = BigInt();
+    match biIsqrtInto(n, &root) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match mulInto(&root, &root, &sq) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    return Result::Ok(sq.cmpAbs(n) == 0);
+}
+
+// Computes Jacobi symbol (a / n) for odd n > 0; returns -1, 0, or 1.
+fn biJacobiSymbol(int aSigned, *BigInt n) => Result<int, BigIntError> {
+    BigInt a = BigInt();
+    BigInt m = BigInt();
+    BigInt aBi = BigInt();
+    match aBi.setInt(aSigned) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match modEuclidInto(&aBi, n, &a) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match m.copyFrom(n) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    m.neg = false;
+    int t = 1;
+    while a.len > 0 {
+        while a.isEven() {
+            match shrBitsInto(&a, 1, &a) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            int r8 = m.limbs[0] & 7;
+            if r8 == 3 || r8 == 5 {
+                t = 0 - t;
+            }
+        }
+        BigInt tmp = BigInt();
+        match tmp.copyFrom(&a) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match a.copyFrom(&m) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match m.copyFrom(&tmp) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        if (a.limbs[0] & 3) == 3 && (m.limbs[0] & 3) == 3 {
+            t = 0 - t;
+        }
+        match modEuclidInto(&a, &m, &a) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    }
+    if m.isOne() {
+        return Result::Ok(t);
+    }
+    return Result::Ok(0);
+}
+
+// Divides x by 2 modulo odd n: if x is odd, computes (x + n) >> 1; else x >> 1.
+fn biDiv2ModOddInto(*BigInt x, *BigInt n, *BigInt out) => Result<int, BigIntError> {
+    if x.isOdd() {
+        match absAddInto(x, n, out) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        return shrBitsInto(out, 1, out);
+    }
+    return shrBitsInto(x, 1, out);
+}
+
+/// **FIPS 186-5 Appendix B.3.3** Strong Lucas probable prime test (Selfridge parameter selection).
+/// Combined with a base-2 Miller-Rabin test, forms the Baillie-PSW test.
+pub fn isStrongLucasProbablePrime(*BigInt n) => Result<bool, BigIntError> {
+    if n == null || n.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    BigInt two = BigInt();
+    match two.setInt(2) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    if n.cmpAbs(&two) < 0 { return Result::Ok(false); }
+    if n.cmpAbs(&two) == 0 { return Result::Ok(true); }
+    if n.isEven() { return Result::Ok(false); }
+    // Ensure Selfridge search terminates (perfect squares never yield Jacobi == -1).
+    match biIsPerfectSquare(n) {
+        Ok(sq) => { if sq { return Result::Ok(false); } },
+        Err(e) => { return Result::Err(e); },
+    }
+
+    // Method A: D = 5, -7, 9, -11, ... until Jacobi(D / n) == -1 (if 0 and |D| < n, composite).
+    int dAbs = 5;
+    int dSign = 1;
+    int dVal = 5;
+    int tries = 0;
+    while tries < 10000 {
+        dVal = dSign * dAbs;
+        int j = 0;
+        match biJacobiSymbol(dVal, n) {
+            Ok(valJ) => { j = valJ; },
+            Err(e) => { return Result::Err(e); },
+        }
+        if j == -1 {
+            break;
+        }
+        if j == 0 {
+            BigInt dBi = BigInt();
+            match dBi.setInt(dAbs) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            if dBi.cmpAbs(n) < 0 {
+                return Result::Ok(false);
+            }
+        }
+        dAbs += 2;
+        dSign = 0 - dSign;
+        tries += 1;
+    }
+    if tries >= 10000 {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+
+    // P = 1, Q = (1 - D) / 4.
+    BigInt pBi = BigInt();
+    BigInt dBi = BigInt();
+    BigInt qBi = BigInt();
+    match pBi.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match dBi.setInt(dVal) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match qBi.setInt((1 - dVal) / 4) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match modEuclidInto(&dBi, n, &dBi) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match modEuclidInto(&qBi, n, &qBi) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+
+    // Decompose n + 1 = d * 2^s with d odd.
+    BigInt one = BigInt();
+    BigInt nPlus1 = BigInt();
+    BigInt dExp = BigInt();
+    match one.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match absAddInto(n, &one, &nPlus1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    int s = 0;
+    match dExp.copyFrom(&nPlus1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    while dExp.isEven() {
+        match shrBitsInto(&dExp, 1, &dExp) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        s += 1;
+    }
+
+    // Binary Lucas chain initialized at k = 1: U = 1, V = P = 1, Qk = Q.
+    BigInt u = BigInt();
+    BigInt v = BigInt();
+    BigInt qk = BigInt();
+    BigInt t1 = BigInt();
+    BigInt t2 = BigInt();
+    BigInt uNext = BigInt();
+    BigInt vNext = BigInt();
+    match u.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match v.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match qk.copyFrom(&qBi) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+
+    int bits = dExp.bitLen();
+    int i = bits - 2;
+    while i >= 0 {
+        // Double step: U_{2k} = U_k * V_k, V_{2k} = V_k^2 - 2*Q^k, Q^{2k} = (Q^k)^2.
+        match mulModInto(&u, &v, n, &uNext) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match mulModInto(&v, &v, n, &t1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match addModInto(&qk, &qk, n, &t2) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match subModInto(&t1, &t2, n, &vNext) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match mulModInto(&qk, &qk, n, &qk) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match u.copyFrom(&uNext) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match v.copyFrom(&vNext) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+
+        if dExp.getBit(i) == 1 {
+            // Increment step (P = 1): U_{m+1} = (U_m + V_m)/2, V_{m+1} = (D*U_m + V_m)/2, Q^{m+1} = Q^m * Q.
+            match addModInto(&u, &v, n, &t1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match biDiv2ModOddInto(&t1, n, &uNext) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match mulModInto(&dBi, &u, n, &t1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match addModInto(&t1, &v, n, &t2) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match biDiv2ModOddInto(&t2, n, &vNext) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match mulModInto(&qk, &qBi, n, &qk) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match u.copyFrom(&uNext) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+            match v.copyFrom(&vNext) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        }
+        i -= 1;
+    }
+
+    if u.len == 0 || v.len == 0 {
+        return Result::Ok(true);
+    }
+    int r = 1;
+    while r < s {
+        match mulModInto(&v, &v, n, &t1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match addModInto(&qk, &qk, n, &t2) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match subModInto(&t1, &t2, n, &v) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        if v.len == 0 {
+            return Result::Ok(true);
+        }
+        match mulModInto(&qk, &qk, n, &qk) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        r += 1;
+    }
+    return Result::Ok(false);
+}
+
+/// Probabilistically tests primality of `n` using trial division (primes <= 997)
+/// followed by `rounds` random-base Miller-Rabin rounds (default `64`, worst-case
+/// error probability <= `4^-64 = 2^-128` for arbitrary unknown-origin candidates).
+pub fn isProbablePrime(*BigInt n, int rounds = 64) => Result<bool, BigIntError> {
+    if n == null || n.neg || rounds <= 0 {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    BigInt two = BigInt();
+    match two.setInt(2) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    if n.cmpAbs(&two) < 0 { return Result::Ok(false); }
+    if n.cmpAbs(&two) == 0 { return Result::Ok(true); }
+    if n.isEven() { return Result::Ok(false); }
+
+    int idx = 0;
+    while idx < 168 {
+        int sp = biSmallPrime(idx);
+        BigInt spBi = BigInt();
+        match spBi.setInt(sp) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        int cmp = n.cmpAbs(&spBi);
+        if cmp == 0 { return Result::Ok(true); }
+        if cmp < 0 { return Result::Ok(true); }
+        int rem = 0;
+        match divModLimbInto(n, sp, null, &rem) {
+            Ok(_) => { if rem == 0 { return Result::Ok(false); } },
+            Err(e) => { return Result::Err(e); },
+        }
+        idx += 1;
+    }
+
+    BigInt one = BigInt();
+    BigInt nMinus1 = BigInt();
+    BigInt nMinus3 = BigInt();
+    BigInt d = BigInt();
+    BigInt base = BigInt();
+    match one.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match absSubInto(n, &one, &nMinus1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    BigInt three = BigInt();
+    match three.setInt(3) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match absSubInto(n, &three, &nMinus3) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    int s = 0;
+    match d.copyFrom(&nMinus1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    while d.isEven() {
+        match shrBitsInto(&d, 1, &d) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        s += 1;
+    }
+
+    MontCtx ctx = MontCtx();
+    match ctx.init(n) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+
+    int r = 0;
+    while r < rounds {
+        match randomBelow(&nMinus3, &base) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match absAddInto(&base, &two, &base) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        match biMillerRabinRound(&ctx, &nMinus1, &d, s, &base) {
+            Ok(pass) => { if !pass { return Result::Ok(false); } },
+            Err(e) => { return Result::Err(e); },
+        }
+        r += 1;
+    }
+    return Result::Ok(true);
+}
+
+/// Baillie-PSW primality test: trial division (<= 997), base-2 Miller-Rabin,
+/// and FIPS 186-5 Appendix B.3.3 Strong Lucas test.
+pub fn isProbablePrimeBpsw(*BigInt n) => Result<bool, BigIntError> {
+    if n == null || n.neg {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    BigInt two = BigInt();
+    match two.setInt(2) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    if n.cmpAbs(&two) < 0 { return Result::Ok(false); }
+    if n.cmpAbs(&two) == 0 { return Result::Ok(true); }
+    if n.isEven() { return Result::Ok(false); }
+
+    int idx = 0;
+    while idx < 168 {
+        int sp = biSmallPrime(idx);
+        BigInt spBi = BigInt();
+        match spBi.setInt(sp) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        int cmp = n.cmpAbs(&spBi);
+        if cmp == 0 { return Result::Ok(true); }
+        if cmp < 0 { return Result::Ok(true); }
+        int rem = 0;
+        match divModLimbInto(n, sp, null, &rem) {
+            Ok(_) => { if rem == 0 { return Result::Ok(false); } },
+            Err(e) => { return Result::Err(e); },
+        }
+        idx += 1;
+    }
+
+    BigInt one = BigInt();
+    BigInt nMinus1 = BigInt();
+    BigInt d = BigInt();
+    match one.setOne() { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match absSubInto(n, &one, &nMinus1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    int s = 0;
+    match d.copyFrom(&nMinus1) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    while d.isEven() {
+        match shrBitsInto(&d, 1, &d) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        s += 1;
+    }
+    MontCtx ctx = MontCtx();
+    match ctx.init(n) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+    match biMillerRabinRound(&ctx, &nMinus1, &d, s, &two) {
+        Ok(pass) => { if !pass { return Result::Ok(false); } },
+        Err(e) => { return Result::Err(e); },
+    }
+    return isStrongLucasProbablePrime(n);
+}
+
+/// Generates a probable prime of exact bit length `bits >= 2` using OS CSPRNG,
+/// small-prime sieving, `rounds` Miller-Rabin iterations, and a FIPS 186-5 Strong Lucas check.
+pub fn generateProbablePrime(int bits, *BigInt out, int rounds = 40) => Result<int, BigIntError> {
+    if out == null || bits < 2 || rounds <= 0 {
+        return Result::Err(BigIntError::InvalidInput);
+    }
+    if bits == 2 {
+        BigInt r = BigInt();
+        match randomBits(1, false, false, &r) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
+        return out.setInt(if r.len == 0 { 2 } else { 3 });
+    }
+    BigInt cand = BigInt();
+    int maxTries = bits * 200;
+    int t = 0;
+    while t < maxTries {
+        match randomBits(bits, true, true, &cand) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        bool ok = false;
+        match isProbablePrime(&cand, rounds) {
+            Ok(p) => { ok = p; },
+            Err(e) => { return Result::Err(e); },
+        }
+        if ok {
+            match isStrongLucasProbablePrime(&cand) {
+                Ok(lp) => {
+                    if lp {
+                        return out.copyFrom(&cand);
+                    }
+                },
+                Err(e) => { return Result::Err(e); },
+            }
+        }
+        t += 1;
+    }
+    return Result::Err(BigIntError::RngFailed);
+}

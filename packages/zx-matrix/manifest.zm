@@ -1,5 +1,5 @@
 name = "zx-matrix"
-version = "0.2.0"
+version = "0.2.1"
 kind = "lib"
 exports = ["src/lib.zx"]
 

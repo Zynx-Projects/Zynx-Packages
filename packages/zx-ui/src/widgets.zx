@@ -1,6 +1,7 @@
 //! Retained-mode declarative widget builder, input/hit-test/focus router, and `DisplayList` emitter.
 //! Supports `Panel`, `Row`, `Column`, `Stack`, `Label`, `Button`, `Checkbox`, `Slider`, `TextInput`,
-//! `ScrollView`, `Divider`, `Spacer`, and `CustomCanvas`.
+//! `ScrollView`, `Divider`, `Spacer`, and `CustomCanvas`, plus shared `draw*Primitive` helpers
+//! reused by `immediate.zx`.
 
 import "std/math";
 import "std/mem";
@@ -29,7 +30,9 @@ pub struct TextInputState {
     int len;
     int cap;
     int cursor;
-    str preedit;
+    *u8 preeditBuf;
+    int preeditLen;
+    int preeditCap;
     int preeditCursor;
 }
 
@@ -56,8 +59,10 @@ pub struct UiContext {
     int hotKey;          // hovered widget key
     int activeKey;       // pressed / dragged widget key
     int focusedKey;      // keyboard-focused widget key
+    int lastImeKey;
     bool imeDirty;
     Rect imeRect;
+    *u8 utf8Scratch;
 
     // Persistent widget states across frames
     *TextInputState inputs;
@@ -67,8 +72,10 @@ pub struct UiContext {
     int scrollsLen;
     int scrollsCap;
 
-    // Emitted actions polled by app loop
+    // Ring-buffer emitted actions polled by app loop
     *UiAction actions;
+    int actionsHead;
+    int actionsTail;
     int actionsLen;
     int actionsCap;
 
@@ -77,6 +84,140 @@ pub struct UiContext {
     int stackLen;
     int stackCap;
 }
+
+// =========================================================================
+// Shared native-style widget primitive renderers (used by retained & immediate)
+// =========================================================================
+
+pub fn drawPanelBoxPrimitive(*DisplayList dl, *Theme th, Rect r, Color bg, Color borderColor, float borderWidth, float radius, bool sunken) => void {
+    bool round = radius > 0.5;
+    if bg.a > 0 {
+        if round { dlFillRoundRect(dl, r, radius, bg); }
+        else { dlFillRect(dl, r, bg); }
+    }
+    if sunken {
+        if round {
+            dlStrokeRoundRect(dl, r, radius, th.bevelDark, 1.0);
+        } else {
+            dlBevelRect(dl, r, th.bevelDark, th.bevelLight, 1.0);
+            dlStrokeRect(dl, rectInset(r, 1.0, 1.0, 1.0, 1.0), borderColor, 1.0);
+        }
+    } else if borderWidth > 0.0 && borderColor.a > 0 {
+        if round { dlStrokeRoundRect(dl, r, radius, borderColor, borderWidth); }
+        else { dlStrokeRect(dl, r, borderColor, borderWidth); }
+    }
+}
+
+pub fn drawButtonPrimitive(*DisplayList dl, *Theme th, Rect r, str label, float fontSize, bool primary, bool hovered, bool pressed, bool focused, bool disabled, Color fgNormal) => void {
+    Rect inner = rectInset(r, 1.0, 1.0, 1.0, 1.0);
+    Color outerBorder = if primary { th.accentActive } else { th.border };
+    if disabled {
+        dlFillRect(dl, inner, th.surfaceAlt);
+    } else if pressed {
+        dlFillRect(dl, inner, if primary { th.accentActive } else { th.surfaceActive });
+        dlBevelRect(dl, inner, th.bevelDark, th.bevelLight, 1.0);
+        outerBorder = th.accentActive;
+    } else if hovered {
+        dlFillRect(dl, inner, if primary { th.accentHover } else { th.surfaceHover });
+        dlBevelRect(dl, inner, th.bevelLight, th.border, 1.0);
+        outerBorder = th.accent;
+    } else {
+        if primary {
+            dlFillRectGrad(dl, inner, th.accent, th.accentBot);
+            dlBevelRect(dl, inner, th.accentHover, th.accentActive, 1.0);
+            outerBorder = th.accentActive;
+        } else {
+            dlFillRectGrad(dl, inner, th.keycapTop, th.keycapBot);
+            dlBevelRect(dl, inner, th.bevelLight, th.bevelDark, 1.0);
+        }
+    }
+    dlStrokeRect(dl, r, outerBorder, 1.0);
+    if focused && !disabled {
+        dlStrokeRect(dl, rectInset(r, 3.0, 3.0, 3.0, 3.0), th.focusRing, 1.0);
+    }
+    TextMeasure tm = measureText(label, fontSize);
+    float shift = if pressed && !disabled { 1.0 } else { 0.0 };
+    float tx = r.x + (r.w - tm.width) * 0.5 + shift;
+    float ty = r.y + (r.h - fontMetrics(fontSize).cellH) * 0.5 + shift;
+    Color fg = if disabled { th.textMuted } else { fgNormal };
+    dlDrawText(dl, tx, ty, label, fontSize, fg);
+}
+
+pub fn drawCheckboxPrimitive(*DisplayList dl, *Theme th, Rect r, float padLeft, str label, float fontSize, bool checked, bool hovered, bool focused, bool disabled) => void {
+    float boxSz = UI_CHECKBOX_SIZE;
+    Rect box = rectNew(r.x + padLeft, r.y + (r.h - boxSz) * 0.5, boxSz, boxSz);
+    dlFillRect(dl, box, if disabled { th.surfaceAlt } else if hovered { th.surfaceHover } else { th.wellBg });
+    if !disabled && (hovered || focused) {
+        dlStrokeRect(dl, box, th.accent, 1.0);
+    } else {
+        dlBevelRect(dl, box, th.bevelDark, th.bevelLight, 1.0);
+        dlStrokeRect(dl, rectInset(box, 1.0, 1.0, 1.0, 1.0), th.border, 1.0);
+    }
+    if checked {
+        Color chkCol = if disabled { th.textMuted } else { th.text };
+        dlDrawLine(dl, box.x + 3.0, box.y + 6.5, box.x + 5.5, box.y + 9.5, chkCol, 1.6);
+        dlDrawLine(dl, box.x + 5.5, box.y + 9.5, box.x + 10.5, box.y + 3.5, chkCol, 1.6);
+    }
+    if label.len > 0 {
+        float ty = r.y + (r.h - fontMetrics(fontSize).cellH) * 0.5;
+        dlDrawText(dl, box.x + boxSz + 7.0, ty, label, fontSize, if disabled { th.textMuted } else { th.text });
+    }
+}
+
+pub fn drawSliderPrimitive(*DisplayList dl, *Theme th, Rect r, float value, float minVal, float maxVal, bool hovered, bool pressed, bool focused, bool disabled) => void {
+    float thumbW = UI_SLIDER_THUMB_W;
+    float thumbH = 20.0;
+    float innerX = r.x + thumbW * 0.5;
+    float innerW = maxFloat(r.w - thumbW, 1.0);
+    float trackH = 4.0;
+    float trackY = r.y + (r.h - trackH) * 0.5 - 2.0;
+    float t = clampFloat((value - minVal) / maxFloat(maxVal - minVal, 0.0001), 0.0, 1.0);
+    dlFillRect(dl, rectNew(innerX, trackY, innerW, trackH), th.wellBg);
+    dlBevelRect(dl, rectNew(innerX, trackY, innerW, trackH), th.bevelDark, th.bevelLight, 1.0);
+    if t > 0.0 {
+        dlFillRect(dl, rectNew(innerX + 1.0, trackY + 1.0, maxFloat(innerW * t - 1.0, 0.0), trackH - 2.0), if disabled { th.textMuted } else { th.accent });
+    }
+    int ti = 0;
+    while ti <= 4 {
+        float tx = innerX + innerW * ((ti as float) / 4.0);
+        dlFillRect(dl, rectNew(tx, trackY + trackH + 3.0, 1.0, 3.0), th.bevelDark);
+        ti += 1;
+    }
+    float cx = innerX + innerW * t;
+    float cy = trackY + trackH * 0.5;
+    Rect thumb = rectNew(cx - thumbW * 0.5, cy - thumbH * 0.5, thumbW, thumbH);
+    Rect tin = rectInset(thumb, 1.0, 1.0, 1.0, 1.0);
+    if disabled {
+        dlFillRect(dl, tin, th.surfaceAlt);
+        dlStrokeRect(dl, thumb, th.border, 1.0);
+    } else if pressed {
+        dlFillRect(dl, tin, th.surfaceActive);
+        dlBevelRect(dl, tin, th.bevelDark, th.bevelLight, 1.0);
+        dlStrokeRect(dl, thumb, th.accentActive, 1.0);
+    } else if hovered || focused {
+        dlFillRect(dl, tin, th.surfaceHover);
+        dlBevelRect(dl, tin, th.bevelLight, th.border, 1.0);
+        dlStrokeRect(dl, thumb, th.accent, 1.0);
+    } else {
+        dlFillRectGrad(dl, tin, th.keycapTop, th.keycapBot);
+        dlBevelRect(dl, tin, th.bevelLight, th.bevelDark, 1.0);
+        dlStrokeRect(dl, thumb, th.border, 1.0);
+    }
+}
+
+pub fn drawProgressPrimitive(*DisplayList dl, *Theme th, Rect r, float value, float minVal, float maxVal) => void {
+    float t = clampFloat((value - minVal) / maxFloat(maxVal - minVal, 0.0001), 0.0, 1.0);
+    dlFillRect(dl, r, th.wellBg);
+    dlBevelRect(dl, r, th.bevelDark, th.bevelLight, 1.0);
+    Rect inner = rectInset(r, 2.0, 2.0, 2.0, 2.0);
+    if t > 0.0 {
+        dlFillRect(dl, rectNew(inner.x, inner.y, inner.w * t, inner.h), th.progressFill);
+    }
+}
+
+// =========================================================================
+// UiContext lifecycle & persistent state management
+// =========================================================================
 
 pub fn uiContextNew(float width, float height, Theme theme) => UiContext {
     return UiContext {
@@ -95,8 +236,10 @@ pub fn uiContextNew(float width, float height, Theme theme) => UiContext {
         hotKey: 0,
         activeKey: 0,
         focusedKey: 0,
+        lastImeKey: 0,
         imeDirty: false,
         imeRect: rectNew(0.0, 0.0, 0.0, 0.0),
+        utf8Scratch: null,
         inputs: null,
         inputsLen: 0,
         inputsCap: 0,
@@ -104,6 +247,8 @@ pub fn uiContextNew(float width, float height, Theme theme) => UiContext {
         scrollsLen: 0,
         scrollsCap: 0,
         actions: null,
+        actionsHead: 0,
+        actionsTail: 0,
         actionsLen: 0,
         actionsCap: 0,
         stack: null,
@@ -120,6 +265,11 @@ pub fn uiContextFree(*UiContext ctx) => void {
     while i < ctx.inputsLen {
         if ctx.inputs[i].buf != null {
             free(ctx.inputs[i].buf);
+            ctx.inputs[i].buf = null;
+        }
+        if ctx.inputs[i].preeditBuf != null {
+            free(ctx.inputs[i].preeditBuf);
+            ctx.inputs[i].preeditBuf = null;
         }
         i += 1;
     }
@@ -127,37 +277,88 @@ pub fn uiContextFree(*UiContext ctx) => void {
     if ctx.scrolls != null { free(ctx.scrolls as *u8); ctx.scrolls = null; }
     if ctx.actions != null { free(ctx.actions as *u8); ctx.actions = null; }
     if ctx.stack != null { free(ctx.stack as *u8); ctx.stack = null; }
+    if ctx.utf8Scratch != null { free(ctx.utf8Scratch); ctx.utf8Scratch = null; }
     ctx.inputsLen = 0;
+    ctx.inputsCap = 0;
     ctx.scrollsLen = 0;
+    ctx.scrollsCap = 0;
+    ctx.actionsHead = 0;
+    ctx.actionsTail = 0;
     ctx.actionsLen = 0;
+    ctx.actionsCap = 0;
     ctx.stackLen = 0;
+    ctx.stackCap = 0;
+    ctx.hotKey = 0;
+    ctx.activeKey = 0;
+    ctx.focusedKey = 0;
+    ctx.lastImeKey = 0;
+}
+
+/// Releases persistent `TextInput` / `ScrollView` entries whose keys are absent from the current tree.
+pub fn uiPruneUnusedState(*UiContext ctx) => void {
+    if ctx == null { return; }
+    int dst = 0;
+    int i = 0;
+    while i < ctx.inputsLen {
+        if findNodeByKey(&ctx.tree, ctx.inputs[i].key) >= 0 {
+            if dst != i { ctx.inputs[dst] = ctx.inputs[i]; }
+            dst += 1;
+        } else {
+            if ctx.inputs[i].buf != null { free(ctx.inputs[i].buf); }
+            if ctx.inputs[i].preeditBuf != null { free(ctx.inputs[i].preeditBuf); }
+        }
+        i += 1;
+    }
+    ctx.inputsLen = dst;
+
+    dst = 0;
+    i = 0;
+    while i < ctx.scrollsLen {
+        if findNodeByKey(&ctx.tree, ctx.scrolls[i].key) >= 0 {
+            if dst != i { ctx.scrolls[dst] = ctx.scrolls[i]; }
+            dst += 1;
+        }
+        i += 1;
+    }
+    ctx.scrollsLen = dst;
 }
 
 fn uiPushAction(*UiContext ctx, UiAction act) => void {
     if ctx.actionsLen >= ctx.actionsCap {
         int ncap = if ctx.actionsCap == 0 { 16 } else { ctx.actionsCap * 2 };
-        *u8 next = if ctx.actions == null { alloc(ncap * sizeof(UiAction)) } else { realloc_bytes(ctx.actions as *u8, ncap * sizeof(UiAction)) };
+        int elemSz = sizeof(UiAction);
+        if elemSz <= 0 || ncap <= ctx.actionsCap || ncap > ((~(1 << 63)) / elemSz) { return; }
+        *UiAction next = alloc(ncap * elemSz) as *UiAction;
         if next == null { return; }
-        ctx.actions = next as *UiAction;
+        int i = 0;
+        while i < ctx.actionsLen {
+            next[i] = ctx.actions[(ctx.actionsHead + i) % ctx.actionsCap];
+            i += 1;
+        }
+        if ctx.actions != null { free(ctx.actions as *u8); }
+        ctx.actions = next;
+        ctx.actionsHead = 0;
+        ctx.actionsTail = ctx.actionsLen;
         ctx.actionsCap = ncap;
     }
-    ctx.actions[ctx.actionsLen] = act;
+    ctx.actions[ctx.actionsTail] = act;
+    ctx.actionsTail = (ctx.actionsTail + 1) % ctx.actionsCap;
     ctx.actionsLen += 1;
     ctx.dirty = true;
 }
 
 pub fn uiPollAction(*UiContext ctx) => (bool, UiAction) {
     UiAction empty = UiAction { kind: ACTION_NONE, key: 0, boolVal: false, floatVal: 0.0 };
-    if ctx == null || ctx.actionsLen <= 0 {
+    if ctx == null || ctx.actionsLen <= 0 || ctx.actions == null || ctx.actionsCap <= 0 {
         return (false, empty);
     }
-    UiAction first = ctx.actions[0];
-    int i = 1;
-    while i < ctx.actionsLen {
-        ctx.actions[i - 1] = ctx.actions[i];
-        i += 1;
-    }
+    UiAction first = ctx.actions[ctx.actionsHead];
+    ctx.actionsHead = (ctx.actionsHead + 1) % ctx.actionsCap;
     ctx.actionsLen -= 1;
+    if ctx.actionsLen == 0 {
+        ctx.actionsHead = 0;
+        ctx.actionsTail = 0;
+    }
     return (true, first);
 }
 
@@ -178,6 +379,7 @@ fn uiFindOrCreateInput(*UiContext ctx, int key, str initial) => int {
     }
     int cap = if initial.len + 64 > 256 { initial.len + 64 } else { 256 };
     *u8 buf = allocZeroed<u8>(cap);
+    if buf == null { return -1; }
     if initial.len > 0 {
         copy_bytes(buf, initial.ptr, initial.len);
     }
@@ -188,18 +390,43 @@ fn uiFindOrCreateInput(*UiContext ctx, int key, str initial) => int {
         len: initial.len,
         cap: cap,
         cursor: initial.len,
-        preedit: "",
+        preeditBuf: null,
+        preeditLen: 0,
+        preeditCap: 0,
         preeditCursor: 0,
     };
     ctx.inputsLen += 1;
     return idx;
 }
 
+fn uiSetInputPreedit(*UiContext ctx, int idx, str text, int cursor) => void {
+    if text.len <= 0 {
+        ctx.inputs[idx].preeditLen = 0;
+        ctx.inputs[idx].preeditCursor = 0;
+        return;
+    }
+    if text.len + 1 > ctx.inputs[idx].preeditCap {
+        int ncap = if text.len + 1 > 64 { text.len + 1 } else { 64 };
+        *u8 np = if ctx.inputs[idx].preeditBuf == null {
+            alloc(ncap)
+        } else {
+            realloc_bytes(ctx.inputs[idx].preeditBuf, ncap)
+        };
+        if np == null { return; }
+        ctx.inputs[idx].preeditBuf = np;
+        ctx.inputs[idx].preeditCap = ncap;
+    }
+    copy_bytes(ctx.inputs[idx].preeditBuf, text.ptr, text.len);
+    ctx.inputs[idx].preeditBuf[text.len] = 0;
+    ctx.inputs[idx].preeditLen = text.len;
+    ctx.inputs[idx].preeditCursor = clampInt(cursor, 0, text.len);
+}
+
 pub fn uiGetInputText(*UiContext ctx, int key) => str {
     if ctx == null { return ""; }
     int i = 0;
     while i < ctx.inputsLen {
-        if ctx.inputs[i].key == key {
+        if ctx.inputs[i].key == key && ctx.inputs[i].buf != null {
             return str_from_parts(ctx.inputs[i].buf, ctx.inputs[i].len);
         }
         i += 1;
@@ -490,7 +717,6 @@ pub fn uiCanvas(*UiContext ctx, float w, float h, fn(*DisplayList, Rect, *u8) =>
 
 fn SIZE_FIX_OR_WRAP(float h) => int => if h > 0.0 { SIZE_FIXED } else { SIZE_WRAP };
 
-/// Adjusts a created node's `widthSpec` / `heightSpec` / `flexWeight` / `padding` after creation.
 pub fn uiNodeSetFixedSize(*UiContext ctx, int id, float w, float h) => void {
     if ctx == null || id < 0 || id >= ctx.tree.len { return; }
     if w >= 0.0 {
@@ -541,170 +767,99 @@ pub fn uiLayout(*UiContext ctx) => void {
 
 fn emitNode(*UiContext ctx, int id) => void {
     if id < 0 || id >= ctx.tree.len { return; }
-    UiNode n = ctx.tree.nodes[id];
-    Style st = n.style;
-    if !st.visible { return; }
+    *UiNode n = &ctx.tree.nodes[id];
+    if !n.style.visible { return; }
     Rect r = n.bounds;
-    bool isHot = n.key != 0 && ctx.hotKey == n.key;
-    bool isActive = n.key != 0 && ctx.activeKey == n.key;
-    bool isFocused = n.key != 0 && ctx.focusedKey == n.key;
+    int kind = n.kind;
+    int key = n.key;
+    bool isHot = key != 0 && ctx.hotKey == key;
+    bool isActive = key != 0 && ctx.activeKey == key;
+    bool isFocused = key != 0 && ctx.focusedKey == key;
 
     bool pushedOp = false;
-    if st.opacity < 0.999 {
-        dlPushOpacity(&ctx.dl, st.opacity);
+    if n.style.opacity < 0.999 {
+        dlPushOpacity(&ctx.dl, n.style.opacity);
         pushedOp = true;
     }
 
-    if st.shadow && r.w > 2.0 && r.h > 2.0 {
-        dlShadowRoundRect(&ctx.dl, rectNew(r.x, r.y + 2.0, r.w, r.h), st.radius, 8.0, ctx.theme.shadow);
+    if n.style.shadow && r.w > 2.0 && r.h > 2.0 {
+        dlShadowRoundRect(&ctx.dl, rectNew(r.x, r.y + 2.0, r.w, r.h), n.style.radius, 8.0, ctx.theme.shadow);
     }
 
-    if n.kind == NODE_PANEL || n.kind == NODE_SCROLL_VIEW {
-        if st.bg.a > 0 {
-            dlFillRect(&ctx.dl, r, st.bg);
-        }
-        if st.sunken || n.kind == NODE_SCROLL_VIEW {
-            dlBevelRect(&ctx.dl, r, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
-            dlStrokeRect(&ctx.dl, rectInset(r, 1.0, 1.0, 1.0, 1.0), st.borderColor, 1.0);
-        } else if st.borderWidth > 0.0 && st.borderColor.a > 0 {
-            dlStrokeRect(&ctx.dl, r, st.borderColor, st.borderWidth);
-        }
-    } else if n.kind == NODE_DIVIDER {
+    if kind == NODE_PANEL || kind == NODE_SCROLL_VIEW {
+        drawPanelBoxPrimitive(&ctx.dl, &ctx.theme, r, n.style.bg, n.style.borderColor, n.style.borderWidth, n.style.radius, n.style.sunken || kind == NODE_SCROLL_VIEW);
+    } else if kind == NODE_DIVIDER {
         dlEtchedDivider(&ctx.dl, r, ctx.theme.bevelDark, ctx.theme.bevelLight);
-    } else if n.kind == NODE_LABEL {
+    } else if kind == NODE_LABEL {
         str txt = ntGetText(&ctx.tree, n.textOff, n.textLen);
-        dlDrawText(&ctx.dl, r.x + st.padding.left, r.y + st.padding.top, txt, st.fontSize, st.fg);
-    } else if n.kind == NODE_BUTTON {
-        bool isPrimary = st.bg.r == ctx.theme.accent.r && st.bg.g == ctx.theme.accent.g && st.bg.b == ctx.theme.accent.b;
-        Rect inner = rectInset(r, 1.0, 1.0, 1.0, 1.0);
-        Color outerBorder = st.borderColor;
-        if st.disabled {
-            dlFillRect(&ctx.dl, inner, ctx.theme.surfaceAlt);
-        } else if isActive {
-            dlFillRect(&ctx.dl, inner, if isPrimary { ctx.theme.accentActive } else { ctx.theme.surfaceActive });
-            dlBevelRect(&ctx.dl, inner, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
-            outerBorder = ctx.theme.accentActive;
-        } else if isHot {
-            dlFillRect(&ctx.dl, inner, if isPrimary { ctx.theme.accentHover } else { ctx.theme.surfaceHover });
-            dlBevelRect(&ctx.dl, inner, ctx.theme.bevelLight, ctx.theme.border, 1.0);
-            outerBorder = ctx.theme.accent;
-        } else {
-            if isPrimary {
-                dlFillRectGrad(&ctx.dl, inner, ctx.theme.accent, ctx.theme.accentBot);
-                dlBevelRect(&ctx.dl, inner, ctx.theme.accentHover, ctx.theme.accentActive, 1.0);
-                outerBorder = ctx.theme.accentActive;
-            } else {
-                dlFillRectGrad(&ctx.dl, inner, ctx.theme.keycapTop, ctx.theme.keycapBot);
-                dlBevelRect(&ctx.dl, inner, ctx.theme.bevelLight, ctx.theme.bevelDark, 1.0);
-            }
-        }
-        dlStrokeRect(&ctx.dl, r, outerBorder, 1.0);
-        if isFocused && !st.disabled {
-            dlStrokeRect(&ctx.dl, rectInset(r, 3.0, 3.0, 3.0, 3.0), ctx.theme.focusRing, 1.0);
-        }
+        dlDrawText(&ctx.dl, r.x + n.style.padding.left, r.y + n.style.padding.top, txt, n.style.fontSize, n.style.fg);
+    } else if kind == NODE_BUTTON {
+        bool isPrimary = n.style.bg.r == ctx.theme.accent.r && n.style.bg.g == ctx.theme.accent.g && n.style.bg.b == ctx.theme.accent.b;
         str txt = ntGetText(&ctx.tree, n.textOff, n.textLen);
-        TextMeasure tm = measureText(txt, st.fontSize);
-        float pressShift = if isActive && !st.disabled { 1.0 } else { 0.0 };
-        float tx = r.x + (r.w - tm.width) * 0.5 + pressShift;
-        float ty = r.y + (r.h - fontMetrics(st.fontSize).cellH) * 0.5 + pressShift;
-        Color fg = if st.disabled { ctx.theme.textMuted } else { st.fg };
-        dlDrawText(&ctx.dl, tx, ty, txt, st.fontSize, fg);
-    } else if n.kind == NODE_CHECKBOX {
-        float boxSz = 13.0;
-        Rect box = rectNew(r.x + st.padding.left, r.y + (r.h - boxSz) * 0.5, boxSz, boxSz);
-        dlFillRect(&ctx.dl, box, if isHot { ctx.theme.surfaceHover } else { ctx.theme.wellBg });
-        if isHot || isFocused {
-            dlStrokeRect(&ctx.dl, box, ctx.theme.accent, 1.0);
-        } else {
-            dlBevelRect(&ctx.dl, box, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
-            dlStrokeRect(&ctx.dl, rectInset(box, 1.0, 1.0, 1.0, 1.0), ctx.theme.border, 1.0);
-        }
-        if n.checked {
-            dlDrawLine(&ctx.dl, box.x + 3.0, box.y + 6.5, box.x + 5.5, box.y + 9.5, ctx.theme.text, 1.6);
-            dlDrawLine(&ctx.dl, box.x + 5.5, box.y + 9.5, box.x + 10.5, box.y + 3.5, ctx.theme.text, 1.6);
-        }
+        drawButtonPrimitive(&ctx.dl, &ctx.theme, r, txt, n.style.fontSize, isPrimary, isHot, isActive, isFocused, n.style.disabled, n.style.fg);
+    } else if kind == NODE_CHECKBOX {
         str txt = ntGetText(&ctx.tree, n.textOff, n.textLen);
-        if txt.len > 0 {
-            float ty = r.y + (r.h - fontMetrics(st.fontSize).cellH) * 0.5;
-            dlDrawText(&ctx.dl, box.x + boxSz + 7.0, ty, txt, st.fontSize, st.fg);
-        }
-    } else if n.kind == NODE_SLIDER {
-        float thumbW = 10.0;
-        float thumbH = 20.0;
-        float innerX = r.x + thumbW * 0.5;
-        float innerW = maxFloat(r.w - thumbW, 1.0);
-        float trackH = 4.0;
-        float trackY = r.y + (r.h - trackH) * 0.5 - 2.0;
-        float t = clampFloat((n.value - n.minValue) / maxFloat(n.maxValue - n.minValue, 0.0001), 0.0, 1.0);
-        dlFillRect(&ctx.dl, rectNew(innerX, trackY, innerW, trackH), ctx.theme.wellBg);
-        dlBevelRect(&ctx.dl, rectNew(innerX, trackY, innerW, trackH), ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
-        if t > 0.0 {
-            dlFillRect(&ctx.dl, rectNew(innerX + 1.0, trackY + 1.0, maxFloat(innerW * t - 1.0, 0.0), trackH - 2.0), ctx.theme.accent);
-        }
-        // Restrained Win32 trackbar ticks beneath channel.
-        int ti = 0;
-        while ti <= 4 {
-            float tx = innerX + innerW * ((ti as float) / 4.0);
-            dlFillRect(&ctx.dl, rectNew(tx, trackY + trackH + 3.0, 1.0, 3.0), ctx.theme.bevelDark);
-            ti += 1;
-        }
-        float cx = innerX + innerW * t;
-        float cy = trackY + trackH * 0.5;
-        Rect thumb = rectNew(cx - thumbW * 0.5, cy - thumbH * 0.5, thumbW, thumbH);
-        Rect tin = rectInset(thumb, 1.0, 1.0, 1.0, 1.0);
-        if isActive {
-            dlFillRect(&ctx.dl, tin, ctx.theme.surfaceActive);
-            dlBevelRect(&ctx.dl, tin, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
-            dlStrokeRect(&ctx.dl, thumb, ctx.theme.accentActive, 1.0);
-        } else if isHot || isFocused {
-            dlFillRect(&ctx.dl, tin, ctx.theme.surfaceHover);
-            dlBevelRect(&ctx.dl, tin, ctx.theme.bevelLight, ctx.theme.border, 1.0);
-            dlStrokeRect(&ctx.dl, thumb, ctx.theme.accent, 1.0);
-        } else {
-            dlFillRectGrad(&ctx.dl, tin, ctx.theme.keycapTop, ctx.theme.keycapBot);
-            dlBevelRect(&ctx.dl, tin, ctx.theme.bevelLight, ctx.theme.bevelDark, 1.0);
-            dlStrokeRect(&ctx.dl, thumb, ctx.theme.border, 1.0);
-        }
-    } else if n.kind == NODE_PROGRESS {
-        float t = clampFloat((n.value - n.minValue) / maxFloat(n.maxValue - n.minValue, 0.0001), 0.0, 1.0);
-        dlFillRect(&ctx.dl, r, ctx.theme.wellBg);
-        dlBevelRect(&ctx.dl, r, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
-        Rect inner = rectInset(r, 2.0, 2.0, 2.0, 2.0);
-        if t > 0.0 {
-            dlFillRect(&ctx.dl, rectNew(inner.x, inner.y, inner.w * t, inner.h), ctx.theme.progressFill);
-        }
-    } else if n.kind == NODE_TEXT_INPUT {
-        dlFillRect(&ctx.dl, r, ctx.theme.wellBg);
-        if isFocused {
+        drawCheckboxPrimitive(&ctx.dl, &ctx.theme, r, n.style.padding.left, txt, n.style.fontSize, n.checked, isHot, isFocused, n.style.disabled);
+    } else if kind == NODE_SLIDER {
+        drawSliderPrimitive(&ctx.dl, &ctx.theme, r, n.value, n.minValue, n.maxValue, isHot, isActive, isFocused, n.style.disabled);
+    } else if kind == NODE_PROGRESS {
+        drawProgressPrimitive(&ctx.dl, &ctx.theme, r, n.value, n.minValue, n.maxValue);
+    } else if kind == NODE_TEXT_INPUT {
+        dlFillRect(&ctx.dl, r, if n.style.disabled { ctx.theme.surfaceAlt } else { ctx.theme.wellBg });
+        if isFocused && !n.style.disabled {
             dlStrokeRect(&ctx.dl, r, ctx.theme.accent, 1.0);
-        } else if isHot {
+        } else if isHot && !n.style.disabled {
             dlStrokeRect(&ctx.dl, r, ctx.theme.textMuted, 1.0);
         } else {
             dlBevelRect(&ctx.dl, r, ctx.theme.bevelDark, ctx.theme.bevelLight, 1.0);
             dlStrokeRect(&ctx.dl, rectInset(r, 1.0, 1.0, 1.0, 1.0), ctx.theme.border, 1.0);
         }
-        int idx = uiFindOrCreateInput(ctx, n.key, "");
-        str valTxt = if idx >= 0 { str_from_parts(ctx.inputs[idx].buf, ctx.inputs[idx].len) } else { "" };
+        int idx = uiFindOrCreateInput(ctx, key, "");
+        str valTxt = if idx >= 0 && ctx.inputs[idx].buf != null { str_from_parts(ctx.inputs[idx].buf, ctx.inputs[idx].len) } else { "" };
         str ph = ntGetText(&ctx.tree, n.textOff, n.textLen);
-        FontMetrics fm = fontMetrics(st.fontSize);
-        float tx = r.x + st.padding.left;
+        FontMetrics fm = fontMetrics(n.style.fontSize);
+        float tx = r.x + n.style.padding.left;
         float ty = r.y + (r.h - fm.cellH) * 0.5;
         dlPushClip(&ctx.dl, rectInset(r, 2.0, 2.0, 2.0, 2.0));
-        if valTxt.len > 0 {
-            dlDrawText(&ctx.dl, tx, ty, valTxt, st.fontSize, st.fg);
+        bool hasPreedit = idx >= 0 && ctx.inputs[idx].preeditLen > 0 && ctx.inputs[idx].preeditBuf != null;
+        if valTxt.len > 0 || hasPreedit {
+            int curPos = if idx >= 0 { clampInt(ctx.inputs[idx].cursor, 0, ctx.inputs[idx].len) } else { 0 };
+            if hasPreedit && isFocused {
+                str left = if curPos > 0 { str_from_parts(ctx.inputs[idx].buf, curPos) } else { "" };
+                str pre = str_from_parts(ctx.inputs[idx].preeditBuf, ctx.inputs[idx].preeditLen);
+                str right = if curPos < ctx.inputs[idx].len { str_from_parts(&ctx.inputs[idx].buf[curPos], ctx.inputs[idx].len - curPos) } else { "" };
+                float xCur = tx;
+                if left.len > 0 {
+                    dlDrawText(&ctx.dl, xCur, ty, left, n.style.fontSize, n.style.fg);
+                    xCur = xCur + measureText(left, n.style.fontSize).width;
+                }
+                float preW = measureText(pre, n.style.fontSize).width;
+                dlDrawText(&ctx.dl, xCur, ty, pre, n.style.fontSize, ctx.theme.accent);
+                dlFillRect(&ctx.dl, rectNew(xCur, ty + fm.cellH + 1.0, preW, 1.0), ctx.theme.accent);
+                if right.len > 0 {
+                    dlDrawText(&ctx.dl, xCur + preW, ty, right, n.style.fontSize, n.style.fg);
+                }
+            } else {
+                dlDrawText(&ctx.dl, tx, ty, valTxt, n.style.fontSize, if n.style.disabled { ctx.theme.textMuted } else { n.style.fg });
+            }
         } else if ph.len > 0 {
-            dlDrawText(&ctx.dl, tx, ty, ph, st.fontSize, ctx.theme.textMuted);
+            dlDrawText(&ctx.dl, tx, ty, ph, n.style.fontSize, ctx.theme.textMuted);
         }
-        if isFocused && idx >= 0 {
-            str before = str_from_parts(ctx.inputs[idx].buf, clampInt(ctx.inputs[idx].cursor, 0, ctx.inputs[idx].len));
-            TextMeasure bm = measureText(before, st.fontSize);
-            float cx = tx + bm.width + 1.0;
+        if isFocused && !n.style.disabled && idx >= 0 {
+            str before = if ctx.inputs[idx].len > 0 { str_from_parts(ctx.inputs[idx].buf, clampInt(ctx.inputs[idx].cursor, 0, ctx.inputs[idx].len)) } else { "" };
+            TextMeasure bm = measureText(before, n.style.fontSize);
+            float preOff = if hasPreedit { measureText(str_from_parts(ctx.inputs[idx].preeditBuf, clampInt(ctx.inputs[idx].preeditCursor, 0, ctx.inputs[idx].preeditLen)), n.style.fontSize).width } else { 0.0 };
+            float cx = tx + bm.width + preOff + 1.0;
             dlFillRect(&ctx.dl, rectNew(cx, ty - 1.0, 1.0, fm.cellH + 2.0), ctx.theme.text);
-            ctx.imeRect = rectNew(cx, ty, 2.0, fm.cellH);
-            ctx.imeDirty = true;
+            Rect newIme = rectNew(cx, ty, 2.0, fm.cellH);
+            if ctx.lastImeKey != key || absFloat(ctx.imeRect.x - newIme.x) > 0.5 || absFloat(ctx.imeRect.y - newIme.y) > 0.5 {
+                ctx.imeRect = newIme;
+                ctx.lastImeKey = key;
+                ctx.imeDirty = true;
+            }
         }
         dlPopClip(&ctx.dl);
-    } else if n.kind == NODE_CANVAS && n.canvasFn != null {
+    } else if kind == NODE_CANVAS && n.canvasFn != null {
         dlPushClip(&ctx.dl, r);
         fn(*DisplayList, Rect, *u8) => void cf = n.canvasFn;
         cf(&ctx.dl, r, n.canvasData);
@@ -712,12 +867,12 @@ fn emitNode(*UiContext ctx, int id) => void {
     }
 
     bool pushedClip = false;
-    if st.clip && n.kind != NODE_TEXT_INPUT && n.kind != NODE_CANVAS {
+    if n.style.clip && kind != NODE_TEXT_INPUT && kind != NODE_CANVAS {
         dlPushClip(&ctx.dl, r);
         pushedClip = true;
     }
 
-    int child = n.firstChild;
+    int child = ctx.tree.nodes[id].firstChild;
     while child != NODE_NONE {
         emitNode(ctx, child);
         child = ctx.tree.nodes[child].nextSibling;
@@ -727,18 +882,19 @@ fn emitNode(*UiContext ctx, int id) => void {
         dlPopClip(&ctx.dl);
     }
 
-    // Classic flat Windows scrollbar track + rectangular thumb for ScrollView.
-    if n.kind == NODE_SCROLL_VIEW && n.contentH > r.h && r.h > 8.0 {
-        float barW = 14.0;
+    if kind == NODE_SCROLL_VIEW && ctx.tree.nodes[id].contentH > r.h && r.h > 8.0 {
+        float barW = UI_SCROLLBAR_W;
         float bx = r.x + r.w - barW - 1.0;
         float by = r.y + 1.0;
         float bh = r.h - 2.0;
         dlFillRect(&ctx.dl, rectNew(bx, by, barW, bh), ctx.theme.bg);
         dlFillRect(&ctx.dl, rectNew(bx, by, 1.0, bh), ctx.theme.border);
-        float ratio = clampFloat(bh / n.contentH, 0.14, 1.0);
+        float cH = ctx.tree.nodes[id].contentH;
+        float ratio = clampFloat(bh / cH, 0.14, 1.0);
         float thumbH = maxFloat(bh * ratio, 18.0);
-        float maxScroll = maxFloat(n.contentH - r.h, 1.0);
-        float t = clampFloat(n.scrollY / maxScroll, 0.0, 1.0);
+        float innerH = maxFloat(r.h - ctx.tree.nodes[id].style.padding.top - ctx.tree.nodes[id].style.padding.bottom, 1.0);
+        float maxScroll = maxFloat(cH - innerH, 1.0);
+        float t = clampFloat(ctx.tree.nodes[id].scrollY / maxScroll, 0.0, 1.0);
         float thumbY = by + (bh - thumbH) * t;
         Rect tb = rectNew(bx + 2.0, thumbY, barW - 3.0, thumbH);
         dlFillRectGrad(&ctx.dl, tb, ctx.theme.keycapTop, ctx.theme.keycapBot);
@@ -767,14 +923,13 @@ pub fn uiRenderToDisplayList(*UiContext ctx) => void {
 
 fn hitTestNode(*NodeTree t, int id, float px, float py, Rect clip, bool wantInteractive) => int {
     if id < 0 || id >= t.len { return NODE_NONE; }
-    UiNode n = t.nodes[id];
+    *UiNode n = &t.nodes[id];
     if !n.style.visible || n.style.disabled { return NODE_NONE; }
     Rect eff = if n.style.clip { rectIntersect(clip, n.bounds) } else { clip };
     if n.style.clip && !rectContains(eff, px, py) {
         return NODE_NONE;
     }
 
-    // Search children in reverse draw order (collect small sibling stack).
     int best = NODE_NONE;
     int child = n.firstChild;
     while child != NODE_NONE {
@@ -814,66 +969,70 @@ fn findNodeByKey(*NodeTree t, int key) => int {
     return NODE_NONE;
 }
 
+// Allocation-free focus cycling.
 fn cycleFocus(*UiContext ctx, bool reverse) => void {
-    int count = 0;
+    int firstKey = 0;
+    int lastKey = 0;
+    int prevKey = 0;
+    int nextKey = 0;
+    bool seenCur = false;
     int i = 0;
     while i < ctx.tree.len {
-        UiNode n = ctx.tree.nodes[i];
+        *UiNode n = &ctx.tree.nodes[i];
         if n.style.visible && !n.style.disabled && n.style.focusable && n.key != 0 {
-            count += 1;
+            if firstKey == 0 { firstKey = n.key; }
+            if n.key == ctx.focusedKey {
+                seenCur = true;
+            } else if !seenCur {
+                prevKey = n.key;
+            } else if nextKey == 0 {
+                nextKey = n.key;
+            }
+            lastKey = n.key;
         }
         i += 1;
     }
-    if count == 0 { return; }
-    *int keys = allocArray<int>(count);
-    int w = 0;
-    int curIdx = -1;
-    i = 0;
-    while i < ctx.tree.len {
-        UiNode n = ctx.tree.nodes[i];
-        if n.style.visible && !n.style.disabled && n.style.focusable && n.key != 0 {
-            keys[w] = n.key;
-            if n.key == ctx.focusedKey { curIdx = w; }
-            w += 1;
-        }
-        i += 1;
-    }
-    int nextIdx = 0;
-    if curIdx < 0 {
-        nextIdx = if reverse { count - 1 } else { 0 };
+    if firstKey == 0 { return; }
+    int chosen = firstKey;
+    if !seenCur {
+        chosen = if reverse { lastKey } else { firstKey };
     } else if reverse {
-        nextIdx = (curIdx + count - 1) % count;
+        chosen = if prevKey != 0 { prevKey } else { lastKey };
     } else {
-        nextIdx = (curIdx + 1) % count;
+        chosen = if nextKey != 0 { nextKey } else { firstKey };
     }
-    ctx.focusedKey = keys[nextIdx];
-    free(keys as *u8);
-    ctx.dirty = true;
+    if chosen != ctx.focusedKey {
+        ctx.focusedKey = chosen;
+        ctx.dirty = true;
+    }
 }
 
 fn updateSliderFromX(*UiContext ctx, int nodeId, float px) => void {
     if nodeId < 0 || nodeId >= ctx.tree.len { return; }
-    UiNode n = ctx.tree.nodes[nodeId];
-    float thumbR = 8.0;
-    float innerX = n.bounds.x + thumbR;
-    float innerW = maxFloat(n.bounds.w - thumbR * 2.0, 1.0);
+    *UiNode n = &ctx.tree.nodes[nodeId];
+    float halfThumb = UI_SLIDER_THUMB_W * 0.5;
+    float innerX = n.bounds.x + halfThumb;
+    float innerW = maxFloat(n.bounds.w - UI_SLIDER_THUMB_W, 1.0);
     float t = clampFloat((px - innerX) / innerW, 0.0, 1.0);
     float nv = n.minValue + (n.maxValue - n.minValue) * t;
-    ctx.tree.nodes[nodeId].value = nv;
+    n.value = nv;
     uiPushAction(ctx, UiAction { kind: ACTION_SLIDE, key: n.key, boolVal: false, floatVal: nv });
 }
 
 fn inputInsertCodepoint(*UiContext ctx, int idx, int cp) => void {
-    if cp < 32 || cp == 127 { return; }
-    *u8 tmp = alloc(8);
-    int nbytes = uiEncodeUtf8(cp, tmp);
-    if nbytes <= 0 { free(tmp); return; }
+    if cp < 32 || cp == 127 || (cp >= 0xD800 && cp <= 0xDFFF) { return; }
+    if ctx.utf8Scratch == null {
+        ctx.utf8Scratch = alloc(8);
+        if ctx.utf8Scratch == null { return; }
+    }
+    int nbytes = uiEncodeUtf8(cp, ctx.utf8Scratch);
+    if nbytes <= 0 { return; }
     int need = ctx.inputs[idx].len + nbytes + 1;
     if need > ctx.inputs[idx].cap {
         int ncap = ctx.inputs[idx].cap * 2;
         if ncap < need { ncap = need + 32; }
         *u8 next = realloc_bytes(ctx.inputs[idx].buf, ncap);
-        if next == null { free(tmp); return; }
+        if next == null { return; }
         ctx.inputs[idx].buf = next;
         ctx.inputs[idx].cap = ncap;
     }
@@ -885,13 +1044,13 @@ fn inputInsertCodepoint(*UiContext ctx, int idx, int cp) => void {
     }
     int k = 0;
     while k < nbytes {
-        ctx.inputs[idx].buf[cur + k] = tmp[k];
+        ctx.inputs[idx].buf[cur + k] = ctx.utf8Scratch[k];
         k += 1;
     }
-    free(tmp);
     ctx.inputs[idx].len += nbytes;
     ctx.inputs[idx].cursor = cur + nbytes;
     ctx.inputs[idx].buf[ctx.inputs[idx].len] = 0;
+    ctx.inputs[idx].preeditLen = 0;
     uiPushAction(ctx, UiAction { kind: ACTION_TEXT_CHANGE, key: ctx.inputs[idx].key, boolVal: false, floatVal: 0.0 });
 }
 
@@ -899,7 +1058,6 @@ fn inputBackspace(*UiContext ctx, int idx) => void {
     int cur = ctx.inputs[idx].cursor;
     if cur <= 0 || ctx.inputs[idx].len <= 0 { return; }
     int start = cur - 1;
-    // Walk back across UTF-8 continuation bytes (10xxxxxx).
     while start > 0 && ((ctx.inputs[idx].buf[start] as int) & 0xC0) == 0x80 {
         start -= 1;
     }
@@ -949,7 +1107,7 @@ pub fn uiDispatchEvent(*UiContext ctx, UiEvent ev) => void {
         ctx.pointerY = py;
         if ctx.activeKey != 0 {
             int aid = findNodeByKey(&ctx.tree, ctx.activeKey);
-            if aid >= 0 && ctx.tree.nodes[aid].kind == NODE_SLIDER {
+            if aid >= 0 && !ctx.tree.nodes[aid].style.disabled && ctx.tree.nodes[aid].kind == NODE_SLIDER {
                 updateSliderFromX(ctx, aid, px);
             }
         } else if ctx.tree.len > 0 {
@@ -975,9 +1133,13 @@ pub fn uiDispatchEvent(*UiContext ctx, UiEvent ev) => void {
             ctx.pointerDown = true;
             int hid = hitTestNode(&ctx.tree, 0, px, py, fullClip, true);
             if hid >= 0 {
-                UiNode hn = ctx.tree.nodes[hid];
+                *UiNode hn = &ctx.tree.nodes[hid];
                 ctx.activeKey = hn.key;
-                ctx.focusedKey = if hn.style.focusable { hn.key } else { 0 };
+                int nextFocus = if hn.style.focusable { hn.key } else { 0 };
+                if nextFocus != ctx.focusedKey {
+                    ctx.focusedKey = nextFocus;
+                    ctx.lastImeKey = 0;
+                }
                 ctx.dirty = true;
                 if hn.kind == NODE_SLIDER {
                     updateSliderFromX(ctx, hid, px);
@@ -986,6 +1148,7 @@ pub fn uiDispatchEvent(*UiContext ctx, UiEvent ev) => void {
                 ctx.activeKey = 0;
                 if ctx.focusedKey != 0 {
                     ctx.focusedKey = 0;
+                    ctx.lastImeKey = 0;
                     ctx.dirty = true;
                 }
             }
@@ -1002,13 +1165,13 @@ pub fn uiDispatchEvent(*UiContext ctx, UiEvent ev) => void {
                 int hid = hitTestNode(&ctx.tree, 0, px, py, fullClip, true);
                 int releasedKey = if hid >= 0 { ctx.tree.nodes[hid].key } else { 0 };
                 int aid = findNodeByKey(&ctx.tree, ctx.activeKey);
-                if aid >= 0 && releasedKey == ctx.activeKey {
-                    UiNode an = ctx.tree.nodes[aid];
+                if aid >= 0 && !ctx.tree.nodes[aid].style.disabled && releasedKey == ctx.activeKey {
+                    *UiNode an = &ctx.tree.nodes[aid];
                     if an.kind == NODE_BUTTON {
                         uiPushAction(ctx, UiAction { kind: ACTION_CLICK, key: an.key, boolVal: false, floatVal: 0.0 });
                     } else if an.kind == NODE_CHECKBOX {
                         bool nv = !an.checked;
-                        ctx.tree.nodes[aid].checked = nv;
+                        an.checked = nv;
                         uiPushAction(ctx, UiAction { kind: ACTION_TOGGLE, key: an.key, boolVal: nv, floatVal: 0.0 });
                     }
                 }
@@ -1020,14 +1183,15 @@ pub fn uiDispatchEvent(*UiContext ctx, UiEvent ev) => void {
         if ctx.tree.len > 0 {
             int sid = hitTestNode(&ctx.tree, 0, ev.x, ev.y, fullClip, false);
             if sid >= 0 {
-                UiNode sn = ctx.tree.nodes[sid];
+                *UiNode sn = &ctx.tree.nodes[sid];
                 int sidx = uiFindOrCreateScroll(ctx, sn.key);
                 if sidx >= 0 {
-                    float maxScroll = maxFloat(sn.contentH - sn.bounds.h, 0.0);
+                    float innerH = maxFloat(sn.bounds.h - sn.style.padding.top - sn.style.padding.bottom, 0.0);
+                    float maxScroll = maxFloat(sn.contentH - innerH, 0.0);
                     float ny = clampFloat(ctx.scrolls[sidx].scrollY - ev.dy * 36.0, 0.0, maxScroll);
                     if absFloat(ny - ctx.scrolls[sidx].scrollY) > 0.01 {
                         ctx.scrolls[sidx].scrollY = ny;
-                        ctx.tree.nodes[sid].scrollY = ny;
+                        sn.scrollY = ny;
                         ctx.dirty = true;
                     }
                 }
@@ -1040,23 +1204,23 @@ pub fn uiDispatchEvent(*UiContext ctx, UiEvent ev) => void {
             cycleFocus(ctx, (mods & MOD_SHIFT) != 0);
         } else if ctx.focusedKey != 0 {
             int fid = findNodeByKey(&ctx.tree, ctx.focusedKey);
-            if fid >= 0 {
-                UiNode fnNode = ctx.tree.nodes[fid];
+            if fid >= 0 && !ctx.tree.nodes[fid].style.disabled {
+                *UiNode fnNode = &ctx.tree.nodes[fid];
                 if fnNode.kind == NODE_BUTTON && (key == KEY_ENTER || key == KEY_SPACE) {
                     uiPushAction(ctx, UiAction { kind: ACTION_CLICK, key: fnNode.key, boolVal: false, floatVal: 0.0 });
                 } else if fnNode.kind == NODE_CHECKBOX && (key == KEY_ENTER || key == KEY_SPACE) {
                     bool nv = !fnNode.checked;
-                    ctx.tree.nodes[fid].checked = nv;
+                    fnNode.checked = nv;
                     uiPushAction(ctx, UiAction { kind: ACTION_TOGGLE, key: fnNode.key, boolVal: nv, floatVal: 0.0 });
                 } else if fnNode.kind == NODE_SLIDER {
                     float step = maxFloat((fnNode.maxValue - fnNode.minValue) * 0.05, 0.01);
                     if key == KEY_LEFT {
                         float nv = clampFloat(fnNode.value - step, fnNode.minValue, fnNode.maxValue);
-                        ctx.tree.nodes[fid].value = nv;
+                        fnNode.value = nv;
                         uiPushAction(ctx, UiAction { kind: ACTION_SLIDE, key: fnNode.key, boolVal: false, floatVal: nv });
                     } else if key == KEY_RIGHT {
                         float nv = clampFloat(fnNode.value + step, fnNode.minValue, fnNode.maxValue);
-                        ctx.tree.nodes[fid].value = nv;
+                        fnNode.value = nv;
                         uiPushAction(ctx, UiAction { kind: ACTION_SLIDE, key: fnNode.key, boolVal: false, floatVal: nv });
                     }
                 } else if fnNode.kind == NODE_TEXT_INPUT {
@@ -1098,7 +1262,7 @@ pub fn uiDispatchEvent(*UiContext ctx, UiEvent ev) => void {
     } else if ev.kind == EV_TEXT_INPUT {
         if ctx.focusedKey != 0 {
             int fid = findNodeByKey(&ctx.tree, ctx.focusedKey);
-            if fid >= 0 && ctx.tree.nodes[fid].kind == NODE_TEXT_INPUT {
+            if fid >= 0 && !ctx.tree.nodes[fid].style.disabled && ctx.tree.nodes[fid].kind == NODE_TEXT_INPUT {
                 int idx = uiFindOrCreateInput(ctx, ctx.tree.nodes[fid].key, "");
                 if idx >= 0 {
                     inputInsertCodepoint(ctx, idx, ev.a);
@@ -1108,17 +1272,20 @@ pub fn uiDispatchEvent(*UiContext ctx, UiEvent ev) => void {
     } else if ev.kind == EV_IME_PREEDIT {
         if ctx.focusedKey != 0 {
             int fid = findNodeByKey(&ctx.tree, ctx.focusedKey);
-            if fid >= 0 && ctx.tree.nodes[fid].kind == NODE_TEXT_INPUT {
+            if fid >= 0 && !ctx.tree.nodes[fid].style.disabled && ctx.tree.nodes[fid].kind == NODE_TEXT_INPUT {
                 int idx = uiFindOrCreateInput(ctx, ctx.tree.nodes[fid].key, "");
                 if idx >= 0 {
-                    ctx.inputs[idx].preedit = ev.text;
-                    ctx.inputs[idx].preeditCursor = ev.a;
+                    uiSetInputPreedit(ctx, idx, ev.text, ev.a);
                     ctx.dirty = true;
                 }
             }
         }
     } else if ev.kind == EV_FOCUS_CHANGED {
         ctx.windowFocused = ev.a != 0;
+        if !ctx.windowFocused {
+            ctx.activeKey = 0;
+            ctx.pointerDown = false;
+        }
         ctx.dirty = true;
     } else if ev.kind == EV_CLOSE_REQUESTED {
         ctx.shouldClose = true;

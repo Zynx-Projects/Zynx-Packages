@@ -13,6 +13,7 @@ fn freeMat(*zx_matrix::Matrix m) => void {
     }
 }
 
+@bind("zx_matrix")
 fn testComplex() => bool {
     float eps = 1e-9;
     zx_matrix::Complex c1 = zx_matrix::complexNew(3.0, 4.0);
@@ -47,6 +48,13 @@ fn testComplex() => bool {
         printf("FAIL complexAbs\n");
         return false;
     }
+    // Extreme-scale complex abs & Smith division (no overflow at 1e200).
+    zx_matrix::Complex bigA = zx_matrix::complexNew(3e200, 4e200);
+    zx_matrix::Complex bigB = zx_matrix::complexNew(1e200, 2e200);
+    float bigAbs = zx_matrix::complexAbs(bigA);
+    if !approxScalar(bigAbs / 1e200, 5.0, 1e-9) { printf("FAIL complexAbs 1e200\n"); return false; }
+    zx_matrix::Complex bigQ = zx_matrix::complexDiv(bigA, bigB);
+    if !approxScalar(bigQ.re, 2.2, 1e-9) || !approxScalar(bigQ.im, -0.4, 1e-9) { printf("FAIL complexDiv Smith 1e200\n"); return false; }
     return true;
 }
 
@@ -144,6 +152,11 @@ fn testBasicMatrixOps() => bool {
         printf("FAIL transposeFrom\n");
         return false;
     }
+    // Aliasing checks on mulInto & transposeFrom.
+    if c.mulInto(&c, &b) || m.transposeFrom(&m) {
+        printf("FAIL mulInto/transposeFrom aliasing allowed\n");
+        return false;
+    }
     return true;
 }
 
@@ -197,6 +210,25 @@ fn testFactoriesAndShape() => bool {
         Ok(m) => { delete m; printf("FAIL unclosed bracket accepted\n"); return false; },
         Err(e) => {},
     }
+    // Reject empty interior row.
+    match zx_matrix::tryFromRows("[1 2; ; 3 4]") {
+        Ok(m) => { delete m; printf("FAIL empty interior row accepted\n"); return false; },
+        Err(e) => {},
+    }
+    // Clinger fast-path & edge cases: 0e99999 -> 0.0 (not NaN), subnormal 1e-310 > 0.0.
+    *zx_matrix::Matrix edgeLit = zx_matrix::fromRows("[0e99999, 1e-310, 5e-324]");
+    defer freeMat(edgeLit);
+    if edgeLit.get(0, 0) != 0.0 || !(edgeLit.get(0, 1) > 0.0) || !(edgeLit.get(0, 2) > 0.0) {
+        printf("FAIL mxParseFloat 0e99999/subnormal\n");
+        return false;
+    }
+    // Overflow-safe linspace & non-overshooting arange.
+    *zx_matrix::Matrix lsWide = linspace(-1e308, 1e308, count: 3);
+    defer freeMat(lsWide);
+    if !approxScalar(lsWide.get(0, 1), 0.0, 1e-9) { printf("FAIL linspace wide\n"); return false; }
+    *zx_matrix::Matrix arTight = zx_matrix::arange(0.0, 1.0, 1.0 - 1e-9);
+    defer freeMat(arTight);
+    if arTight.cols() != 1 { printf("FAIL arange overshoot\n"); return false; }
 
     *zx_matrix::Matrix dMat = zx_matrix::diag(ar);
     *zx_matrix::Matrix dVec = zx_matrix::diag(dMat);
@@ -307,6 +339,33 @@ fn testElemBroadcastReduceNorms() => bool {
     }
     if !approxScalar(a.norm1(), 20.0, eps) || !approxScalar(a.normInf(), 25.0, eps) {
         printf("FAIL norm1/normInf\n");
+        return false;
+    }
+    if !(zx_matrix::norm(a) > 0.0) {
+        printf("FAIL package norm wrapper\n");
+        return false;
+    }
+    // elemPowIntInPlace(INT64_MIN) should yield 0.0 for |x| > 1 and 1.0 for 1.0 (not 1.0 for all).
+    *zx_matrix::Matrix pTest = zx_matrix::fromRows("[1.0, 2.0]");
+    defer freeMat(pTest);
+    int minI64 = 1 << 63;
+    if !pTest.elemPowIntInPlace(minI64) || !approxScalar(pTest.get(0, 0), 1.0, eps) || pTest.get(0, 1) != 0.0 {
+        printf("FAIL elemPowIntInPlace MIN_I64\n");
+        return false;
+    }
+    // Extreme Frobenius norm scaling (no overflow at 1e200).
+    *zx_matrix::Matrix bigF = zx_matrix::fromRows("[3e200, 4e200]");
+    defer freeMat(bigF);
+    if !approxScalar(bigF.frobeniusNorm() / 1e200, 5.0, 1e-9) {
+        printf("FAIL frobeniusNorm 1e200\n");
+        return false;
+    }
+    // NaN propagation in max/min/norm1/normInf.
+    *zx_matrix::Matrix nanM = zx_matrix::fromRows("[1.0, 2.0]");
+    defer freeMat(nanM);
+    nanM.set(0, 1, 0.0 / 0.0);
+    if nanM.maxVal() == nanM.maxVal() || nanM.minVal() == nanM.minVal() || nanM.norm1() == nanM.norm1() || nanM.normInf() == nanM.normInf() {
+        printf("FAIL NaN propagation\n");
         return false;
     }
 
@@ -466,6 +525,41 @@ fn testLinearAlgebraAndDecomps() => bool {
     }
     if zero.det() != 0.0 || zero.inverseInto(sqOut) || zero.solveInto(sqRhs, sqOut) || zero.cholInto(sqOut) {
         printf("FAIL zero handling\n");
+        return false;
+    }
+
+    // Row-scaled tolerance: diag(1e13, 1) must be invertible with det == 1e13.
+    *zx_matrix::Matrix scaled = zx_matrix::fromRows("[1e13, 0; 0, 1]");
+    *zx_matrix::Matrix scaledInv = zx_matrix::zeros(2, 2);
+    defer freeMat(scaled);
+    defer freeMat(scaledInv);
+    if !scaled.inverseInto(scaledInv) || !approxScalar(scaledInv.get(1, 1), 1.0, eps) {
+        printf("FAIL row-scaled diag(1e13, 1)\n");
+        return false;
+    }
+
+    // logAbsDet / detSign without overflow on 200 * I_200 (200^200 overflows f64!).
+    *zx_matrix::Matrix hugeI = zx_matrix::eye(200);
+    defer freeMat(hugeI);
+    hugeI.scale(200.0);
+    if hugeI.detSign() != 1 || !(hugeI.logAbsDet() > 1050.0 && hugeI.logAbsDet() < 1070.0) {
+        printf("FAIL logAbsDet/detSign 200*I_200\n");
+        return false;
+    }
+
+    // Thin QR (4x3 -> Q 4x3, R 3x3) and luSolveInto reuse.
+    *zx_matrix::Matrix qThin = zx_matrix::zeros(4, 3);
+    *zx_matrix::Matrix rThin = zx_matrix::zeros(3, 3);
+    *zx_matrix::Matrix qrThin = zx_matrix::zeros(4, 3);
+    defer freeMat(qThin); defer freeMat(rThin); defer freeMat(qrThin);
+    if !m.qrThinInto(qThin, rThin) || !zx_matrix::matMulInto(qThin, rThin, qrThin) || !qrThin.approxEqual(m, eps) {
+        printf("FAIL qrThinInto\n");
+        return false;
+    }
+    *zx_matrix::Matrix xLu = zx_matrix::zeros(3, 2);
+    defer freeMat(xLu);
+    if !zx_matrix::luSolveInto(l, u, p, rhs, xLu) || !xLu.approxEqual(xExp, eps) {
+        printf("FAIL luSolveInto\n");
         return false;
     }
     return true;

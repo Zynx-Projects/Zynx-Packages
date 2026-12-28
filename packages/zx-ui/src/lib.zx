@@ -1,4 +1,4 @@
-//! Official Zynx Cross-Platform General-Purpose UI Library (`zx-ui` 0.1.0).
+//! Official Zynx Cross-Platform General-Purpose UI Library (`zx-ui` 0.1.1).
 //!
 //! Pure-Zynx multi-module package with `src/lib.zx` as the default entry point.
 //! Provides BOTH:
@@ -55,19 +55,24 @@ pub class UiApp {
         this.ownsWindow = true;
         if headless {
             *PlatformWindow hw = allocZeroed<PlatformWindow>(1);
-            *hw = platformWindowHeadless(cfg.width, cfg.height, 1.0);
+            if hw != null {
+                *hw = platformWindowHeadless(cfg.width, cfg.height, 1.0);
+            }
             this.window = hw;
         } else {
             match openNativeWindow(cfg) {
                 Ok(w) => { this.window = w; },
                 Err(e) => {
                     *PlatformWindow hw = allocZeroed<PlatformWindow>(1);
-                    *hw = platformWindowHeadless(cfg.width, cfg.height, 1.0);
+                    if hw != null {
+                        *hw = platformWindowHeadless(cfg.width, cfg.height, 1.0);
+                    }
                     this.window = hw;
                 },
             }
         }
-        float sc = if this.window != null { this.window.scale } else { 1.0 };
+        float rawSc = if this.window != null { this.window.scale } else { 1.0 };
+        float sc = if rawSc <= 0.1 { 1.0 } else { rawSc };
         int pw = ((cfg.width as float) * sc) as int;
         int ph = ((cfg.height as float) * sc) as int;
         this.surface = surfaceNew(if pw < 1 { 1 } else { pw }, if ph < 1 { 1 } else { ph });
@@ -78,14 +83,15 @@ pub class UiApp {
     }
 
     ~UiApp() {
-        uiContextFree(&this.ui);
-        imContextFree(&this.im);
-        surfaceFree(&this.surface);
+        // Close window BEFORE freeing surface pixels so WM_DESTROY/WM_PAINT cannot observe freed memory.
         if this.ownsWindow && this.window != null {
             platformWindowClose(this.window);
             free(this.window as *u8);
             this.window = null;
         }
+        uiContextFree(&this.ui);
+        imContextFree(&this.im);
+        surfaceFree(&this.surface);
     }
 
     /// Returns `true` while the host window has not closed or requested exit.
@@ -97,6 +103,8 @@ pub class UiApp {
     pub fn syncSurface() => void {
         if this.window == null { return; }
         float sc = if this.window.scale <= 0.1 { 1.0 } else { this.window.scale };
+        this.ui.scale = sc;
+        this.im.scale = sc;
         int pw = ((this.ui.width) * sc) as int;
         int ph = ((this.ui.height) * sc) as int;
         if pw < 1 { pw = 1; }
@@ -104,6 +112,7 @@ pub class UiApp {
         if pw != this.surface.width || ph != this.surface.height {
             surfaceResize(&this.surface, pw, ph);
             this.ui.dirty = true;
+            this.im.dirty = true;
         }
     }
 

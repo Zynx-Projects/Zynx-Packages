@@ -1,32 +1,44 @@
 import "std/console";
 import "std/mem";
 import "std/net";
+import "std/os";
 import "std/result";
 import "std/thread";
 import "zx-dns" as zx_dns;
 
 struct MockDnsArg {
     *UdpSocket sock;
-    int port;
+    bool truncate;
     u8 a;
     u8 b;
     u8 c;
     u8 d;
 }
 
-fn writeMockAResp(*u8 req, int reqLen, *u8 out, u8 a, u8 b, u8 c, u8 d) => int {
-    // Copy header + question, flip QR=1 RA=1, ANCOUNT=1, append compressed A record.
+struct MockTcpDnsArg {
+    *TcpListener listener;
+    u8 a;
+    u8 b;
+    u8 c;
+    u8 d;
+}
+
+fn writeMockAResp(*u8 req, int reqLen, *u8 out, bool truncate, u8 a, u8 b, u8 c, u8 d) => int {
     copy_bytes(out, req, reqLen);
-    out[2] = 0x81;
+    out[2] = if truncate { 0x83 } else { 0x81 };
     out[3] = 0x80;
+    if truncate {
+        out[6] = 0x00; out[7] = 0x00;
+        return reqLen;
+    }
     out[6] = 0x00;
     out[7] = 0x01;
     int pos = reqLen;
-    out[pos] = 0xC0; out[pos + 1] = 0x0C; pos += 2; // Pointer to QNAME at offset 12
-    out[pos] = 0x00; out[pos + 1] = 0x01; pos += 2; // TYPE A
-    out[pos] = 0x00; out[pos + 1] = 0x01; pos += 2; // CLASS IN
-    out[pos] = 0x00; out[pos + 1] = 0x00; out[pos + 2] = 0x00; out[pos + 3] = 0x3C; pos += 4; // TTL 60
-    out[pos] = 0x00; out[pos + 1] = 0x04; pos += 2; // RDLENGTH 4
+    out[pos] = 0xC0; out[pos + 1] = 0x0C; pos += 2;
+    out[pos] = 0x00; out[pos + 1] = 0x01; pos += 2;
+    out[pos] = 0x00; out[pos + 1] = 0x01; pos += 2;
+    out[pos] = 0x00; out[pos + 1] = 0x00; out[pos + 2] = 0x00; out[pos + 3] = 0x3C; pos += 4;
+    out[pos] = 0x00; out[pos + 1] = 0x04; pos += 2;
     out[pos] = a; out[pos + 1] = b; out[pos + 2] = c; out[pos + 3] = d; pos += 4;
     return pos;
 }
@@ -44,57 +56,91 @@ fn mockDnsServer(*u8 raw) => void {
     int srcPort = 0;
     int n = arg.sock.recvFrom(buf, 512, &src, &srcPort);
     if n >= 12 {
-        int rn = writeMockAResp(buf, n, resp, arg.a, arg.b, arg.c, arg.d);
+        int rn = writeMockAResp(buf, n, resp, arg.truncate, arg.a, arg.b, arg.c, arg.d);
         arg.sock.sendTo(str_from_parts(resp, rn), src.a, src.b, src.c, src.d, srcPort);
     }
     free(buf);
     free(resp);
 }
 
+fn mockTcpDnsServer(*u8 raw) => void {
+    *MockTcpDnsArg arg = raw as *MockTcpDnsArg;
+    int cfd = arg.listener.acceptFd();
+    if cfd < 0 { return; }
+    TcpStream conn = TcpStream(cfd);
+    conn.setRecvTimeout(3000);
+    *u8 hdr = allocZeroed<u8>(2);
+    *u8 req = allocZeroed<u8>(512);
+    *u8 resp = allocZeroed<u8>(514);
+    if hdr == null || req == null || resp == null {
+        if hdr != null { free(hdr); }
+        if req != null { free(req); }
+        if resp != null { free(resp); }
+        return;
+    }
+    if conn.recv(hdr, 2) == 2 {
+        int qlen = ((hdr[0] as int) << 8) | (hdr[1] as int);
+        int got = 0;
+        while got < qlen && got < 512 {
+            int r = conn.recv(&req[got], qlen - got);
+            if r <= 0 { break; }
+            got += r;
+        }
+        if got == qlen {
+            int rn = writeMockAResp(req, qlen, &resp[2], false, arg.a, arg.b, arg.c, arg.d);
+            resp[0] = ((rn >> 8) & 0xFF) as u8;
+            resp[1] = (rn & 0xFF) as u8;
+            conn.send(str_from_parts(resp, rn + 2));
+        }
+    }
+    free(hdr); free(req); free(resp);
+}
+
 fn testNameValidationAndEncode() => bool {
     if !isValidDnsName("example.com") { return false; }
     if !isValidDnsName("sub-1.example.com.") { return false; }
-    if isValidDnsName("") || isValidDnsName("bad..name") || isValidDnsName("-bad.com") || isValidDnsName("bad host.com") {
+    if isValidDnsName("") || isValidDnsName("bad..name") || isValidDnsName("-bad.com")
+    || isValidDnsName("bad host.com") || isValidDnsName("under_score.com")
+    || isValidDnsName("999.999.999.999") || isValidDnsName("12345") {
         return false;
     }
     *u8 q = allocZeroed<u8>(512);
     defer free(q);
     int qlen = match encodeDnsQuery("a.io", 0x1234, DNS_TYPE_A, q, 512) {
         Ok(n) => n,
-        Err(e) => { return false; },
+        Err(_) => { return false; },
     };
     if qlen != 22 { return false; }
     if q[0] != 0x12 || q[1] != 0x34 || q[12] != 1 || q[13] != 97 || q[14] != 2 || q[15] != 105 || q[16] != 111 || q[17] != 0 {
         return false;
     }
+    // Buffer too small
+    match encodeDnsQuery("example.com", 1, DNS_TYPE_A, q, 10) { Ok(_) => { return false; }, Err(_) => {}, }
     return true;
 }
 
-fn testDecodeCnameAndErrors() => bool {
-    // 1. Query + CNAME ("alias.test" -> "real.test") + A ("real.test" -> 93.184.216.34)
+fn testDecodeCnameAndSecurity() => bool {
+    // 1. Valid CNAME chain -> A
     *u8 q = allocZeroed<u8>(512);
+    *u8 pkt = allocZeroed<u8>(512);
     defer free(q);
+    defer free(pkt);
     int qlen = match encodeDnsQuery("alias.test", 0x2222, DNS_TYPE_A, q, 512) {
         Ok(n) => n,
-        Err(e) => { return false; },
+        Err(_) => { return false; },
     };
-    *u8 pkt = allocZeroed<u8>(512);
-    defer free(pkt);
     copy_bytes(pkt, q, qlen);
-    pkt[2] = 0x81; pkt[3] = 0x80;
-    pkt[6] = 0x00; pkt[7] = 0x02;
+    pkt[2] = 0x81; pkt[3] = 0x80; pkt[6] = 0x00; pkt[7] = 0x02;
     int p = qlen;
-    // Answer 1: pointer 0xC00C -> CNAME "real.test"
     int cnameOff = p + 12;
     pkt[p] = 0xC0; pkt[p + 1] = 0x0C; p += 2;
-    pkt[p] = 0x00; pkt[p + 1] = 0x05; p += 2; // CNAME
-    pkt[p] = 0x00; pkt[p + 1] = 0x01; p += 2; // IN
+    pkt[p] = 0x00; pkt[p + 1] = 0x05; p += 2;
+    pkt[p] = 0x00; pkt[p + 1] = 0x01; p += 2;
     pkt[p] = 0; pkt[p + 1] = 0; pkt[p + 2] = 0; pkt[p + 3] = 30; p += 4;
-    pkt[p] = 0x00; pkt[p + 1] = 11; p += 2;   // "\x04real\x04test\x00" = 11 bytes
+    pkt[p] = 0x00; pkt[p + 1] = 11; p += 2;
     pkt[p] = 4; pkt[p + 1] = 114; pkt[p + 2] = 101; pkt[p + 3] = 97; pkt[p + 4] = 108; p += 5;
     pkt[p] = 4; pkt[p + 1] = 116; pkt[p + 2] = 101; pkt[p + 3] = 115; pkt[p + 4] = 116; p += 5;
     pkt[p] = 0; p += 1;
-    // Answer 2: pointer to cnameOff -> A 93.184.216.34
     pkt[p] = 0xC0; pkt[p + 1] = cnameOff as u8; p += 2;
     pkt[p] = 0x00; pkt[p + 1] = 0x01; p += 2;
     pkt[p] = 0x00; pkt[p + 1] = 0x01; p += 2;
@@ -104,86 +150,148 @@ fn testDecodeCnameAndErrors() => bool {
 
     Ipv4Addr ip = match decodeDnsARecord(pkt, p, 0x2222, "ALIAS.TEST") {
         Ok(v) => v,
-        Err(e) => { return false; },
+        Err(_) => { return false; },
     };
-    if (ip.a as int) != 93 || (ip.b as int) != 184 || (ip.c as int) != 216 || (ip.d as int) != 34 {
-        return false;
-    }
+    if (ip.a as int) != 93 || (ip.b as int) != 184 || (ip.c as int) != 216 || (ip.d as int) != 34 { return false; }
 
-    // 2. TC=1 -> Truncated
+    // 2. Question name mismatch (RFC 5452) must be rejected
+    match decodeDnsARecord(pkt, p, 0x2222, "other.test") { Ok(_) => { return false; }, Err(_) => {}, }
+    // 3. TXID mismatch must be rejected
+    match decodeDnsARecord(pkt, p, 0x9999, "alias.test") { Ok(_) => { return false; }, Err(_) => {}, }
+    // 4. QR=0 must be rejected
+    pkt[2] = 0x01;
+    match decodeDnsARecord(pkt, p, 0x2222, "alias.test") { Ok(_) => { return false; }, Err(_) => {}, }
+    // 5. TC=1 -> Truncated
     pkt[2] = 0x83;
     bool gotTrunc = match decodeDnsARecord(pkt, p, 0x2222, "alias.test") {
         Ok(_) => false,
         Err(e) => match e { Truncated => true, _ => false },
     };
     if !gotTrunc { return false; }
-
-    // 3. RCODE=3 -> NxDomain
+    // 6. RCODE=3 -> NxDomain, RCODE=2 -> ServFail, RCODE=5 -> Refused, RCODE=1 -> FormatError
     pkt[2] = 0x81; pkt[3] = 0x83;
-    bool gotNx = match decodeDnsARecord(pkt, p, 0x2222, "alias.test") {
-        Ok(_) => false,
-        Err(e) => match e { NxDomain => true, _ => false },
-    };
-    if !gotNx { return false; }
+    bool gotNx = match decodeDnsARecord(pkt, p, 0x2222, "alias.test") { Ok(_) => false, Err(e) => match e { NxDomain => true, _ => false } };
+    pkt[3] = 0x82;
+    bool gotSf = match decodeDnsARecord(pkt, p, 0x2222, "alias.test") { Ok(_) => false, Err(e) => match e { ServFail => true, _ => false } };
+    pkt[3] = 0x85;
+    bool gotRf = match decodeDnsARecord(pkt, p, 0x2222, "alias.test") { Ok(_) => false, Err(e) => match e { Refused => true, _ => false } };
+    pkt[3] = 0x81;
+    bool gotFe = match decodeDnsARecord(pkt, p, 0x2222, "alias.test") { Ok(_) => false, Err(e) => match e { FormatError => true, _ => false } };
+    if !gotNx || !gotSf || !gotRf || !gotFe { return false; }
 
-    // 4. Compression pointer self-loop must fail cleanly
-    *u8 loopPkt = allocZeroed<u8>(32);
-    defer free(loopPkt);
-    loopPkt[0] = 0xC0; loopPkt[1] = 0x00;
+    // 7. CNAME cycle ("alias.test" -> "alias.test") must fail cleanly
+    *u8 cyc = allocZeroed<u8>(256);
+    defer free(cyc);
+    copy_bytes(cyc, q, qlen);
+    cyc[2] = 0x81; cyc[3] = 0x80; cyc[6] = 0x00; cyc[7] = 0x01;
+    int cp = qlen;
+    cyc[cp] = 0xC0; cyc[cp + 1] = 0x0C; cp += 2;
+    cyc[cp] = 0x00; cyc[cp + 1] = 0x05; cp += 2;
+    cyc[cp] = 0x00; cyc[cp + 1] = 0x01; cp += 2;
+    cyc[cp] = 0; cyc[cp + 1] = 0; cyc[cp + 2] = 0; cyc[cp + 3] = 30; cp += 4;
+    cyc[cp] = 0x00; cyc[cp + 1] = 0x02; cp += 2;
+    cyc[cp] = 0xC0; cyc[cp + 1] = 0x0C; cp += 2;
+    match decodeDnsARecord(cyc, cp, 0x2222, "alias.test") { Ok(_) => { return false; }, Err(_) => {}, }
+
+    // 8. RFC 1035 §4.1.4 compression pointer hardening: header ptr, forward ptr, embedded dot label
+    *u8 bad = allocZeroed<u8>(64);
     *u8 nameOut = allocZeroed<u8>(64);
+    defer free(bad);
     defer free(nameOut);
-    bool loopErr = match decodeDnsName(loopPkt, 2, 0, nameOut, 64) {
-        Ok(_) => false,
-        Err(e) => true,
-    };
-    return loopErr;
+    bad[12] = 0xC0; bad[13] = 0x00; // points into 12-byte header
+    match decodeDnsName(bad, 14, 12, nameOut, 64) { Ok(_) => { return false; }, Err(_) => {}, }
+    bad[12] = 0xC0; bad[13] = 0x10; // forward pointer
+    match decodeDnsName(bad, 20, 12, nameOut, 64) { Ok(_) => { return false; }, Err(_) => {}, }
+    // embedded '.' inside label: "\x03a.b\x00"
+    bad[12] = 3; bad[13] = 97; bad[14] = 46; bad[15] = 98; bad[16] = 0;
+    match decodeDnsName(bad, 17, 12, nameOut, 64) { Ok(_) => { return false; }, Err(_) => {}, }
+    // invalid label flag 0x40
+    bad[12] = 0x40; bad[13] = 0;
+    match decodeDnsName(bad, 14, 12, nameOut, 64) { Ok(_) => { return false; }, Err(_) => {}, }
+    return true;
 }
 
 fn testHostsAndResolvConf() => bool {
     Ipv4Addr h = match parseHostsLine("  10.20.30.40  api.local  ALIAS.LOCAL # comment", "alias.local") {
         Ok(v) => v,
-        Err(e) => { return false; },
+        Err(_) => { return false; },
     };
     if (h.a as int) != 10 || (h.b as int) != 20 || (h.c as int) != 30 || (h.d as int) != 40 { return false; }
 
-    Ipv4Addr ns = match parseResolvConfFirstV4("# c\nsearch local\nnameserver ::1\nnameserver 192.0.2.53\n") {
+    *Ipv4Addr list = allocZeroed<Ipv4Addr>(4);
+    defer free(list as *u8);
+    int cnt = parseResolvConfV4("# c\nsearch local\nnameserver ::1\nnameserver 192.0.2.53\nnameserver 192.0.2.54\nnameserver 192.0.2.53\n", list, 4);
+    if cnt != 2 || (list[0].d as int) != 53 || (list[1].d as int) != 54 { return false; }
+
+    Ipv4Addr ns = match parseResolvConfFirstV4("# c\nnameserver 192.0.2.53\n") {
         Ok(v) => v,
-        Err(e) => { return false; },
+        Err(_) => { return false; },
     };
     if (ns.a as int) != 192 || (ns.b as int) != 0 || (ns.c as int) != 2 || (ns.d as int) != 53 { return false; }
 
-    Ipv4Addr lo = match resolveIpv4("localhost") {
-        Ok(v) => v,
-        Err(e) => { return false; },
-    };
-    return (lo.a as int) == 127 && (lo.d as int) == 1;
+    Ipv4Addr lo = match resolveIpv4("localhost") { Ok(v) => v, Err(_) => { return false; }, };
+    if (lo.a as int) != 127 || (lo.d as int) != 1 { return false; }
+    // IPv4 literal fast path
+    Ipv4Addr lit = match resolveIpv4("198.51.100.42") { Ok(v) => v, Err(_) => { return false; }, };
+    if (lit.a as int) != 198 || (lit.d as int) != 42 { return false; }
+    // Invalid port check
+    match queryDnsUdp(lo, 0, null, 0, 1, "a.b", 100, 0) { Ok(_) => { return false; }, Err(_) => {}, }
+    // Exercise Windows/POSIX systemNameservers without asserting host-specific IP.
+    int _sysCnt = systemNameservers(list, 4);
+    if _sysCnt < 0 { return false; }
+    return true;
 }
 
-fn testUdpLoopback() => bool {
+fn testUdpAndTcpFallbackLoopback() => bool {
+    // 1. Plain UDP loopback
     UdpSocket srv = UdpSocket();
     int port = 15353;
     match srv.bind(127, 0, 0, 1, port) {
         Ok(_) => {},
-        Err(e) => {
+        Err(_) => {
             port = 15354;
-            match srv.bind(127, 0, 0, 1, port) {
-                Ok(_) => {},
-                Err(e2) => { return false; },
-            }
+            match srv.bind(127, 0, 0, 1, port) { Ok(_) => {}, Err(_) => { return false; }, }
         },
     }
     srv.setRecvTimeout(3000);
-    MockDnsArg arg = MockDnsArg { sock: &srv, port: port, a: 203, b: 0, c: 113, d: 7 };
+    MockDnsArg arg = MockDnsArg { sock: &srv, truncate: false, a: 203, b: 0, c: 113, d: 7 };
     Thread th = spawn_thread(mockDnsServer, (&arg) as *u8);
     Ipv4Addr resolved = match resolveIpv4WithServer("service.example", Ipv4Addr { a: 127, b: 0, c: 0, d: 1 }, port: port, timeoutMs: 2000) {
         Ok(ip) => ip,
-        Err(e) => {
-            join_thread(th);
-            return false;
-        },
+        Err(_) => { join_thread(th); return false; },
     };
     join_thread(th);
-    return (resolved.a as int) == 203 && (resolved.b as int) == 0 && (resolved.c as int) == 113 && (resolved.d as int) == 7;
+    if (resolved.a as int) != 203 || (resolved.b as int) != 0 || (resolved.c as int) != 113 || (resolved.d as int) != 7 {
+        return false;
+    }
+
+    // 2. TC=1 on UDP -> automatic TCP fallback
+    UdpSocket udpTc = UdpSocket();
+    TcpListener tcpSrv = TcpListener();
+    int fbPort = 15355;
+    match udpTc.bind(127, 0, 0, 1, fbPort) {
+        Ok(_) => {},
+        Err(_) => {
+            fbPort = 15356;
+            match udpTc.bind(127, 0, 0, 1, fbPort) { Ok(_) => {}, Err(_) => { return false; }, }
+        },
+    }
+    match tcpSrv.bindAndListen(127, 0, 0, 1, fbPort, 4) {
+        Ok(_) => {},
+        Err(_) => { return false; },
+    }
+    udpTc.setRecvTimeout(3000);
+    MockDnsArg uArg = MockDnsArg { sock: &udpTc, truncate: true, a: 0, b: 0, c: 0, d: 0 };
+    MockTcpDnsArg tArg = MockTcpDnsArg { listener: &tcpSrv, a: 198, b: 51, c: 100, d: 99 };
+    Thread uth = spawn_thread(mockDnsServer, (&uArg) as *u8);
+    Thread tth = spawn_thread(mockTcpDnsServer, (&tArg) as *u8);
+    Ipv4Addr tcpIp = match resolveIpv4WithServer("big.example", Ipv4Addr { a: 127, b: 0, c: 0, d: 1 }, port: fbPort, timeoutMs: 2000) {
+        Ok(ip) => ip,
+        Err(_) => { join_thread(uth); join_thread(tth); return false; },
+    };
+    join_thread(uth);
+    join_thread(tth);
+    return (tcpIp.a as int) == 198 && (tcpIp.b as int) == 51 && (tcpIp.c as int) == 100 && (tcpIp.d as int) == 99;
 }
 
 fn main() => int {
@@ -191,16 +299,16 @@ fn main() => int {
         println("FAIL: name/encode");
         return 1;
     }
-    if !testDecodeCnameAndErrors() {
-        println("FAIL: decode/cname/errors");
+    if !testDecodeCnameAndSecurity() {
+        println("FAIL: decode/cname/security");
         return 2;
     }
     if !testHostsAndResolvConf() {
         println("FAIL: hosts/resolv");
         return 3;
     }
-    if !testUdpLoopback() {
-        println("FAIL: udp loopback");
+    if !testUdpAndTcpFallbackLoopback() {
+        println("FAIL: udp/tcp loopback");
         return 4;
     }
     println("zx-dns: ALL PASS");

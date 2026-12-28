@@ -1,0 +1,113 @@
+import "std/console";
+import "std/mem";
+import "std/result";
+import "zx-core" as zx_core;
+
+fn fail(str msg) => int {
+    eprintln(msg);
+    return 1;
+}
+
+fn main() => int {
+    // 1. Unsigned 32/64-bit bit ops
+    if zx_core::lshr64(-1, 0) != -1 { return fail("lshr64 n=0 failed"); }
+    if zx_core::lshr64(-1, 1) != 0x7FFFFFFFFFFFFFFF { return fail("lshr64 n=1 failed"); }
+    if zx_core::lshr64(-1, 63) != 1 { return fail("lshr64 n=63 failed"); }
+    if zx_core::lshr64(-1, 64) != 0 { return fail("lshr64 n=64 failed"); }
+    if zx_core::u32r(-1, 0) != 0xFFFFFFFF { return fail("u32r n=0 failed"); }
+    if zx_core::u32r(-1, 16) != 0xFFFF { return fail("u32r n=16 failed"); }
+    if zx_core::u32r(-1, 32) != 0 { return fail("u32r n=32 failed"); }
+    if zx_core::rotr32(0x12345678, 8) != 0x78123456 { return fail("rotr32 failed"); }
+    if zx_core::rotl32(0x12345678, 8) != 0x34567812 { return fail("rotl32 failed"); }
+    if zx_core::rotr64(0x0102030405060708, 8) != 0x0801020304050607 { return fail("rotr64 failed"); }
+    if zx_core::rotl64(0x0102030405060708, 8) != 0x0203040506070801 { return fail("rotl64 failed"); }
+    if !zx_core::ult64(1, -1) { return fail("ult64 sign boundary failed"); }
+    if zx_core::ult64(-1, 1) { return fail("ult64 reverse failed"); }
+    if !zx_core::ule64(-1, -1) { return fail("ule64 equal failed"); }
+    if zx_core::uadd64Carry(-1, 1) != 1 { return fail("uadd64Carry overflow failed"); }
+    if zx_core::uadd64Carry(1, 2) != 0 { return fail("uadd64Carry normal failed"); }
+    if zx_core::usub64Borrow(0, 1) != 1 { return fail("usub64Borrow underflow failed"); }
+    if zx_core::usub64Borrow(5, 3) != 0 { return fail("usub64Borrow normal failed"); }
+    if zx_core::umul32x32(0xFFFFFFFF, 2) != 0x1FFFFFFFE { return fail("umul32x32 failed"); }
+
+    // 2. Endianness round-trips
+    *u8 b = allocZeroed<u8>(8);
+    if b == null { return fail("alloc failed"); }
+    defer free(b);
+
+    zx_core::writeU16Be(b, 0xABCD);
+    if zx_core::readU16Be(b) != 0xABCD { return fail("u16be failed"); }
+    zx_core::writeU16Le(b, 0xABCD);
+    if zx_core::readU16Le(b) != 0xABCD { return fail("u16le failed"); }
+
+    zx_core::writeU32Be(b, 0xDEADBEEF);
+    if zx_core::readU32Be(b) != 0xDEADBEEF { return fail("u32be failed"); }
+    zx_core::writeU32Le(b, 0xDEADBEEF);
+    if zx_core::readU32Le(b) != 0xDEADBEEF { return fail("u32le failed"); }
+
+    int v64 = (0x89ABCDEF << 32) | 0x01234567;
+    zx_core::writeU64Be(b, v64);
+    if zx_core::readU64Be(b) != v64 { return fail("u64be failed"); }
+    zx_core::writeU64Le(b, v64);
+    if zx_core::readU64Le(b) != v64 { return fail("u64le failed"); }
+
+    // 3. Constant-time & overlap checks
+    if !zx_core::ctEqualRaw(b, b, 8) { return fail("ctEqualRaw eq failed"); }
+    if zx_core::ctEqualRaw(b, null, 1) { return fail("ctEqualRaw null failed"); }
+    if !zx_core::ctEqualRaw(null, null, 0) { return fail("ctEqualRaw empty failed"); }
+    if !zx_core::rangesOverlap(b, 4, &b[3], 2) { return fail("rangesOverlap partial failed"); }
+    if zx_core::rangesOverlap(b, 4, &b[4], 4) { return fail("rangesOverlap adjacent failed"); }
+    zx_core::ctZeroRaw(b, 8);
+    if zx_core::readU64Le(b) != 0 { return fail("ctZeroRaw failed"); }
+
+    // 4. ASCII & Hex helpers
+    if !zx_core::asciiEqIgnoreCase("Content-Length", "content-length") { return fail("asciiEqIgnoreCase failed"); }
+    if zx_core::asciiEqIgnoreCase("abc", "abd") { return fail("asciiEqIgnoreCase mismatch failed"); }
+    if zx_core::hexDigitLower(15) != 102 { return fail("hexDigitLower failed"); }
+    if zx_core::hexNibbleValue(65) != 10 { return fail("hexNibbleValue A failed"); }
+    if zx_core::hexNibbleValue(102) != 15 { return fail("hexNibbleValue f failed"); }
+    if zx_core::hexNibbleValue(71) != -1 { return fail("hexNibbleValue G failed"); }
+
+    // 5. Allocation-free integer formatting (including INT64_MIN & MAX_I64)
+    *u8 fmt = allocZeroed<u8>(32);
+    if fmt == null { return fail("fmt alloc failed"); }
+    defer free(fmt);
+
+    if zx_core::formatIntInto(fmt, 32, 0) != 1 || fmt[0] != 48 { return fail("formatIntInto 0 failed"); }
+    if zx_core::formatIntInto(fmt, 3, -123) != -1 { return fail("formatIntInto small cap failed"); }
+    int nMin = zx_core::formatIntInto(fmt, 32, zx_core::MIN_I64);
+    if nMin != 20 { return fail("formatIntInto MIN_I64 len failed"); }
+    str sMin = str_from_parts(fmt, nMin);
+    if sMin != "-9223372036854775808" { return fail("formatIntInto MIN_I64 text failed"); }
+    int nMax = zx_core::formatIntInto(fmt, 32, zx_core::MAX_I64);
+    if nMax != 19 { return fail("formatIntInto MAX_I64 len failed"); }
+    str sMax = str_from_parts(fmt, nMax);
+    if sMax != "9223372036854775807" { return fail("formatIntInto MAX_I64 text failed"); }
+
+    // 6. ByteBuf including empty takeOwnedPtr == null (guards against free("") crash)
+    zx_core::ByteBuf emptyBuf = zx_core::ByteBuf();
+    int emptyLen = 99;
+    *u8 emptyPtr = emptyBuf.takeOwnedPtr(&emptyLen);
+    if emptyPtr != null || emptyLen != 0 { return fail("empty ByteBuf takeOwnedPtr failed"); }
+
+    zx_core::ByteBuf buf = zx_core::ByteBuf();
+    match buf.pushStr("n=") { Ok(_) => {}, Err(_) => { return fail("pushStr failed"); } }
+    match buf.pushInt(zx_core::MIN_I64) { Ok(_) => {}, Err(_) => { return fail("pushInt failed"); } }
+    match buf.pushByte(59) { Ok(_) => {}, Err(_) => { return fail("pushByte failed"); } }
+    match buf.reserve(zx_core::MAX_I64) {
+        Ok(_) => { return fail("reserve overflow should fail"); },
+        Err(_) => {},
+    }
+    int outLen = 0;
+    *u8 rawOut = buf.takeOwnedPtr(&outLen);
+    if rawOut == null || outLen != 23 { return fail("ByteBuf output len failed"); }
+    str outStr = str_from_parts(rawOut, outLen);
+    if outStr != "n=-9223372036854775808;" {
+        free(rawOut);
+        return fail("ByteBuf output mismatch");
+    }
+    free(rawOut);
+
+    println("core: OK");
+    return 0;
+}
