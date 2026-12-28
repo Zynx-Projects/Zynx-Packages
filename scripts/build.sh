@@ -6,6 +6,7 @@ ZYNX_HOME="${ZYNX_HOME:-}"
 BIN_DIR="${ZYNX_BIN_DIR:-}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="$REPO_ROOT/dist"
+ALLOW_ZYNX_MISMATCH=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -21,8 +22,10 @@ while [[ $# -gt 0 ]]; do
     --out-dir)
       [[ $# -lt 2 ]] && { echo "Missing value for --out-dir" >&2; exit 2; }
       OUT_DIR="$2"; shift 2 ;;
+    --allow-zynx-mismatch)
+      ALLOW_ZYNX_MISMATCH=1; shift ;;
     -h|--help)
-      echo "Usage: scripts/build.sh [--package <zx-name>] [--zynx-home <dir>] [--bin-dir <dir>] [--out-dir <dir>]"
+      echo "Usage: scripts/build.sh [--package <zx-name>] [--zynx-home <dir>] [--bin-dir <dir>] [--out-dir <dir>] [--allow-zynx-mismatch]"
       exit 0
       ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -60,6 +63,16 @@ for req in "$ZXPKG" "$ZYNXC" "$STD_DIR"; do
     exit 1
   fi
 done
+
+SEMVER_PY="$REPO_ROOT/scripts/semver.py"
+if [[ ! -f "$SEMVER_PY" ]]; then
+  echo "Required version checker not found: $SEMVER_PY" >&2
+  exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is required to validate [engines].zynx version ranges." >&2
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR"
 WORK_DIR="$REPO_ROOT/.work/build-$$"
@@ -156,6 +169,76 @@ PY
 }
 
 PACKAGES_ROOT="$REPO_ROOT/packages"
+
+transitive_deps() {
+  python3 - "$PACKAGES_ROOT" "$1" <<'PY'
+import pathlib, sys
+root, target = pathlib.Path(sys.argv[1]), sys.argv[2]
+pkgs = {}
+for d in sorted(p for p in root.iterdir() if p.is_dir() and p.name.startswith("zx-")):
+    mf = d / "manifest.zm"
+    if not mf.is_file():
+        continue
+    name = ""
+    deps = []
+    sec = ""
+    for raw in mf.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip()
+            continue
+        if "=" not in line:
+            continue
+        k, v = (p.strip() for p in line.split("=", 1))
+        if sec == "dependencies":
+            deps.append(k)
+        elif not sec and k == "name":
+            name = v.strip('"')
+    pkgs[name] = deps
+state = {}
+out = []
+def visit(n):
+    st = state.get(n, 0)
+    if st == 2:
+        return
+    if st == 1:
+        raise SystemExit(f"Dependency cycle involving {n!r}")
+    state[n] = 1
+    for dep in pkgs.get(n, []):
+        if dep not in pkgs:
+            raise SystemExit(f"Unknown dependency {dep!r} referenced by {n!r}")
+        visit(dep)
+    state[n] = 2
+    if n != target:
+        out.append(n)
+visit(target)
+for n in out:
+    print(n)
+PY
+}
+
+CHECKED_ENGINES=""
+check_engine_compat() {
+  local pkg_name="$1" manifest_path="$2"
+  case " $CHECKED_ENGINES " in
+    *" $pkg_name "*) return 0 ;;
+  esac
+  if [[ "$ALLOW_ZYNX_MISMATCH" -eq 1 ]]; then
+    if ! python3 "$SEMVER_PY" check --manifest "$manifest_path" --zynx-bin "$ZYNXC" --zxpkg-bin "$ZXPKG" --label "$pkg_name" --allow-mismatch; then
+      echo "Engine compatibility check failed for '$pkg_name' (pass --allow-zynx-mismatch to override for debugging)." >&2
+      exit 1
+    fi
+  else
+    if ! python3 "$SEMVER_PY" check --manifest "$manifest_path" --zynx-bin "$ZYNXC" --zxpkg-bin "$ZXPKG" --label "$pkg_name"; then
+      echo "Engine compatibility check failed for '$pkg_name' (pass --allow-zynx-mismatch to override for debugging)." >&2
+      exit 1
+    fi
+  fi
+  CHECKED_ENGINES="$CHECKED_ENGINES $pkg_name"
+}
+
 PKG_DIRS=()
 if [[ -n "$PKG_FILTER" ]]; then
   if [[ ! "$PKG_FILTER" =~ ^zx-[A-Za-z0-9._-]+$ ]]; then
@@ -209,6 +292,12 @@ for dir in "${PKG_DIRS[@]}"; do
     echo "Unsupported kind '$kind' in $mf (expected 'lib')." >&2
     exit 1
   fi
+
+  while IFS= read -r dep_name; do
+    [[ -z "$dep_name" ]] && continue
+    check_engine_compat "$dep_name" "$PACKAGES_ROOT/$dep_name/manifest.zm"
+  done < <(transitive_deps "$name")
+  check_engine_compat "$name" "$mf"
 
   dep_lib_dir="$WORK_DIR/deps"
   rm -rf "$dep_lib_dir"

@@ -7,6 +7,7 @@ BIN_DIR="${ZYNX_BIN_DIR:-}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="$REPO_ROOT/dist"
 KEEP_WORK=0
+ALLOW_ZYNX_MISMATCH=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -23,8 +24,9 @@ while [[ $# -gt 0 ]]; do
       [[ $# -lt 2 ]] && { echo "Missing value for --out-dir" >&2; exit 2; }
       OUT_DIR="$2"; shift 2 ;;
     --keep-work) KEEP_WORK=1; shift ;;
+    --allow-zynx-mismatch) ALLOW_ZYNX_MISMATCH=1; shift ;;
     -h|--help)
-      echo "Usage: scripts/verify.sh [--package <zx-name>] [--zynx-home <dir>] [--bin-dir <dir>] [--out-dir <dir>] [--keep-work]"
+      echo "Usage: scripts/verify.sh [--package <zx-name>] [--zynx-home <dir>] [--bin-dir <dir>] [--out-dir <dir>] [--keep-work] [--allow-zynx-mismatch]"
       exit 0
       ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -64,6 +66,16 @@ for req in "$ZXPKG" "$ZYNXC" "$STD_DIR"; do
     exit 1
   fi
 done
+
+SEMVER_PY="$REPO_ROOT/scripts/semver.py"
+if [[ ! -f "$SEMVER_PY" ]]; then
+  echo "Required version checker not found: $SEMVER_PY" >&2
+  exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is required to validate [engines].zynx version ranges." >&2
+  exit 1
+fi
 
 SUMS_FILE="$OUT_DIR/SHA256SUMS"
 if [[ ! -f "$SUMS_FILE" ]]; then
@@ -237,6 +249,27 @@ for line in entries["CHECKSUMS"].decode("utf-8").splitlines():
 PY
 }
 
+CHECKED_ZP_ENGINES=""
+verify_zp_engine_manifest() {
+  local pkg_name="$1" manifest_path="$2" zp_file="$3"
+  local cache_key="${pkg_name}|${zp_file}"
+  case " $CHECKED_ZP_ENGINES " in
+    *" $cache_key "*) return 0 ;;
+  esac
+  if [[ "$ALLOW_ZYNX_MISMATCH" -eq 1 ]]; then
+    if ! python3 "$SEMVER_PY" verify-zp-manifest --manifest "$manifest_path" --zp "$zp_file" --zynx-bin "$ZYNXC" --zxpkg-bin "$ZXPKG" --label "$pkg_name" --allow-mismatch; then
+      echo "Embedded manifest / engine compatibility check failed for '$pkg_name' ($zp_file)." >&2
+      exit 1
+    fi
+  else
+    if ! python3 "$SEMVER_PY" verify-zp-manifest --manifest "$manifest_path" --zp "$zp_file" --zynx-bin "$ZYNXC" --zxpkg-bin "$ZXPKG" --label "$pkg_name"; then
+      echo "Embedded manifest / engine compatibility check failed for '$pkg_name' ($zp_file)." >&2
+      exit 1
+    fi
+  fi
+  CHECKED_ZP_ENGINES="$CHECKED_ZP_ENGINES $cache_key"
+}
+
 WORK_DIR="$REPO_ROOT/.work/verify-$$"
 mkdir -p "$WORK_DIR"
 cleanup() {
@@ -291,6 +324,8 @@ for dir in "${PKG_DIRS[@]}"; do
   verify_zp_layout "$zp_path" "$name"
   echo "[ok] Cross-platform ZPX1/ZXA1 layout verified for $name"
 
+  verify_zp_engine_manifest "$name" "$mf" "$zp_path"
+
   p1="$WORK_DIR/${name}-repro-1.zp"
   p2="$WORK_DIR/${name}-repro-2.zp"
   "$ZXPKG" pack --dir "$dir" -o "$p1" --zynxc "$ZYNXC" --std-dir "$STD_DIR" >/dev/null
@@ -314,6 +349,7 @@ for dir in "${PKG_DIRS[@]}"; do
       echo "Built dependency not found: $dep_zp (required by $name)" >&2
       exit 1
     fi
+    verify_zp_engine_manifest "$dep_name" "$dmf" "$dep_zp"
     dep_sha="$(sha256_file "$dep_zp")"
     "$ZXPKG" import "$dep_zp" --dir "$consumer" --sha256 "$dep_sha"
   done < <(transitive_deps "$name")

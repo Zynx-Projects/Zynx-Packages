@@ -11,7 +11,8 @@ Zynx-Packages/
 │   ├── release.yml            # 全局 tag V* 正式版发布工作流
 │   └── verify-and-package.yml # 可复用构建、三平台验证、字节一致比对与索引生成
 ├── docs/
-│   └── tier2-crypto-interfaces.md # Tier-2（RSA/ECC/X.509/TLS 1.3）原语接口契约
+│   ├── tier2-crypto-interfaces.md # Tier-2（RSA/ECC/X.509/TLS 1.3）原语接口契约
+│   └── zynx-version-spec.md       # .zp 包 [engines] zynx（node-semver）版本范围规范与原生实现蓝图
 ├── packages/
 │   ├── zx-core/               # 零依赖基础包（0.1.0，无符号位运算/端序/CT/ASCII/整数格式化/ByteBuf）
 │   │   ├── manifest.zm
@@ -50,8 +51,9 @@ Zynx-Packages/
 │   ├── zx-http/               # main.zx + expected.out（RFC 9110/9112 防走私 + 空/大 chunked + DNS 回环）
 │   └── zx-ui/                 # main.zx + expected.out（无头布局/事件/软件光栅/双模测试）
 ├── scripts/
-│   ├── build.ps1 / build.sh   # 自动解析 [dependencies] 并做 Kahn 拓扑排序构建
-│   ├── verify.ps1 / verify.sh # 按拓扑序导入依赖，校验 ZPX1/ZXA1、确定性重打包与三目标测试
+│   ├── build.ps1 / build.sh   # 自动解析 [dependencies] 并做 Kahn 拓扑排序构建与 [engines].zynx 校验
+│   ├── verify.ps1 / verify.sh # 按拓扑序导入依赖，校验 ZPX1/ZXA1、内嵌清单、确定性重打包与三目标测试
+│   ├── semver.py              # 零依赖 Node.js (node-semver) 版本范围解析与校验 CLI/库
 │   ├── validate_version.py    # 校验全局 V<MAJOR>.<MINOR>.<PATCH> 版本与递增规则
 │   └── generate_index.py      # 生成确定性 index.json、VERSION_INFO.txt 与 Actions 摘要
 ├── VERSION                    # 全局版本 SSOT（格式 V<MAJOR>.<MINOR>.<PATCH>）
@@ -63,7 +65,7 @@ Zynx-Packages/
 ## 跨平台 `.zp` 约定
 
 1. 包目录位于 `packages/zx-<name>/`，`manifest.zm` 中的 `name` 必须与目录名一致且以 `zx-` 开头。
-2. 基线要求 **`Zynx >= 0.6.0`（正式版）**。当前 `zxpkg` 仅支持 `kind = "lib"`；`Zynx v0.6.0` 已原生内置 `ZXA1` 多文件内存包加载器、`alias::Type` 限定类型注解、`ffi_call_abi` / `ffi_call_abi_f64` 以及 `@export("c")` 回调指针修复。
+2. 基线要求 **`Zynx >= 0.6.0-rc.1 <1.0.0`**。所有官方包在 `manifest.zm` 的 `[engines]` 段显式声明 `zynx = ">=0.6.0-rc.1 <1.0.0"`（遵循严格 `node-semver` 语法与预发布规则，详见 [docs/zynx-version-spec.md](docs/zynx-version-spec.md)）。当前 `zxpkg` 仅支持 `kind = "lib"`；`Zynx v0.6.0` 已原生内置 `ZXA1` 多文件内存包加载器、`alias::Type` 限定类型注解、`ffi_call_abi` / `ffi_call_abi_f64` 以及 `@export("c")` 回调指针修复。
 3. 使用 `zxpkg pack --dir` 生成**平台无关**的 `.zp` 包：`ZPX1` 头中 `target_id = 0`（含 `interface_sha256` 与 `payload_sha256` 双重校验），内嵌 `ZXA1` v1 归档仅包含纯源码、`manifest.zm` 与 `CHECKSUMS`（`/` 路径、`mode = 0o644`、`mtime = 0`、LF 行尾、字典序排序，不含 `.obj`/`.o`/`.lib`/`.a`/`.dll`/`.so`/`.dylib`/`.exe`）。注意：`ZPX1` 头包含 `comp_ver`，不同 `zxpkg` 小版本打包出的外层 SHA-256 会不同。
 4. 单文件包与多模块包均受支持：简单包保持 `manifest.zm` + `src/lib.zx`（当前 `zx-core`、`zx-bigint`、`zx-example`、`zx-crypto`、`zx-matrix`、`zx-dns`、`zx-http` 均为单文件 `src/lib.zx`）；复杂包（如 `zx-ui`）可在 `src/` 下分模块编写并以 `manifest.zm` `exports = ["src/lib.zx"]` 作为默认入口。多模块 `.zp` 在 `zynxc -L` 下直接内存解析 `ZXA1` 相对导入，在 `zxpkg import` 下完整解包至 `deps/<name>/`。不要在包目录内放置字典序排在 `src/` 之前的测试用 `.zx` 文件。
 5. 包测试统一放在仓库根目录 `tests/<pkg>/main.zx`（及可选固定输出的 `expected.out`），`verify.*` 会自动按依赖拓扑导入传递依赖、对三目标编译、在宿主运行，并将 `\r\n` 规范化为 `\n` 后比对。
@@ -121,6 +123,9 @@ pwsh -NoProfile -File scripts/verify.ps1
 # 使用解压后的 Zynx 便携 Release 目录（可执行文件位于根目录）
 pwsh -NoProfile -File scripts/build.ps1 -ZynxHome <zynx-dir> -BinDir <zynx-dir>
 pwsh -NoProfile -File scripts/verify.ps1 -ZynxHome <zynx-dir> -BinDir <zynx-dir>
+
+# 调试旧工具链时可显式绕过 [engines].zynx 不匹配（不影响内嵌清单一致性检查）
+pwsh -NoProfile -File scripts/build.ps1 -AllowZynxMismatch
 ```
 
 ```bash
@@ -128,14 +133,19 @@ pwsh -NoProfile -File scripts/verify.ps1 -ZynxHome <zynx-dir> -BinDir <zynx-dir>
 bash scripts/build.sh
 bash scripts/build.sh --package zx-crypto
 bash scripts/verify.sh
+bash scripts/build.sh --allow-zynx-mismatch
 ```
 
 辅助校验脚本：
 
 ```bash
+python3 -m unittest tests/scripts/test_semver.py -v
+python3 scripts/semver.py check-all --packages-dir packages --version 0.6.0
 python3 scripts/validate_version.py --version-file VERSION --zynx-version 0.6.0
 python3 scripts/validate_version.py --version-file VERSION --tag V0.1.1 --zynx-version 0.6.0 --check-git-tags
 ```
+
+`generate_index.py` 在保持 `index.json` `schema_version: 1` 的前提下，为每个 `packages[]` 条目增量写入 `"zynx_range"`（未声明 `[engines].zynx` 时为 `null`），并在 `VERSION_INFO.txt` 与构建摘要中展示。
 
 ## CI/CD 与发布
 

@@ -12,7 +12,13 @@ import pathlib
 import re
 import struct
 import sys
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
+
+_SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import semver  # noqa: E402
 
 EXPECTED_TARGETS = ("linux-x64", "macos-arm64", "windows-x64")
 GLOBAL_VER_RE = re.compile(r"^V(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
@@ -20,14 +26,16 @@ STABLE_ZYNX_VER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-
 
 
 def parse_manifest(manifest_path: pathlib.Path) -> Dict[str, object]:
+    text = manifest_path.read_text(encoding="utf-8")
     meta: Dict[str, object] = {
         "name": "",
         "version": "",
         "kind": "",
         "exports": [],
+        "zynx_range": None,
     }
     in_section = False
-    for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith("//"):
             continue
@@ -41,6 +49,11 @@ def parse_manifest(manifest_path: pathlib.Path) -> Dict[str, object]:
             meta[key] = value.strip('"')
         elif key == "exports":
             meta["exports"] = re.findall(r'"([^"]+)"', value)
+    engines = semver.parse_manifest_engines(text, source=str(manifest_path))
+    zynx_range = engines.get("zynx")
+    if zynx_range is not None:
+        semver.parse_range(zynx_range)
+    meta["zynx_range"] = zynx_range
     return meta
 
 
@@ -70,7 +83,7 @@ def sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def inspect_zp(zp_path: pathlib.Path, expected_name: str) -> Tuple[int, int, int]:
+def inspect_zp(zp_path: pathlib.Path, expected_name: str) -> Tuple[int, int, int, str]:
     data = zp_path.read_bytes()
     if len(data) < 12 or data[:4] != b"ZPX1":
         raise ValueError(f"{zp_path}: invalid ZPX1 magic")
@@ -121,11 +134,36 @@ def inspect_zp(zp_path: pathlib.Path, expected_name: str) -> Tuple[int, int, int
 
     if len(obj) < 12 or obj[:4] != b"ZXA1":
         raise ValueError(f"{zp_path}: missing embedded ZXA1 archive")
-    zxa_ver, _ = struct.unpack_from("<II", obj, 4)
+    zxa_ver, count = struct.unpack_from("<II", obj, 4)
     if zxa_ver != 1:
         raise ValueError(f"{zp_path}: unsupported ZXA1 version {zxa_ver} (expected 1)")
 
-    return abi, target_id, zxa_ver
+    apos = 12
+    manifest_bytes: Optional[bytes] = None
+    for _ in range(count):
+        if apos + 4 > len(obj):
+            raise ValueError(f"{zp_path}: truncated ZXA1 entry path length")
+        rlen = struct.unpack_from("<I", obj, apos)[0]
+        apos += 4
+        if apos + rlen + 12 > len(obj):
+            raise ValueError(f"{zp_path}: truncated ZXA1 entry header")
+        rel = obj[apos : apos + rlen].decode("utf-8")
+        apos += rlen
+        _mode, _mtime, clen = struct.unpack_from("<III", obj, apos)
+        apos += 12
+        if apos + clen > len(obj):
+            raise ValueError(f"{zp_path}: truncated ZXA1 entry content for {rel!r}")
+        content = obj[apos : apos + clen]
+        apos += clen
+        if rel == "manifest.zm":
+            manifest_bytes = content
+
+    if apos != len(obj):
+        raise ValueError(f"{zp_path}: trailing bytes in ZXA1 archive ({len(obj) - apos} bytes)")
+    if manifest_bytes is None:
+        raise ValueError(f"{zp_path}: embedded ZXA1 archive is missing manifest.zm")
+
+    return abi, target_id, zxa_ver, manifest_bytes.decode("utf-8")
 
 
 def load_and_verify_metas(
@@ -204,6 +242,7 @@ def main() -> int:
     ap.add_argument("--zynx-repo", required=True)
     ap.add_argument("--zynx-tag", required=True)
     ap.add_argument("--zynx-version", required=True)
+    ap.add_argument("--allow-zynx-mismatch", action="store_true")
     args = ap.parse_args()
 
     try:
@@ -263,6 +302,7 @@ def main() -> int:
             version = str(meta["version"])
             kind = str(meta["kind"])
             exports = list(meta["exports"])  # type: ignore[arg-type]
+            zynx_range = meta["zynx_range"]
             if name != pdir.name or not version or kind != "lib" or not exports:
                 raise ValueError(f"invalid manifest metadata in {mf}: {meta}")
 
@@ -277,7 +317,27 @@ def main() -> int:
                 raise ValueError(
                     f"SHA256SUMS mismatch for {filename}: expected {recorded_sums[filename]}, got {actual_sha}"
                 )
-            zpx_abi, target_id, zxa_ver = inspect_zp(zp_path, name)
+            zpx_abi, target_id, zxa_ver, embedded_manifest = inspect_zp(zp_path, name)
+            embedded_engines = semver.parse_manifest_engines(
+                embedded_manifest, source=f"{zp_path}:manifest.zm"
+            )
+            embedded_zynx_range = embedded_engines.get("zynx")
+            if embedded_zynx_range is not None:
+                semver.parse_range(embedded_zynx_range)
+            if embedded_zynx_range != zynx_range:
+                raise ValueError(
+                    f"{filename}: embedded ZXA1 manifest.zm engines.zynx ({embedded_zynx_range!r}) "
+                    f"does not match source manifest ({zynx_range!r})"
+                )
+            if zynx_range is not None and not semver.satisfies(args.zynx_version, str(zynx_range)):
+                msg = (
+                    f"{name}: --zynx-version {args.zynx_version} does not satisfy "
+                    f'engines.zynx = "{zynx_range}"'
+                )
+                if args.allow_zynx_mismatch:
+                    print(f"[warn] {msg} (ignored via --allow-zynx-mismatch)", file=sys.stderr)
+                else:
+                    raise ValueError(msg)
             download_url = (
                 f"https://github.com/{args.repository}/releases/download/{release_tag}/{filename}"
                 if release_tag
@@ -289,6 +349,7 @@ def main() -> int:
                     "version": version,
                     "kind": kind,
                     "exports": exports,
+                    "zynx_range": zynx_range,
                     "filename": filename,
                     "size": zp_path.stat().st_size,
                     "sha256": actual_sha,
@@ -345,8 +406,9 @@ def main() -> int:
             "Packages:",
         ]
         for e in entries:
+            rng_label = f"zynx {e['zynx_range']}" if e["zynx_range"] else "zynx unconstrained"
             info_lines.append(
-                f"  - {e['name']} {e['version']}  ({e['size']} bytes)  {e['sha256']}  {e['filename']}"
+                f"  - {e['name']} {e['version']}  [{rng_label}]  ({e['size']} bytes)  {e['sha256']}  {e['filename']}"
             )
         out_info = pathlib.Path(args.out_version_info)
         out_info.parent.mkdir(parents=True, exist_ok=True)
@@ -362,12 +424,13 @@ def main() -> int:
                 f"- **Compiler / Packager**: `{zynxc_ver}` / `{zxpkg_ver}`",
                 f"- **Verified Targets**: `{', '.join(verified_targets)}` (byte-identical `.zp`)",
                 "",
-                "| Package | Version | Size (bytes) | Artifact | SHA-256 |",
-                "| --- | --- | ---: | --- | --- |",
+                "| Package | Version | Zynx Range | Size (bytes) | Artifact | SHA-256 |",
+                "| --- | --- | --- | ---: | --- | --- |",
             ]
             for e in entries:
+                rng_md = f"`{e['zynx_range']}`" if e["zynx_range"] else "_(unconstrained)_"
                 md_lines.append(
-                    f"| `{e['name']}` | `{e['version']}` | {e['size']} | `{e['filename']}` | `{e['sha256']}` |"
+                    f"| `{e['name']}` | `{e['version']}` | {rng_md} | {e['size']} | `{e['filename']}` | `{e['sha256']}` |"
                 )
             md_lines.append("")
             summary_path = pathlib.Path(args.out_summary)

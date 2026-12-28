@@ -211,6 +211,14 @@ jobs:
           fi
           python3 scripts/validate_version.py "${args[@]}"
 
+      - name: Run SemVer unit tests & verify package [engines].zynx compatibility
+        shell: bash
+        env:
+          ZYNX_VERSION: ${{ steps.zynx.outputs.zynx_version }}
+        run: |
+          python3 -m unittest tests/scripts/test_semver.py -v
+          python3 scripts/semver.py check-all --packages-dir packages --version "$ZYNX_VERSION"
+
   build-and-verify:
     name: Build & Verify (${{ matrix.label }})
     needs: resolve-toolchain

@@ -3,7 +3,8 @@ param(
     [string]$Package = "",
     [string]$ZynxHome = "",
     [string]$BinDir = "",
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    [switch]$AllowZynxMismatch
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,6 +53,24 @@ foreach ($req in @(
     if (-not (Test-Path $req.Path)) {
         throw "Required Zynx toolchain path not found ($($req.Name)): $($req.Path). Set -ZynxHome or ZYNX_HOME."
     }
+}
+
+$SemverPy = Join-Path $PSScriptRoot "semver.py"
+if (-not (Test-Path $SemverPy -PathType Leaf)) {
+    throw "Required version checker not found: $SemverPy"
+}
+$PyCmd = ""
+foreach ($cand in @("python3", "python")) {
+    if (Get-Command $cand -ErrorAction SilentlyContinue) {
+        & $cand -c "import sys" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $PyCmd = $cand
+            break
+        }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($PyCmd)) {
+    throw "Python 3 is required to validate [engines].zynx version ranges (tried python3, python)."
 }
 
 function Parse-Manifest {
@@ -151,6 +170,56 @@ function Resolve-TopoOrder {
     return $ordered
 }
 
+function Get-TransitiveDeps {
+    param(
+        [string]$RootName,
+        [hashtable]$AllPkgs
+    )
+    $visited = @{}
+    $order = New-Object System.Collections.Generic.List[string]
+    function Visit-Dep([string]$Name) {
+        if ($visited.ContainsKey($Name)) {
+            if ($visited[$Name] -eq 1) {
+                throw "Dependency cycle detected involving '$Name'"
+            }
+            return
+        }
+        $visited[$Name] = 1
+        foreach ($dep in $AllPkgs[$Name].Meta.Dependencies) {
+            if (-not $AllPkgs.ContainsKey($dep)) {
+                throw "Unknown dependency '$dep' referenced by '$Name'"
+            }
+            Visit-Dep $dep
+        }
+        $visited[$Name] = 2
+        if ($Name -ne $RootName) {
+            $order.Add($Name)
+        }
+    }
+    Visit-Dep $RootName
+    return $order
+}
+
+function Test-EngineCompatibility {
+    param(
+        [string]$PkgName,
+        [string]$ManifestPath,
+        [hashtable]$Checked
+    )
+    if ($Checked.ContainsKey($PkgName)) {
+        return
+    }
+    $svArgs = @($SemverPy, "check", "--manifest", $ManifestPath, "--zynx-bin", $ZynxC, "--zxpkg-bin", $ZxPkg, "--label", $PkgName)
+    if ($AllowZynxMismatch) {
+        $svArgs += "--allow-mismatch"
+    }
+    & $PyCmd @svArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Engine compatibility check failed for '$PkgName' (pass -AllowZynxMismatch to override for debugging)."
+    }
+    $Checked[$PkgName] = $true
+}
+
 function Write-Sha256Sums {
     param([string]$Dir)
 
@@ -209,6 +278,7 @@ New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
 try {
     $results = @()
+    $checkedEngines = @{}
     foreach ($dir in $pkgDirs) {
         $manifestPath = Join-Path $dir.FullName "manifest.zm"
         if (-not (Test-Path $manifestPath -PathType Leaf)) {
@@ -231,6 +301,11 @@ try {
         if ($meta.Exports.Count -eq 0) {
             throw "Missing exports in $manifestPath."
         }
+
+        foreach ($depName in (Get-TransitiveDeps -RootName $meta.Name -AllPkgs $allPkgs)) {
+            Test-EngineCompatibility -PkgName $depName -ManifestPath $allPkgs[$depName].ManifestPath -Checked $checkedEngines
+        }
+        Test-EngineCompatibility -PkgName $meta.Name -ManifestPath $manifestPath -Checked $checkedEngines
 
         $depLibDir = Join-Path $WorkDir "deps"
         if (Test-Path $depLibDir) {

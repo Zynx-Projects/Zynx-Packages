@@ -4,7 +4,8 @@ param(
     [string]$ZynxHome = "",
     [string]$BinDir = "",
     [string]$OutDir = "",
-    [switch]$KeepWork
+    [switch]$KeepWork,
+    [switch]$AllowZynxMismatch
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,6 +54,24 @@ foreach ($req in @(
     if (-not (Test-Path $req.Path)) {
         throw "Required Zynx toolchain path not found ($($req.Name)): $($req.Path). Set -ZynxHome or ZYNX_HOME."
     }
+}
+
+$SemverPy = Join-Path $PSScriptRoot "semver.py"
+if (-not (Test-Path $SemverPy -PathType Leaf)) {
+    throw "Required version checker not found: $SemverPy"
+}
+$pyCmd = ""
+foreach ($cand in @("python3", "python")) {
+    if (Get-Command $cand -ErrorAction SilentlyContinue) {
+        & $cand -c "import sys" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $pyCmd = $cand
+            break
+        }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($pyCmd)) {
+    throw "Python 3 is required to validate [engines].zynx version ranges (tried python3, python)."
 }
 
 function Parse-Manifest {
@@ -320,6 +339,28 @@ $WorkDir = Join-Path $RepoRoot ".work/verify-$PID"
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
 try {
+    $checkedZpEngines = @{}
+    function Test-ZpEngineManifest {
+        param(
+            [string]$PkgName,
+            [string]$ManifestPath,
+            [string]$ZpFile
+        )
+        $cacheKey = "$PkgName|$ZpFile"
+        if ($checkedZpEngines.ContainsKey($cacheKey)) {
+            return
+        }
+        $svArgs = @($SemverPy, "verify-zp-manifest", "--manifest", $ManifestPath, "--zp", $ZpFile, "--zynx-bin", $ZynxC, "--zxpkg-bin", $ZxPkg, "--label", $PkgName)
+        if ($AllowZynxMismatch) {
+            $svArgs += "--allow-mismatch"
+        }
+        & $pyCmd @svArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Embedded manifest / engine compatibility check failed for '$PkgName' ($ZpFile)."
+        }
+        $checkedZpEngines[$cacheKey] = $true
+    }
+
     foreach ($dir in $pkgDirs) {
         $meta = Parse-Manifest -ManifestPath (Join-Path $dir.FullName "manifest.zm")
         $zpName = "$($meta.Name)-$($meta.Version).zp"
@@ -340,6 +381,10 @@ try {
         # 1. Cross-platform ZPX1 + ZXA1 contract check (target_id=0, LF, /, mode=0644, mtime=0, no binaries).
         Test-CrossPlatformZp -ZpPath $zpPath -ExpectedName $meta.Name
         Write-Host "[ok] Cross-platform ZPX1/ZXA1 layout verified for $($meta.Name)"
+
+        # 1b. Verify embedded ZXA1 manifest.zm [engines].zynx matches source and satisfies active toolchain.
+        $srcMfPath = Join-Path $dir.FullName "manifest.zm"
+        Test-ZpEngineManifest -PkgName $meta.Name -ManifestPath $srcMfPath -ZpFile $zpPath
 
         # 2. Determinism check: pack twice and compare with dist artifact.
         $p1 = Join-Path $WorkDir "$($meta.Name)-repro-1.zp"
@@ -367,6 +412,8 @@ try {
             if (-not (Test-Path $depZpPath -PathType Leaf)) {
                 throw "Built dependency not found: $depZpPath (required by $($meta.Name))"
             }
+            $depMfPath = Join-Path (Join-Path $PackagesRoot $depName) "manifest.zm"
+            Test-ZpEngineManifest -PkgName $depName -ManifestPath $depMfPath -ZpFile $depZpPath
             $depSha = (Get-FileHash -Path $depZpPath -Algorithm SHA256).Hash.ToLowerInvariant()
             & $ZxPkg import $depZpPath --dir $consumer --sha256 $depSha
             if ($LASTEXITCODE -ne 0) { throw "zxpkg import failed for dependency $depName of $($meta.Name)" }
@@ -428,16 +475,6 @@ fn main() => int {
         $zynxcVerLine = (& $ZynxC --version) -join " "
         $isLegacyBinfmt = $zynxcVerLine -match '0\.6\.0-alpha\.1\b'
         $verifyBinfmtPy = Join-Path $ZynxHome "scripts/verify_binfmt.py"
-        $pyCmd = ""
-        foreach ($cand in @("python3", "python")) {
-            if (Get-Command $cand -ErrorAction SilentlyContinue) {
-                & $cand -c "import sys" 2>$null | Out-Null
-                if ($LASTEXITCODE -eq 0) {
-                    $pyCmd = $cand
-                    break
-                }
-            }
-        }
 
         $hostBin = ""
         $builtBins = @()
