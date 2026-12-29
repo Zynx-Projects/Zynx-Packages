@@ -156,7 +156,9 @@ pub class UiApp {
             this.ui.imeDirty = false;
         }
         platformWindowPresent(this.window, &this.surface);
-        this.ui.dirty = false;
+        if !this.surface.hasDirty {
+            this.ui.dirty = false;
+        }
     }
 
     /// Rasterizes immediate-mode `ImContext.dl` onto `surface` and presents it.

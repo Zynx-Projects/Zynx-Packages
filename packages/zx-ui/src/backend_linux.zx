@@ -22,6 +22,7 @@ import "./platform";
 fn linSysRead() => int => if arch_id() == ARCH_ARM64 { 63 } else { 0 };
 fn linSysWrite() => int => if arch_id() == ARCH_ARM64 { 64 } else { 1 };
 fn linSysClose() => int => if arch_id() == ARCH_ARM64 { 57 } else { 3 };
+fn linSysOpenat() => int => if arch_id() == ARCH_ARM64 { 56 } else { 257 };
 fn linSysMmap() => int => if arch_id() == ARCH_ARM64 { 222 } else { 9 };
 fn linSysMunmap() => int => if arch_id() == ARCH_ARM64 { 215 } else { 11 };
 fn linSysSocket() => int => if arch_id() == ARCH_ARM64 { 198 } else { 41 };
@@ -29,6 +30,8 @@ fn linSysConnect() => int => if arch_id() == ARCH_ARM64 { 203 } else { 42 };
 fn linSysSendmsg() => int => if arch_id() == ARCH_ARM64 { 211 } else { 46 };
 fn linSysFtruncate() => int => if arch_id() == ARCH_ARM64 { 46 } else { 77 };
 fn linSysMemfdCreate() => int => if arch_id() == ARCH_ARM64 { 279 } else { 319 };
+
+val int LIN_AT_FDCWD = -100;
 
 fn linWaitFdReadable(int fd, int timeoutMs) => int {
     *u8 pfd = allocZeroed<u8>(8);
@@ -113,6 +116,10 @@ struct LinuxState {
     int curW;
     int curH;
     *PlatformWindow owner;
+}
+
+fn linReadU16Be(*u8 b, int off) => int {
+    return ((b[off] as int) << 8) | (b[off + 1] as int);
 }
 
 fn linReadI16Le(*u8 b, int off) => int {
@@ -271,7 +278,11 @@ fn wlCreateShmBuffers(*LinuxState st, int w, int h) => bool {
         st.shmFd = -1;
     }
     str mname = "zx-ui-shm";
-    int mfd = linux_syscall6(linSysMemfdCreate(), mname.ptr as int, 0, 0, 0, 0, 0);
+    *u8 cmname = allocZeroed<u8>(mname.len + 1);
+    if cmname == null { return false; }
+    copy_bytes(cmname, mname.ptr, mname.len);
+    int mfd = linux_syscall6(linSysMemfdCreate(), cmname as int, 1, 0, 0, 0, 0); // MFD_CLOEXEC
+    free(cmname);
     if mfd < 0 { return false; }
     if linux_syscall6(linSysFtruncate(), mfd, poolBytes, 0, 0, 0, 0) < 0 {
         linux_syscall6(linSysClose(), mfd, 0, 0, 0, 0, 0);
@@ -381,7 +392,11 @@ fn wlProcessPacket(*LinuxState st, int objId, int opcode, *u8 pay, int payLen) =
         wlSendMsg(st.sockFd, st.xdgWmBase, 3, pay, 4); // pong
     } else if objId == st.xdgSurface && opcode == 0 && payLen >= 4 {
         wlSendMsg(st.sockFd, st.xdgSurface, 4, pay, 4); // ack_configure
+        bool firstCfg = !st.configured;
         st.configured = true;
+        if firstCfg && win != null {
+            eventQueuePush(&win.events, evResize(win.width, win.height, win.scale));
+        }
     } else if objId == st.xdgToplevel && opcode == 0 && payLen >= 8 {
         int nw = zx_core::readU32Le(&pay[0]);
         int nh = zx_core::readU32Le(&pay[4]);
@@ -745,7 +760,106 @@ fn linOpenWayland(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
 
     linSetTitle(win, cfg.title);
     wlSendMsg(fd, st.wlSurface, 6, null, 0); // initial empty commit to trigger xdg_surface.configure
+    int cfgRounds = 0;
+    while cfgRounds < 8 && !st.configured && win.open {
+        linPoll(win, 50);
+        cfgRounds += 1;
+    }
     return Result::Ok(win);
+}
+
+fn x11ReadAuthFile(str path, str dnum, *u8 outName, *int outNameLen, *u8 outData, *int outDataLen) => bool {
+    if path.len == 0 { return false; }
+    *u8 cpath = allocZeroed<u8>(path.len + 1);
+    if cpath == null { return false; }
+    copy_bytes(cpath, path.ptr, path.len);
+    int fd = linux_syscall6(linSysOpenat(), LIN_AT_FDCWD, cpath as int, 0, 0, 0, 0);
+    free(cpath);
+    if fd < 0 { return false; }
+
+    int cap = 8192;
+    *u8 buf = alloc(cap);
+    if buf == null {
+        linux_syscall6(linSysClose(), fd, 0, 0, 0, 0, 0);
+        return false;
+    }
+    int total = 0;
+    while total < cap {
+        int n = linux_syscall6(linSysRead(), fd, (&buf[total]) as int, cap - total, 0, 0, 0);
+        if n == LIN_EINTR { continue; }
+        if n <= 0 { break; }
+        total += n;
+    }
+    linux_syscall6(linSysClose(), fd, 0, 0, 0, 0, 0);
+
+    int off = 0;
+    bool foundWild = false;
+    str wantName = "MIT-MAGIC-COOKIE-1";
+    while off + 4 <= total {
+        int family = linReadU16Be(buf, off);
+        int addrLen = linReadU16Be(buf, off + 2);
+        off += 4;
+        if off + addrLen + 2 > total { break; }
+        off += addrLen;
+        int numLen = linReadU16Be(buf, off);
+        off += 2;
+        if off + numLen + 2 > total { break; }
+        int numOff = off;
+        off += numLen;
+        int nameLen = linReadU16Be(buf, off);
+        off += 2;
+        if off + nameLen + 2 > total { break; }
+        int nameOff = off;
+        off += nameLen;
+        int dataLen = linReadU16Be(buf, off);
+        off += 2;
+        if off + dataLen > total { break; }
+        int dataOff = off;
+        off += dataLen;
+
+        bool famOk = family == 256 || family == 65535;
+        bool nameOk = nameLen == wantName.len && str_from_parts(&buf[nameOff], nameLen) == wantName;
+        bool exactNum = numLen == dnum.len && (numLen == 0 || str_from_parts(&buf[numOff], numLen) == dnum);
+        bool wildNum = numLen == 0;
+        if famOk && nameOk && nameLen <= 32 && dataLen <= 64 {
+            if exactNum {
+                copy_bytes(outName, &buf[nameOff], nameLen);
+                *outNameLen = nameLen;
+                copy_bytes(outData, &buf[dataOff], dataLen);
+                *outDataLen = dataLen;
+                free(buf);
+                return true;
+            }
+            if wildNum && !foundWild {
+                copy_bytes(outName, &buf[nameOff], nameLen);
+                *outNameLen = nameLen;
+                copy_bytes(outData, &buf[dataOff], dataLen);
+                *outDataLen = dataLen;
+                foundWild = true;
+            }
+        }
+    }
+    free(buf);
+    return foundWild;
+}
+
+fn x11LoadAuthCookie(str dnum, *u8 outName, *int outNameLen, *u8 outData, *int outDataLen) => bool {
+    *outNameLen = 0;
+    *outDataLen = 0;
+    str xauth = env_get("XAUTHORITY");
+    if xauth.len > 0 && x11ReadAuthFile(xauth, dnum, outName, outNameLen, outData, outDataLen) {
+        return true;
+    }
+    str home = env_get("HOME");
+    if home.len > 0 {
+        str fallback = linJoinPath(home, ".Xauthority");
+        if fallback.len > 0 {
+            bool ok = x11ReadAuthFile(fallback, dnum, outName, outNameLen, outData, outDataLen);
+            str_free(fallback);
+            if ok { return true; }
+        }
+    }
+    return false;
 }
 
 fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
@@ -770,9 +884,21 @@ fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
         return Result::Err(UiError::PlatformUnavailable("failed to connect to X11 Unix socket"));
     }
 
-    *u8 hello = allocZeroed<u8>(12);
+    *u8 authName = allocZeroed<u8>(32);
+    *u8 authData = allocZeroed<u8>(64);
+    int authNameLen = 0;
+    int authDataLen = 0;
+    if authName != null && authData != null {
+        x11LoadAuthCookie(dnum, authName, &authNameLen, authData, &authDataLen);
+    }
+    int authNamePad = wlPad4(authNameLen);
+    int authDataPad = wlPad4(authDataLen);
+    int helloLen = 12 + authNamePad + authDataPad;
+    *u8 hello = allocZeroed<u8>(helloLen);
     *u8 hdr = allocZeroed<u8>(8);
     if hello == null || hdr == null {
+        if authName != null { free(authName); }
+        if authData != null { free(authData); }
         if hello != null { free(hello); }
         if hdr != null { free(hdr); }
         linux_syscall6(linSysClose(), fd, 0, 0, 0, 0, 0);
@@ -781,7 +907,13 @@ fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     hello[0] = 108; // 'l' little-endian
     zx_core::writeU16Le(&hello[2], 11);
     zx_core::writeU16Le(&hello[4], 0);
-    bool sentHello = linSendAll(fd, hello, 12);
+    zx_core::writeU16Le(&hello[6], authNameLen);
+    zx_core::writeU16Le(&hello[8], authDataLen);
+    if authNameLen > 0 && authName != null { copy_bytes(&hello[12], authName, authNameLen); }
+    if authDataLen > 0 && authData != null { copy_bytes(&hello[12 + authNamePad], authData, authDataLen); }
+    if authName != null { free(authName); }
+    if authData != null { free(authData); }
+    bool sentHello = linSendAll(fd, hello, helloLen);
     free(hello);
     if !sentHello || !linReadExact(fd, hdr, 8) || hdr[0] != 1 {
         free(hdr);
