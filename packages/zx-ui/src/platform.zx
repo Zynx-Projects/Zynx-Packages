@@ -113,6 +113,8 @@ pub struct PlatformWindow {
     fn(*PlatformWindow, int) => void pollFn;
     fn(*PlatformWindow, str) => void setTitleFn;
     fn(*PlatformWindow, Rect) => void setImeRectFn;
+    fn(*PlatformWindow) => str clipboardGetFn;
+    fn(*PlatformWindow, str) => void clipboardSetFn;
 }
 
 pub fn platformWindowHeadless(int width, int height, float scale) => PlatformWindow {
@@ -129,6 +131,8 @@ pub fn platformWindowHeadless(int width, int height, float scale) => PlatformWin
         pollFn: null,
         setTitleFn: null,
         setImeRectFn: null,
+        clipboardGetFn: null,
+        clipboardSetFn: null,
     };
 }
 
@@ -169,4 +173,18 @@ pub fn platformWindowSetImeRect(*PlatformWindow w, Rect r) => void {
     if w == null || !w.open || w.setImeRectFn == null { return; }
     fn(*PlatformWindow, Rect) => void sf = w.setImeRectFn;
     sf(w, r);
+}
+
+/// Reads plain UTF-8 text from the OS clipboard. Non-empty strings are heap-owned (caller calls `str_free`).
+pub fn platformWindowGetClipboard(*PlatformWindow w) => str {
+    if w == null || !w.open || w.clipboardGetFn == null { return ""; }
+    fn(*PlatformWindow) => str gf = w.clipboardGetFn;
+    return gf(w);
+}
+
+/// Writes plain UTF-8 text to the OS clipboard.
+pub fn platformWindowSetClipboard(*PlatformWindow w, str text) => void {
+    if w == null || !w.open || w.clipboardSetFn == null { return; }
+    fn(*PlatformWindow, str) => void sf = w.clipboardSetFn;
+    sf(w, text);
 }

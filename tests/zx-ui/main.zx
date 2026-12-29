@@ -488,6 +488,72 @@ fn testExtendedUiFeatures() => bool {
     return true;
 }
 
+*u8 g_test_clip_buf = null;
+int g_test_clip_len = 0;
+
+fn testClipGet(*u8 raw) => str {
+    if g_test_clip_buf == null || g_test_clip_len <= 0 { return ""; }
+    *u8 out = alloc(g_test_clip_len + 1);
+    if out == null { return ""; }
+    copy_bytes(out, g_test_clip_buf, g_test_clip_len);
+    out[g_test_clip_len] = 0;
+    return str_from_parts(out, g_test_clip_len);
+}
+
+fn testClipSet(*u8 raw, str text) => void {
+    if g_test_clip_buf != null {
+        free(g_test_clip_buf);
+        g_test_clip_buf = null;
+        g_test_clip_len = 0;
+    }
+    if text.len <= 0 { return; }
+    *u8 nb = alloc(text.len + 1);
+    if nb == null { return; }
+    copy_bytes(nb, text.ptr, text.len);
+    nb[text.len] = 0;
+    g_test_clip_buf = nb;
+    g_test_clip_len = text.len;
+}
+
+fn testClipboardAndSelection() => bool {
+    UiContext ctx = uiContextNew(240.0, 120.0, themeLight());
+    defer uiContextFree(&ctx);
+    uiSetClipboardCallbacks(&ctx, testClipGet, testClipSet, null);
+    uiBeginTree(&ctx);
+    uiTextInput(&ctx, 801, "hint", 180.0);
+    uiLayout(&ctx);
+    ctx.focusedKey = 801;
+    uiSetInputText(&ctx, 801, "Hello");
+    // Cmd+A then Cmd+C
+    uiDispatchEvent(&ctx, evKeyDown(KEY_A, MOD_META));
+    uiDispatchEvent(&ctx, evKeyDown(KEY_C, MOD_META));
+    if g_test_clip_buf == null || str_from_parts(g_test_clip_buf, g_test_clip_len) != "Hello" {
+        printf("FAIL Cmd+A/C\n");
+        return false;
+    }
+    // Render with active selection highlight
+    uiRenderToDisplayList(&ctx);
+    // Cmd+X clears input and copies
+    uiDispatchEvent(&ctx, evKeyDown(KEY_X, MOD_META));
+    if uiGetInputText(&ctx, 801) != "" {
+        printf("FAIL Cmd+X\n");
+        return false;
+    }
+    // Ctrl+V pastes twice ("HelloHello") with newline sanitized to space
+    testClipSet(null, "Hi\nGo");
+    uiDispatchEvent(&ctx, evKeyDown(KEY_V, MOD_CTRL));
+    if uiGetInputText(&ctx, 801) != "Hi Go" {
+        printf("FAIL Ctrl+V paste\n");
+        return false;
+    }
+    if g_test_clip_buf != null {
+        free(g_test_clip_buf);
+        g_test_clip_buf = null;
+        g_test_clip_len = 0;
+    }
+    return true;
+}
+
 fn main() => int {
     if !testGeometryAndColor() { return 1; }
     if !testFlexLayout() { return 2; }
@@ -496,6 +562,7 @@ fn main() => int {
     if !testSafetyEdges() { return 5; }
     if !testNativeBevelAndPress() { return 6; }
     if !testExtendedUiFeatures() { return 7; }
+    if !testClipboardAndSelection() { return 8; }
     printf("zx-ui: OK\n");
     return 0;
 }

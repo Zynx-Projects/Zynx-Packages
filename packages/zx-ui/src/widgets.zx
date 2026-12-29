@@ -30,6 +30,7 @@ pub struct TextInputState {
     int len;
     int cap;
     int cursor;
+    int selAnchor;
     *u8 preeditBuf;
     int preeditLen;
     int preeditCap;
@@ -63,6 +64,9 @@ pub struct UiContext {
     bool imeDirty;
     Rect imeRect;
     *u8 utf8Scratch;
+    fn(*u8) => str clipboardGetFn;
+    fn(*u8, str) => void clipboardSetFn;
+    *u8 clipboardUserData;
 
     // Persistent widget states across frames
     *TextInputState inputs;
@@ -240,6 +244,9 @@ pub fn uiContextNew(float width, float height, Theme theme) => UiContext {
         imeDirty: false,
         imeRect: rectNew(0.0, 0.0, 0.0, 0.0),
         utf8Scratch: null,
+        clipboardGetFn: null,
+        clipboardSetFn: null,
+        clipboardUserData: null,
         inputs: null,
         inputsLen: 0,
         inputsCap: 0,
@@ -292,6 +299,17 @@ pub fn uiContextFree(*UiContext ctx) => void {
     ctx.activeKey = 0;
     ctx.focusedKey = 0;
     ctx.lastImeKey = 0;
+    ctx.clipboardGetFn = null;
+    ctx.clipboardSetFn = null;
+    ctx.clipboardUserData = null;
+}
+
+/// Attaches platform or test clipboard hooks used by `TextInput` for `Ctrl`/`Cmd` + `C`/`V`/`X`.
+pub fn uiSetClipboardCallbacks(*UiContext ctx, fn(*u8) => str getFn, fn(*u8, str) => void setFn, *u8 userData) => void {
+    if ctx == null { return; }
+    ctx.clipboardGetFn = getFn;
+    ctx.clipboardSetFn = setFn;
+    ctx.clipboardUserData = userData;
 }
 
 /// Releases persistent `TextInput` / `ScrollView` entries whose keys are absent from the current tree.
@@ -390,6 +408,7 @@ fn uiFindOrCreateInput(*UiContext ctx, int key, str initial) => int {
         len: initial.len,
         cap: cap,
         cursor: initial.len,
+        selAnchor: -1,
         preeditBuf: null,
         preeditLen: 0,
         preeditCap: 0,
@@ -449,6 +468,7 @@ pub fn uiSetInputText(*UiContext ctx, int key, str value) => void {
     ctx.inputs[idx].buf[value.len] = 0;
     ctx.inputs[idx].len = value.len;
     ctx.inputs[idx].cursor = value.len;
+    ctx.inputs[idx].selAnchor = -1;
     ctx.dirty = true;
 }
 
@@ -824,6 +844,19 @@ fn emitNode(*UiContext ctx, int id) => void {
         bool hasPreedit = idx >= 0 && ctx.inputs[idx].preeditLen > 0 && ctx.inputs[idx].preeditBuf != null;
         if valTxt.len > 0 || hasPreedit {
             int curPos = if idx >= 0 { clampInt(ctx.inputs[idx].cursor, 0, ctx.inputs[idx].len) } else { 0 };
+            if isFocused && !n.style.disabled && idx >= 0 && !hasPreedit {
+                bool hasSel = false;
+                int selA = 0;
+                int selB = 0;
+                hasSel, selA, selB = inputSelRange(&ctx.inputs[idx]);
+                if hasSel {
+                    str beforeSel = if selA > 0 { str_from_parts(ctx.inputs[idx].buf, selA) } else { "" };
+                    str selTxt = str_from_parts(&ctx.inputs[idx].buf[selA], selB - selA);
+                    float sx = tx + measureText(beforeSel, n.style.fontSize).width;
+                    float sw = measureText(selTxt, n.style.fontSize).width;
+                    dlFillRect(&ctx.dl, rectNew(sx, ty - 1.0, sw, fm.cellH + 2.0), colorWithAlpha(ctx.theme.accent, 96));
+                }
+            }
             if hasPreedit && isFocused {
                 str left = if curPos > 0 { str_from_parts(ctx.inputs[idx].buf, curPos) } else { "" };
                 str pre = str_from_parts(ctx.inputs[idx].preeditBuf, ctx.inputs[idx].preeditLen);
@@ -1019,20 +1052,51 @@ fn updateSliderFromX(*UiContext ctx, int nodeId, float px) => void {
     uiPushAction(ctx, UiAction { kind: ACTION_SLIDE, key: n.key, boolVal: false, floatVal: nv });
 }
 
-fn inputInsertCodepoint(*UiContext ctx, int idx, int cp) => void {
-    if cp < 32 || cp == 127 || (cp >= 0xD800 && cp <= 0xDFFF) { return; }
-    if ctx.utf8Scratch == null {
-        ctx.utf8Scratch = alloc(8);
-        if ctx.utf8Scratch == null { return; }
+fn inputSelRange(*TextInputState inp) => (bool, int, int) {
+    if inp == null || inp.selAnchor < 0 || inp.len <= 0 {
+        return (false, 0, 0);
     }
-    int nbytes = uiEncodeUtf8(cp, ctx.utf8Scratch);
-    if nbytes <= 0 { return; }
+    int a = clampInt(inp.selAnchor, 0, inp.len);
+    int b = clampInt(inp.cursor, 0, inp.len);
+    if a == b {
+        return (false, a, b);
+    }
+    if a < b { return (true, a, b); }
+    return (true, b, a);
+}
+
+fn inputDeleteSelection(*UiContext ctx, int idx) => bool {
+    bool hasSel = false;
+    int s0 = 0;
+    int s1 = 0;
+    hasSel, s0, s1 = inputSelRange(&ctx.inputs[idx]);
+    if !hasSel { return false; }
+    int delLen = s1 - s0;
+    int i = s0;
+    while i + delLen < ctx.inputs[idx].len {
+        ctx.inputs[idx].buf[i] = ctx.inputs[idx].buf[i + delLen];
+        i += 1;
+    }
+    ctx.inputs[idx].len -= delLen;
+    ctx.inputs[idx].cursor = s0;
+    ctx.inputs[idx].selAnchor = -1;
+    ctx.inputs[idx].buf[ctx.inputs[idx].len] = 0;
+    uiPushAction(ctx, UiAction { kind: ACTION_TEXT_CHANGE, key: ctx.inputs[idx].key, boolVal: false, floatVal: 0.0 });
+    return true;
+}
+
+fn inputInsertBytes(*UiContext ctx, int idx, *u8 data, int nbytes) => bool {
+    if data == null || nbytes <= 0 { return false; }
     int need = ctx.inputs[idx].len + nbytes + 1;
+    if need <= ctx.inputs[idx].len { return false; }
     if need > ctx.inputs[idx].cap {
-        int ncap = ctx.inputs[idx].cap * 2;
-        if ncap < need { ncap = need + 32; }
+        int ncap = if ctx.inputs[idx].cap > 0 { ctx.inputs[idx].cap } else { 64 };
+        while ncap < need {
+            if ncap > (1 << 29) { return false; }
+            ncap = ncap * 2;
+        }
         *u8 next = realloc_bytes(ctx.inputs[idx].buf, ncap);
-        if next == null { return; }
+        if next == null { return false; }
         ctx.inputs[idx].buf = next;
         ctx.inputs[idx].cap = ncap;
     }
@@ -1044,17 +1108,72 @@ fn inputInsertCodepoint(*UiContext ctx, int idx, int cp) => void {
     }
     int k = 0;
     while k < nbytes {
-        ctx.inputs[idx].buf[cur + k] = ctx.utf8Scratch[k];
+        ctx.inputs[idx].buf[cur + k] = data[k];
         k += 1;
     }
     ctx.inputs[idx].len += nbytes;
     ctx.inputs[idx].cursor = cur + nbytes;
+    ctx.inputs[idx].selAnchor = -1;
     ctx.inputs[idx].buf[ctx.inputs[idx].len] = 0;
     ctx.inputs[idx].preeditLen = 0;
-    uiPushAction(ctx, UiAction { kind: ACTION_TEXT_CHANGE, key: ctx.inputs[idx].key, boolVal: false, floatVal: 0.0 });
+    return true;
+}
+
+fn inputInsertCodepoint(*UiContext ctx, int idx, int cp) => void {
+    if cp < 32 || cp == 127 || (cp >= 0xD800 && cp <= 0xDFFF) { return; }
+    inputDeleteSelection(ctx, idx);
+    if ctx.utf8Scratch == null {
+        ctx.utf8Scratch = alloc(8);
+        if ctx.utf8Scratch == null { return; }
+    }
+    int nbytes = uiEncodeUtf8(cp, ctx.utf8Scratch);
+    if nbytes <= 0 { return; }
+    if inputInsertBytes(ctx, idx, ctx.utf8Scratch, nbytes) {
+        uiPushAction(ctx, UiAction { kind: ACTION_TEXT_CHANGE, key: ctx.inputs[idx].key, boolVal: false, floatVal: 0.0 });
+    }
+}
+
+fn inputPasteText(*UiContext ctx, int idx, str text) => void {
+    if text.len <= 0 { return; }
+    inputDeleteSelection(ctx, idx);
+    *u8 cleaned = alloc(text.len + 1);
+    if cleaned == null { return; }
+    if ctx.utf8Scratch == null {
+        ctx.utf8Scratch = alloc(8);
+        if ctx.utf8Scratch == null {
+            free(cleaned);
+            return;
+        }
+    }
+    int outLen = 0;
+    int pos = 0;
+    while pos < text.len {
+        int cp = 0;
+        int next = pos;
+        cp, next = uiDecodeUtf8(text, pos);
+        pos = next;
+        if cp == 10 || cp == 13 || cp == 9 {
+            cleaned[outLen] = 32;
+            outLen += 1;
+        } else if cp >= 32 && cp != 127 && cp != 0xFFFD && !(cp >= 0xD800 && cp <= 0xDFFF) {
+            int nb = uiEncodeUtf8(cp, ctx.utf8Scratch);
+            int k = 0;
+            while k < nb {
+                cleaned[outLen + k] = ctx.utf8Scratch[k];
+                k += 1;
+            }
+            outLen += nb;
+        }
+    }
+    bool ok = inputInsertBytes(ctx, idx, cleaned, outLen);
+    free(cleaned);
+    if ok {
+        uiPushAction(ctx, UiAction { kind: ACTION_TEXT_CHANGE, key: ctx.inputs[idx].key, boolVal: false, floatVal: 0.0 });
+    }
 }
 
 fn inputBackspace(*UiContext ctx, int idx) => void {
+    if inputDeleteSelection(ctx, idx) { return; }
     int cur = ctx.inputs[idx].cursor;
     if cur <= 0 || ctx.inputs[idx].len <= 0 { return; }
     int start = cur - 1;
@@ -1069,11 +1188,13 @@ fn inputBackspace(*UiContext ctx, int idx) => void {
     }
     ctx.inputs[idx].len -= delLen;
     ctx.inputs[idx].cursor = start;
+    ctx.inputs[idx].selAnchor = -1;
     ctx.inputs[idx].buf[ctx.inputs[idx].len] = 0;
     uiPushAction(ctx, UiAction { kind: ACTION_TEXT_CHANGE, key: ctx.inputs[idx].key, boolVal: false, floatVal: 0.0 });
 }
 
 fn inputDelete(*UiContext ctx, int idx) => void {
+    if inputDeleteSelection(ctx, idx) { return; }
     int cur = ctx.inputs[idx].cursor;
     if cur >= ctx.inputs[idx].len { return; }
     int next = cur + 1;
@@ -1087,6 +1208,7 @@ fn inputDelete(*UiContext ctx, int idx) => void {
         i += 1;
     }
     ctx.inputs[idx].len -= delLen;
+    ctx.inputs[idx].selAnchor = -1;
     ctx.inputs[idx].buf[ctx.inputs[idx].len] = 0;
     uiPushAction(ctx, UiAction { kind: ACTION_TEXT_CHANGE, key: ctx.inputs[idx].key, boolVal: false, floatVal: 0.0 });
 }
@@ -1226,13 +1348,61 @@ pub fn uiDispatchEvent(*UiContext ctx, UiEvent ev) => void {
                 } else if fnNode.kind == NODE_TEXT_INPUT {
                     int idx = uiFindOrCreateInput(ctx, fnNode.key, "");
                     if idx >= 0 {
-                        if key == KEY_BACKSPACE {
+                        bool cmdOrCtrl = (mods & (MOD_CTRL | MOD_META)) != 0;
+                        bool shiftHeld = (mods & MOD_SHIFT) != 0;
+                        if cmdOrCtrl && key == KEY_A {
+                            ctx.inputs[idx].selAnchor = 0;
+                            ctx.inputs[idx].cursor = ctx.inputs[idx].len;
+                            ctx.dirty = true;
+                        } else if cmdOrCtrl && key == KEY_C {
+                            bool hasSel = false; int s0 = 0; int s1 = 0;
+                            hasSel, s0, s1 = inputSelRange(&ctx.inputs[idx]);
+                            if hasSel && ctx.clipboardSetFn != null {
+                                fn(*u8, str) => void sf = ctx.clipboardSetFn;
+                                sf(ctx.clipboardUserData, str_from_parts(&ctx.inputs[idx].buf[s0], s1 - s0));
+                            }
+                        } else if cmdOrCtrl && key == KEY_X {
+                            bool hasSel = false; int s0 = 0; int s1 = 0;
+                            hasSel, s0, s1 = inputSelRange(&ctx.inputs[idx]);
+                            if hasSel {
+                                if ctx.clipboardSetFn != null {
+                                    fn(*u8, str) => void sf = ctx.clipboardSetFn;
+                                    sf(ctx.clipboardUserData, str_from_parts(&ctx.inputs[idx].buf[s0], s1 - s0));
+                                }
+                                inputDeleteSelection(ctx, idx);
+                            }
+                        } else if cmdOrCtrl && key == KEY_V {
+                            if ctx.clipboardGetFn != null {
+                                fn(*u8) => str gf = ctx.clipboardGetFn;
+                                str pasted = gf(ctx.clipboardUserData);
+                                if pasted.len > 0 {
+                                    inputPasteText(ctx, idx, pasted);
+                                    str_free(pasted);
+                                }
+                            }
+                        } else if key == KEY_BACKSPACE {
                             inputBackspace(ctx, idx);
                         } else if key == KEY_DELETE {
                             inputDelete(ctx, idx);
                         } else if key == KEY_LEFT {
                             int cur = ctx.inputs[idx].cursor;
-                            if cur > 0 {
+                            if shiftHeld && ctx.inputs[idx].selAnchor < 0 {
+                                ctx.inputs[idx].selAnchor = cur;
+                            }
+                            if !shiftHeld {
+                                bool hasSel = false; int s0 = 0; int s1 = 0;
+                                hasSel, s0, s1 = inputSelRange(&ctx.inputs[idx]);
+                                if hasSel {
+                                    ctx.inputs[idx].cursor = s0;
+                                    ctx.inputs[idx].selAnchor = -1;
+                                    ctx.dirty = true;
+                                } else if cur > 0 {
+                                    cur -= 1;
+                                    while cur > 0 && ((ctx.inputs[idx].buf[cur] as int) & 0xC0) == 0x80 { cur -= 1; }
+                                    ctx.inputs[idx].cursor = cur;
+                                    ctx.dirty = true;
+                                }
+                            } else if cur > 0 {
                                 cur -= 1;
                                 while cur > 0 && ((ctx.inputs[idx].buf[cur] as int) & 0xC0) == 0x80 { cur -= 1; }
                                 ctx.inputs[idx].cursor = cur;
@@ -1240,16 +1410,36 @@ pub fn uiDispatchEvent(*UiContext ctx, UiEvent ev) => void {
                             }
                         } else if key == KEY_RIGHT {
                             int cur = ctx.inputs[idx].cursor;
-                            if cur < ctx.inputs[idx].len {
+                            if shiftHeld && ctx.inputs[idx].selAnchor < 0 {
+                                ctx.inputs[idx].selAnchor = cur;
+                            }
+                            if !shiftHeld {
+                                bool hasSel = false; int s0 = 0; int s1 = 0;
+                                hasSel, s0, s1 = inputSelRange(&ctx.inputs[idx]);
+                                if hasSel {
+                                    ctx.inputs[idx].cursor = s1;
+                                    ctx.inputs[idx].selAnchor = -1;
+                                    ctx.dirty = true;
+                                } else if cur < ctx.inputs[idx].len {
+                                    cur += 1;
+                                    while cur < ctx.inputs[idx].len && ((ctx.inputs[idx].buf[cur] as int) & 0xC0) == 0x80 { cur += 1; }
+                                    ctx.inputs[idx].cursor = cur;
+                                    ctx.dirty = true;
+                                }
+                            } else if cur < ctx.inputs[idx].len {
                                 cur += 1;
                                 while cur < ctx.inputs[idx].len && ((ctx.inputs[idx].buf[cur] as int) & 0xC0) == 0x80 { cur += 1; }
                                 ctx.inputs[idx].cursor = cur;
                                 ctx.dirty = true;
                             }
                         } else if key == KEY_HOME {
+                            if shiftHeld && ctx.inputs[idx].selAnchor < 0 { ctx.inputs[idx].selAnchor = ctx.inputs[idx].cursor; }
+                            else if !shiftHeld { ctx.inputs[idx].selAnchor = -1; }
                             ctx.inputs[idx].cursor = 0;
                             ctx.dirty = true;
                         } else if key == KEY_END {
+                            if shiftHeld && ctx.inputs[idx].selAnchor < 0 { ctx.inputs[idx].selAnchor = ctx.inputs[idx].cursor; }
+                            else if !shiftHeld { ctx.inputs[idx].selAnchor = -1; }
                             ctx.inputs[idx].cursor = ctx.inputs[idx].len;
                             ctx.dirty = true;
                         } else if key == KEY_ENTER {

@@ -8,8 +8,8 @@
 //! both emitting the exact same reusable `DisplayList` into a deterministic pure-Zynx `ARGB8888`
 //! software rasterizer (`Surface`), presented by native platform backends:
 //! - Windows x64: Win32 (`user32.dll` / `gdi32.dll` via `std/ffi` + `@export("c")` WndProc + `ffi_call_abi`) — **live-verified**;
-//! - Linux x64: static ELF64 pure-Zynx `AF_UNIX` Wayland (`wl_shm`) with X11 wire protocol fallback — **experimental (compile/format-verified only; pending live verification)**;
-//! - macOS ARM64: AppKit / CoreGraphics (`objc_msgSend` via `ffi_call_abi` / `ffi_call_abi_f64`) — **experimental (compile/format-verified only; pending live verification)**.
+//! - Linux x64 / ARM64: static ELF64 pure-Zynx `AF_UNIX` Wayland (`wl_shm`) with X11 wire protocol fallback (`arch_id()` syscall dispatch, `ppoll` on ARM64) — **ARM64 headless + mock wire-protocol verified; live compositor pending**;
+//! - macOS ARM64: AppKit / CoreGraphics (`objc_msgSend`, multi-window associated objects, `NSInvocation`, `NSWindowDelegate`, `NSMenu`, `NSTextInputClient` CJK IME, `NSPasteboard`) — **live-verified on macOS ARM64**.
 
 import "std/mem";
 import "std/os";
@@ -39,6 +39,16 @@ pub fn openNativeWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
         return macosOpenWindow(cfg);
     }
     return Result::Err(UiError::PlatformUnavailable("unsupported operating system"));
+}
+
+fn uiAppClipGet(*u8 raw) => str {
+    if raw == null { return ""; }
+    return platformWindowGetClipboard(raw as *PlatformWindow);
+}
+
+fn uiAppClipSet(*u8 raw, str text) => void {
+    if raw == null { return; }
+    platformWindowSetClipboard(raw as *PlatformWindow, text);
 }
 
 /// High-level RAII application shell owning the active window, software surface,
@@ -78,12 +88,16 @@ pub class UiApp {
         this.surface = surfaceNew(if pw < 1 { 1 } else { pw }, if ph < 1 { 1 } else { ph });
         this.ui = uiContextNew(cfg.width as float, cfg.height as float, th);
         this.ui.scale = sc;
+        uiSetClipboardCallbacks(&this.ui, uiAppClipGet, uiAppClipSet, this.window as *u8);
         this.im = imContextNew(cfg.width as float, cfg.height as float, th);
         this.im.scale = sc;
     }
 
     ~UiApp() {
         // Close window BEFORE freeing surface pixels so WM_DESTROY/WM_PAINT cannot observe freed memory.
+        this.ui.clipboardGetFn = null;
+        this.ui.clipboardSetFn = null;
+        this.ui.clipboardUserData = null;
         if this.ownsWindow && this.window != null {
             platformWindowClose(this.window);
             free(this.window as *u8);

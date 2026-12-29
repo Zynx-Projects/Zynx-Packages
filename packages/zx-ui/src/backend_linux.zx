@@ -1,4 +1,4 @@
-//! Linux x64 static ELF64 pure-Zynx window backend (`linux_syscall6`, zero `dlopen`, zero C libs).
+//! Linux x64 / ARM64 static ELF64 pure-Zynx window backend (`linux_syscall6`, zero `dlopen`, zero C libs).
 //! Connects directly over `AF_UNIX` to:
 //! 1. Wayland compositor (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`) using double-buffered `wl_shm`
 //!    (`memfd_create` + `wl_buffer.release`), `wl_seat.capabilities`, pointer coordinate tracking,
@@ -7,8 +7,8 @@
 //!    16 KiB `PutImage` cap, `KeyPress`/`KeyRelease`/`Expose`/`LeaveNotify`/`FocusIn`/`FocusOut`/
 //!    `WM_DELETE_WINDOW`, button detail/wheel, signed i16 coords, and `ChangeProperty` `WM_NAME`.
 //!
-//! Runtime note: live Linux desktop verification is pending on a Linux x64 Wayland/X11 host;
-//! this module is experimental (compile/format-verified only on Windows).
+//! Runtime note: Linux ARM64 (`aarch64`) headless and mock Wayland/X11 wire-protocol verified on
+//! Debian 13; real desktop compositor verification is pending. Syscalls dispatch per `arch_id()`.
 
 import "std/mem";
 import "std/os";
@@ -18,18 +18,45 @@ import "./core";
 import "./raster";
 import "./platform";
 
-// Linux x86-64 syscall numbers
-val int LIN_SYS_READ = 0;
-val int LIN_SYS_WRITE = 1;
-val int LIN_SYS_CLOSE = 3;
-val int LIN_SYS_POLL = 7;
-val int LIN_SYS_MMAP = 9;
-val int LIN_SYS_MUNMAP = 11;
-val int LIN_SYS_SOCKET = 41;
-val int LIN_SYS_CONNECT = 42;
-val int LIN_SYS_SENDMSG = 46;
-val int LIN_SYS_FTRUNCATE = 77;
-val int LIN_SYS_MEMFD_CREATE = 319;
+// Linux syscall numbers dispatched per architecture (`x86_64` vs `aarch64` asm-generic unistd.h).
+fn linSysRead() => int => if arch_id() == ARCH_ARM64 { 63 } else { 0 };
+fn linSysWrite() => int => if arch_id() == ARCH_ARM64 { 64 } else { 1 };
+fn linSysClose() => int => if arch_id() == ARCH_ARM64 { 57 } else { 3 };
+fn linSysMmap() => int => if arch_id() == ARCH_ARM64 { 222 } else { 9 };
+fn linSysMunmap() => int => if arch_id() == ARCH_ARM64 { 215 } else { 11 };
+fn linSysSocket() => int => if arch_id() == ARCH_ARM64 { 198 } else { 41 };
+fn linSysConnect() => int => if arch_id() == ARCH_ARM64 { 203 } else { 42 };
+fn linSysSendmsg() => int => if arch_id() == ARCH_ARM64 { 211 } else { 46 };
+fn linSysFtruncate() => int => if arch_id() == ARCH_ARM64 { 46 } else { 77 };
+fn linSysMemfdCreate() => int => if arch_id() == ARCH_ARM64 { 279 } else { 319 };
+
+fn linWaitFdReadable(int fd, int timeoutMs) => int {
+    *u8 pfd = allocZeroed<u8>(8);
+    if pfd == null { return -1; }
+    zx_core::writeU32Le(&pfd[0], fd);
+    zx_core::writeU16Le(&pfd[4], LIN_POLLIN);
+    int ready = 0;
+    if arch_id() == ARCH_ARM64 {
+        // aarch64 has no legacy `poll`; use `ppoll(fds, nfds, tmo_p, sigmask, sigsetsize=8)` (sys 73).
+        if timeoutMs < 0 {
+            ready = linux_syscall6(73, pfd as int, 1, 0, 0, 8, 0);
+        } else {
+            *u8 ts = allocZeroed<u8>(16);
+            if ts == null {
+                free(pfd);
+                return -1;
+            }
+            zx_core::writeI64Le(&ts[0], timeoutMs / 1000);
+            zx_core::writeI64Le(&ts[8], (timeoutMs % 1000) * 1000000);
+            ready = linux_syscall6(73, pfd as int, 1, ts as int, 0, 8, 0);
+            free(ts);
+        }
+    } else {
+        ready = linux_syscall6(7, pfd as int, 1, timeoutMs, 0, 0, 0);
+    }
+    free(pfd);
+    return ready;
+}
 
 val int LIN_AF_UNIX = 1;
 val int LIN_SOCK_STREAM = 1;
@@ -96,22 +123,30 @@ fn linReadI16Le(*u8 b, int off) => int {
     return u;
 }
 
+fn linReadI32Le(*u8 b, int off) => int {
+    int u = zx_core::readU32Le(&b[off]);
+    if (u & 0x80000000) != 0 {
+        return u - 0x100000000;
+    }
+    return u;
+}
+
 fn linConnectUnix(str path) => int {
     if path.len == 0 || path.len >= 107 { return -1; }
-    int fd = linux_syscall6(LIN_SYS_SOCKET, LIN_AF_UNIX, LIN_SOCK_STREAM, 0, 0, 0, 0);
+    int fd = linux_syscall6(linSysSocket(), LIN_AF_UNIX, LIN_SOCK_STREAM, 0, 0, 0, 0);
     if fd < 0 { return -1; }
     *u8 addr = allocZeroed<u8>(110);
     if addr == null {
-        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        linux_syscall6(linSysClose(), fd, 0, 0, 0, 0, 0);
         return -1;
     }
     zx_core::writeU16Le(&addr[0], LIN_AF_UNIX);
     copy_bytes(&addr[2], path.ptr, path.len);
     addr[2 + path.len] = 0;
-    int rc = linux_syscall6(LIN_SYS_CONNECT, fd, addr as int, 2 + path.len + 1, 0, 0, 0);
+    int rc = linux_syscall6(linSysConnect(), fd, addr as int, 2 + path.len + 1, 0, 0, 0);
     free(addr);
     if rc < 0 {
-        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        linux_syscall6(linSysClose(), fd, 0, 0, 0, 0, 0);
         return -1;
     }
     return fd;
@@ -120,7 +155,7 @@ fn linConnectUnix(str path) => int {
 fn linSendAll(int fd, *u8 data, int len) => bool {
     int sent = 0;
     while sent < len {
-        int n = linux_syscall6(LIN_SYS_WRITE, fd, (&data[sent]) as int, len - sent, 0, 0, 0);
+        int n = linux_syscall6(linSysWrite(), fd, (&data[sent]) as int, len - sent, 0, 0, 0);
         if n == LIN_EINTR { continue; }
         if n <= 0 { return false; }
         sent += n;
@@ -131,7 +166,7 @@ fn linSendAll(int fd, *u8 data, int len) => bool {
 fn linReadExact(int fd, *u8 out, int len) => bool {
     int got = 0;
     while got < len {
-        int n = linux_syscall6(LIN_SYS_READ, fd, (&out[got]) as int, len - got, 0, 0, 0);
+        int n = linux_syscall6(linSysRead(), fd, (&out[got]) as int, len - got, 0, 0, 0);
         if n == LIN_EINTR { continue; }
         if n <= 0 { return false; }
         got += n;
@@ -184,9 +219,9 @@ fn wlSendMsgWithFd(int fd, int objId, int opcode, *u8 payload, int payLen, int p
     zx_core::writeU64Le(&hdr[32], cmsg as int);
     zx_core::writeU64Le(&hdr[40], 24);
 
-    int rc = linux_syscall6(LIN_SYS_SENDMSG, fd, hdr as int, 0, 0, 0, 0);
+    int rc = linux_syscall6(linSysSendmsg(), fd, hdr as int, 0, 0, 0, 0);
     while rc == LIN_EINTR {
-        rc = linux_syscall6(LIN_SYS_SENDMSG, fd, hdr as int, 0, 0, 0, 0);
+        rc = linux_syscall6(linSysSendmsg(), fd, hdr as int, 0, 0, 0, 0);
     }
     free(hdr);
     free(cmsg);
@@ -227,24 +262,24 @@ fn wlCreateShmBuffers(*LinuxState st, int w, int h) => bool {
     if frameBytes <= 0 || poolBytes <= 0 { return false; }
 
     if st.shmMap != null && st.shmSize > 0 {
-        linux_syscall6(LIN_SYS_MUNMAP, st.shmMap as int, st.shmSize, 0, 0, 0, 0);
+        linux_syscall6(linSysMunmap(), st.shmMap as int, st.shmSize, 0, 0, 0, 0);
         st.shmMap = null;
         st.shmSize = 0;
     }
     if st.shmFd >= 0 {
-        linux_syscall6(LIN_SYS_CLOSE, st.shmFd, 0, 0, 0, 0, 0);
+        linux_syscall6(linSysClose(), st.shmFd, 0, 0, 0, 0, 0);
         st.shmFd = -1;
     }
     str mname = "zx-ui-shm";
-    int mfd = linux_syscall6(LIN_SYS_MEMFD_CREATE, mname.ptr as int, 0, 0, 0, 0, 0);
+    int mfd = linux_syscall6(linSysMemfdCreate(), mname.ptr as int, 0, 0, 0, 0, 0);
     if mfd < 0 { return false; }
-    if linux_syscall6(LIN_SYS_FTRUNCATE, mfd, poolBytes, 0, 0, 0, 0) < 0 {
-        linux_syscall6(LIN_SYS_CLOSE, mfd, 0, 0, 0, 0, 0);
+    if linux_syscall6(linSysFtruncate(), mfd, poolBytes, 0, 0, 0, 0) < 0 {
+        linux_syscall6(linSysClose(), mfd, 0, 0, 0, 0, 0);
         return false;
     }
-    int mapAddr = linux_syscall6(LIN_SYS_MMAP, 0, poolBytes, LIN_PROT_READ_WRITE, LIN_MAP_SHARED, mfd, 0);
+    int mapAddr = linux_syscall6(linSysMmap(), 0, poolBytes, LIN_PROT_READ_WRITE, LIN_MAP_SHARED, mfd, 0);
     if mapAddr < 0 && mapAddr >= -4095 {
-        linux_syscall6(LIN_SYS_CLOSE, mfd, 0, 0, 0, 0, 0);
+        linux_syscall6(linSysClose(), mfd, 0, 0, 0, 0, 0);
         return false;
     }
     st.shmFd = mfd;
@@ -304,15 +339,17 @@ fn wlProcessPacket(*LinuxState st, int objId, int opcode, *u8 pay, int payLen) =
         int name = zx_core::readU32Le(&pay[0]);
         int slen = zx_core::readU32Le(&pay[4]);
         if slen > 1 && 8 + slen <= payLen {
+            int verOff = 8 + wlPad4(slen);
+            int advVer = if verOff + 4 <= payLen { zx_core::readU32Le(&pay[verOff]) } else { 1 };
             str iface = str_from_parts(&pay[8], slen - 1);
             if iface == "wl_compositor" && st.wlCompositor == 0 {
-                st.wlCompositor = wlBindRegistry(st, name, iface, 4);
+                st.wlCompositor = wlBindRegistry(st, name, iface, if advVer < 4 { advVer } else { 4 });
             } else if iface == "wl_shm" && st.wlShm == 0 {
                 st.wlShm = wlBindRegistry(st, name, iface, 1);
             } else if iface == "xdg_wm_base" && st.xdgWmBase == 0 {
                 st.xdgWmBase = wlBindRegistry(st, name, iface, 1);
             } else if iface == "wl_seat" && st.wlSeat == 0 {
-                st.wlSeat = wlBindRegistry(st, name, iface, 5);
+                st.wlSeat = wlBindRegistry(st, name, iface, if advVer < 5 { advVer } else { 5 });
             }
         }
     } else if objId == st.wlSeat && opcode == 0 && payLen >= 4 {
@@ -356,15 +393,15 @@ fn wlProcessPacket(*LinuxState st, int objId, int opcode, *u8 pay, int payLen) =
     } else if objId == st.xdgToplevel && opcode == 1 && win != null {
         eventQueuePush(&win.events, evCloseRequested());
     } else if objId == st.wlPointer && win != null {
-        if opcode == 0 && payLen >= 20 { // enter
-            st.ptrX = (zx_core::readU32Le(&pay[12]) as float) / 256.0;
-            st.ptrY = (zx_core::readU32Le(&pay[16]) as float) / 256.0;
+        if opcode == 0 && payLen >= 20 { // enter (wl_fixed_t signed 24.8)
+            st.ptrX = (linReadI32Le(pay, 12) as float) / 256.0;
+            st.ptrY = (linReadI32Le(pay, 16) as float) / 256.0;
             eventQueuePush(&win.events, evPointerMove(st.ptrX, st.ptrY));
         } else if opcode == 1 { // leave
             eventQueuePush(&win.events, evPointerLeave());
-        } else if opcode == 2 && payLen >= 12 { // motion
-            st.ptrX = (zx_core::readU32Le(&pay[4]) as float) / 256.0;
-            st.ptrY = (zx_core::readU32Le(&pay[8]) as float) / 256.0;
+        } else if opcode == 2 && payLen >= 12 { // motion (wl_fixed_t signed 24.8)
+            st.ptrX = (linReadI32Le(pay, 4) as float) / 256.0;
+            st.ptrY = (linReadI32Le(pay, 8) as float) / 256.0;
             eventQueuePush(&win.events, evPointerMove(st.ptrX, st.ptrY));
         } else if opcode == 3 && payLen >= 16 { // button (uses tracked ptrX/ptrY)
             int btn = zx_core::readU32Le(&pay[8]);
@@ -375,9 +412,9 @@ fn wlProcessPacket(*LinuxState st, int objId, int opcode, *u8 pay, int payLen) =
             } else {
                 eventQueuePush(&win.events, evPointerUp(st.ptrX, st.ptrY, mapped));
             }
-        } else if opcode == 4 && payLen >= 12 { // axis
+        } else if opcode == 4 && payLen >= 12 { // axis (wl_fixed_t signed 24.8)
             int axis = zx_core::readU32Le(&pay[4]);
-            int valRaw = zx_core::readU32Le(&pay[8]);
+            int valRaw = linReadI32Le(pay, 8);
             float delta = (valRaw as float) / 256.0;
             if axis == 0 {
                 eventQueuePush(&win.events, evPointerWheel(st.ptrX, st.ptrY, 0.0, 0.0 - delta / 15.0));
@@ -399,12 +436,7 @@ fn wlProcessPacket(*LinuxState st, int objId, int opcode, *u8 pay, int payLen) =
 fn linPoll(*PlatformWindow w, int timeoutMs) => void {
     *LinuxState st = w.nativeState as *LinuxState;
     if st == null || st.sockFd < 0 || st.rxBuf == null { return; }
-    *u8 pfd = allocZeroed<u8>(8);
-    if pfd == null { return; }
-    zx_core::writeU32Le(&pfd[0], st.sockFd);
-    zx_core::writeU16Le(&pfd[4], LIN_POLLIN);
-    int ready = linux_syscall6(LIN_SYS_POLL, pfd as int, 1, timeoutMs, 0, 0, 0);
-    free(pfd);
+    int ready = linWaitFdReadable(st.sockFd, timeoutMs);
     if ready <= 0 { return; }
 
     int avail = LIN_RX_CAP - st.rxLen;
@@ -412,7 +444,7 @@ fn linPoll(*PlatformWindow w, int timeoutMs) => void {
         st.rxLen = 0;
         avail = LIN_RX_CAP;
     }
-    int n = linux_syscall6(LIN_SYS_READ, st.sockFd, (&st.rxBuf[st.rxLen]) as int, avail, 0, 0, 0);
+    int n = linux_syscall6(linSysRead(), st.sockFd, (&st.rxBuf[st.rxLen]) as int, avail, 0, 0, 0);
     if n == LIN_EINTR { return; }
     if n <= 0 {
         w.open = false;
@@ -593,10 +625,10 @@ fn linClose(*PlatformWindow w) => void {
     *LinuxState st = w.nativeState as *LinuxState;
     if st == null { return; }
     if st.shmMap != null && st.shmSize > 0 {
-        linux_syscall6(LIN_SYS_MUNMAP, st.shmMap as int, st.shmSize, 0, 0, 0, 0);
+        linux_syscall6(linSysMunmap(), st.shmMap as int, st.shmSize, 0, 0, 0, 0);
     }
-    if st.shmFd >= 0 { linux_syscall6(LIN_SYS_CLOSE, st.shmFd, 0, 0, 0, 0, 0); }
-    if st.sockFd >= 0 { linux_syscall6(LIN_SYS_CLOSE, st.sockFd, 0, 0, 0, 0, 0); }
+    if st.shmFd >= 0 { linux_syscall6(linSysClose(), st.shmFd, 0, 0, 0, 0, 0); }
+    if st.sockFd >= 0 { linux_syscall6(linSysClose(), st.sockFd, 0, 0, 0, 0, 0); }
     if st.rxBuf != null { free(st.rxBuf); st.rxBuf = null; }
     free(st as *u8);
     w.nativeState = null;
@@ -640,7 +672,7 @@ fn linOpenWayland(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
         if st != null { free(st as *u8); }
         if rx != null { free(rx); }
         if win != null { free(win as *u8); }
-        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        linux_syscall6(linSysClose(), fd, 0, 0, 0, 0, 0);
         return Result::Err(UiError::OutOfMemory);
     }
     st.mode = BACKEND_WAYLAND;
@@ -662,6 +694,8 @@ fn linOpenWayland(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
         pollFn: linPoll,
         setTitleFn: linSetTitle,
         setImeRectFn: null,
+        clipboardGetFn: null,
+        clipboardSetFn: null,
     };
     st.owner = win;
 
@@ -741,7 +775,7 @@ fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     if hello == null || hdr == null {
         if hello != null { free(hello); }
         if hdr != null { free(hdr); }
-        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        linux_syscall6(linSysClose(), fd, 0, 0, 0, 0, 0);
         return Result::Err(UiError::OutOfMemory);
     }
     hello[0] = 108; // 'l' little-endian
@@ -751,19 +785,19 @@ fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     free(hello);
     if !sentHello || !linReadExact(fd, hdr, 8) || hdr[0] != 1 {
         free(hdr);
-        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        linux_syscall6(linSysClose(), fd, 0, 0, 0, 0, 0);
         return Result::Err(UiError::WindowCreateFailed("X11 connection setup rejected"));
     }
     int bodyLen = zx_core::readU16Le(&hdr[6]) * 4;
     free(hdr);
     if bodyLen < 32 || bodyLen > 1048576 {
-        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        linux_syscall6(linSysClose(), fd, 0, 0, 0, 0, 0);
         return Result::Err(UiError::WindowCreateFailed("invalid X11 setup length"));
     }
     *u8 setup = allocZeroed<u8>(bodyLen);
     if setup == null || !linReadExact(fd, setup, bodyLen) {
         if setup != null { free(setup); }
-        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        linux_syscall6(linSysClose(), fd, 0, 0, 0, 0, 0);
         return Result::Err(UiError::WindowCreateFailed("truncated X11 setup payload"));
     }
     int resBase = zx_core::readU32Le(&setup[4]);
@@ -782,7 +816,7 @@ fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
         if st != null { free(st as *u8); }
         if rx != null { free(rx); }
         if win != null { free(win as *u8); }
-        linux_syscall6(LIN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        linux_syscall6(linSysClose(), fd, 0, 0, 0, 0, 0);
         return Result::Err(UiError::OutOfMemory);
     }
     st.mode = BACKEND_X11;
@@ -843,6 +877,8 @@ fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
         pollFn: linPoll,
         setTitleFn: linSetTitle,
         setImeRectFn: null,
+        clipboardGetFn: null,
+        clipboardSetFn: null,
     };
     st.owner = win;
     linSetTitle(win, cfg.title);
@@ -851,7 +887,7 @@ fn linOpenX11(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
 
 pub fn linuxOpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     if os_id() != OS_LINUX {
-        return Result::Err(UiError::PlatformUnavailable("linux backend requires Linux x64"));
+        return Result::Err(UiError::PlatformUnavailable("linux backend requires Linux"));
     }
     match linOpenWayland(cfg) {
         Ok(w) => Result::Ok(w),

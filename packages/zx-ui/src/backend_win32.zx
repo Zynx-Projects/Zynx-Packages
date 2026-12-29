@@ -644,6 +644,8 @@ pub fn win32OpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
         pollFn: w32Poll,
         setTitleFn: w32SetTitle,
         setImeRectFn: w32SetImeRect,
+        clipboardGetFn: null,
+        clipboardSetFn: null,
     };
     st.owner = win;
 

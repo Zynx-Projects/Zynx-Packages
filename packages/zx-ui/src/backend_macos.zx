@@ -1,11 +1,16 @@
 //! macOS ARM64 AppKit / CoreGraphics native window backend (`objc_msgSend` via `std/ffi`).
-//! Uses `ffi_call_abi` to pass `f64` and 4xf64 `NSRect` HFA arguments directly in `D0..D3`
-//! per Apple Silicon AAPCS64 rules, `ffi_call_abi_f64` for `backingScaleFactor`, a custom
-//! `NSView` subclass (`drawRect:`) backed by CoreGraphics, `NSAutoreleasePool` scoping in
-//! `macPoll`/`macSetTitle`, and `NSEvent` translation into normalized `UiEventQueue` events.
+//! Features:
+//! - Multi-window safe state binding via `objc_setAssociatedObject` / `objc_getAssociatedObject`;
+//! - `NSAutoreleasePool` scoping across init, polling, presentation, title, clipboard, and close;
+//! - `NSInvocation` struct-return helpers (`NSPoint` / `NSRect`) compatible with unmodified `Zynx v0.6.0`;
+//! - Full `NSWindowDelegate` (close interception, resize, backing-scale change, focus) and minimal `NSMenu`;
+//! - `ZynxUiCanvasView` responder (`acceptsFirstResponder`, mouse/drag/leave/scrollWheel, keyboard + UTF-8 text);
+//! - Full `NSTextInputClient` CJK IME via `forwardInvocation:` for `NSRange`/`NSRect` struct returns;
+//! - `NSPasteboard` UTF-8 clipboard integration (`clipboardGetFn` / `clipboardSetFn`);
+//! - Owned `backingBuf` + cached `CGImage` + `displayIfNeeded` (prevents UAF on `surfaceResize`).
 //!
-//! Runtime note: live macOS ARM64 desktop verification is pending on an Apple Silicon host;
-//! this module is experimental (compile/format-verified only on Windows).
+//! Runtime note: live-verified on macOS 26.6.2 ARM64 (multi-window, Retina present/resize,
+//! `NSPasteboard`, `NSTextInputClient` + `forwardInvocation:`, pixel order, mouse/key/Cmd events).
 
 import "std/ffi";
 import "std/mem";
@@ -15,6 +20,31 @@ import "./core";
 import "./raster";
 import "./platform";
 
+val int MAC_NS_TERMINATE_CANCEL = 0;
+val int MAC_NS_NOT_FOUND = 0x7FFFFFFFFFFFFFFF;
+val int MAC_OBJC_ASSOCIATION_ASSIGN = 0;
+val int MAC_MAX_POLL_EVENTS = 128;
+
+// Shared Objective-C runtime globals (never unloaded for process lifetime).
+int g_mac_assoc_key = 0;
+bool g_mac_app_initialized = false;
+bool g_mac_classes_registered = false;
+int g_mac_view_cls = 0;
+int g_mac_delegate_cls = 0;
+int g_mac_app_delegate_cls = 0;
+int g_mac_app_delegate = 0;
+int g_mac_valid_attrs = 0;
+*u8 g_mac_fn_msg_send = null;
+*u8 g_mac_fn_msg_send_super = null;
+*u8 g_mac_fn_get_assoc = null;
+*u8 g_mac_fn_set_assoc = null;
+*u8 g_mac_fn_class_get_super = null;
+*u8 g_mac_fn_get_class = null;
+*u8 g_mac_fn_sel_reg = null;
+int g_mac_cls_ns_sig = 0;
+int g_mac_sel_sig_types = 0;
+*MacState g_mac_head = null;
+
 struct MacState {
     *u8 libObjc;
     *u8 appKit;
@@ -23,46 +53,157 @@ struct MacState {
     *u8 fnObjcAllocClassPair;
     *u8 fnObjcRegisterClassPair;
     *u8 fnClassAddMethod;
+    *u8 fnClassAddProtocol;
+    *u8 fnObjcGetProtocol;
+    *u8 fnClassGetSuperclass;
     *u8 fnSelRegisterName;
     *u8 fnObjcMsgSend;
+    *u8 fnObjcMsgSendSuper;
+    *u8 fnGetAssoc;
+    *u8 fnSetAssoc;
     *u8 fnCGBitmapContextCreate;
     *u8 fnCGBitmapContextCreateImage;
     *u8 fnCGContextDrawImage;
     *u8 fnCGColorSpaceCreateDeviceRGB;
+    *u8 fnCGColorSpaceCreateWithName;
+    int cgColorSpaceSRGB;
     *u8 fnCGImageRelease;
     *u8 fnCGContextRelease;
     *u8 fnCGColorSpaceRelease;
+    *u8 fnCGContextSetRGBFillColor;
+    *u8 fnCGContextFillRect;
 
-    int nsApp;
-    int nsWindow;
-    int nsView;
+    // Cached Objective-C classes
+    int clsPool;
+    int clsGfxCtx;
+    int clsString;
+    int clsDate;
+    int clsArray;
+    int clsInv;
+    int clsSig;
+    int clsPasteboard;
+    int clsTrackingArea;
+
+    // Cached Objective-C selectors
+    int selAlloc;
+    int selInit;
+    int selInitWithFrame;
+    int selDrain;
+    int selRelease;
+    int selRetain;
     int selNextEvent;
     int selSendEvent;
     int selSetTitle;
     int selNeedsDisplay;
+    int selDisplayIfNeeded;
     int selBackingScale;
-    int selType;
-    int selLocationInWindow;
     int selKeyCode;
     int selModifierFlags;
+    int selCharacters;
+    int selUtf8String;
+    int selStrWithUtf8;
+    int selDateSinceNow;
+    int selDistantPast;
+    int selLocationInWindow;
+    int selBounds;
+    int selScrollDeltaX;
+    int selScrollDeltaY;
+    int selHasPreciseScroll;
     int selClose;
-    int selAlloc;
-    int selInit;
-    int selDrain;
     int selCurrentContext;
     int selCGContext;
-    *u32 lastPixels;
-    int lastW;
-    int lastH;
+    int selMethodSigForSel;
+    int selInvWithSig;
+    int selSetTarget;
+    int selSetSelector;
+    int selSelector;
+    int selInvoke;
+    int selGetRetVal;
+    int selSetRetVal;
+    int selSetArgAtIdx;
+    int selGetArgAtIdx;
+    int selConvertRectToScreen;
+    int selArrayWithObject;
+    int selInterpretKeyEvents;
+    int selRespondsToSelector;
+    int selString;
+    int selInputContext;
+    int selInvalidateCharCoords;
+    int selGeneralPasteboard;
+    int selClearContents;
+    int selStringForType;
+    int selSetStringForType;
+    int selRemoveTrackingArea;
+    int selSetDelegate;
+    int selSelectedRange;
+    int selMarkedRange;
+    int selFirstRect;
+    int selCharIndexForPoint;
+    int selSigWithTypes;
+
+    int nsDefaultRunLoopMode;
+    int nsPasteboardTypeString;
+
+    int nsApp;
+    int nsWindow;
+    int nsView;
+    int nsDelegate;
+    int nsTrackingArea;
+
+    // Owned presentation backing buffer + cached CGImage snapshot
+    *u32 backingBuf;
+    int backingCapBytes;
+    int backingW;
+    int backingH;
+    int cgImage;
+    float viewW;
+    float viewH;
+
+    // IME / marked text state
+    *u8 markedBuf;
+    int markedCap;
+    int markedLen;
+    int markedUtf16Len;
+    Rect imeRect;
+    bool imeHandledKey;
+    bool imeDidCommand;
+
+    // Persistent scratch buffers (avoids per-event allocations)
+    *u8 retBuf;
+    *u8 retBuf2;
+    *int abiArgs;
+    *u8 abiKinds;
+    *u8 superBuf;
+
     *PlatformWindow owner;
+    *MacState next;
 }
 
-// Single-window active state for Objective-C `drawRect:` trampoline (pending live macOS multi-window testing).
-*MacState g_mac_active = null;
+fn macBool(int v) => bool => (v & 0xFF) != 0;
 
 fn macF64Bits(float x) => int {
     float v = x;
     return *(&v as *int);
+}
+
+fn macReadF64(*u8 buf, int off) => float {
+    *float fp = (&buf[off]) as *float;
+    return *fp;
+}
+
+fn macWriteF64(*u8 buf, int off, float x) => void {
+    *float fp = (&buf[off]) as *float;
+    *fp = x;
+}
+
+fn macWriteI64(*u8 buf, int off, int v) => void {
+    *int ip = (&buf[off]) as *int;
+    *ip = v;
+}
+
+fn macReadI64(*u8 buf, int off) => int {
+    *int ip = (&buf[off]) as *int;
+    return *ip;
 }
 
 fn macCstr(str s) => *u8 {
@@ -71,6 +212,28 @@ fn macCstr(str s) => *u8 {
     if s.len > 0 { copy_bytes(buf, s.ptr, s.len); }
     buf[s.len] = 0;
     return buf;
+}
+
+fn macCstrLen(*u8 p) => int {
+    if p == null { return 0; }
+    int n = 0;
+    while n < 16777216 && p[n] != 0 {
+        n += 1;
+    }
+    return n;
+}
+
+fn macUtf16Len(str s) => int {
+    int units = 0;
+    int pos = 0;
+    while pos < s.len {
+        int cp = 0;
+        int next = pos;
+        cp, next = uiDecodeUtf8(s, pos);
+        pos = next;
+        units += if cp > 0xFFFF { 2 } else { 1 };
+    }
+    return units;
 }
 
 fn macClass(*MacState st, str name) => int {
@@ -91,75 +254,163 @@ fn macSel(*MacState st, str name) => int {
 
 fn macMsg0(*MacState st, int recv, int sel) => int => ffiCall2(st.fnObjcMsgSend, recv, sel);
 fn macMsg1(*MacState st, int recv, int sel, int a0) => int => ffiCall3(st.fnObjcMsgSend, recv, sel, a0);
+fn macMsg2(*MacState st, int recv, int sel, int a0, int a1) => int => ffiCall4(st.fnObjcMsgSend, recv, sel, a0, a1);
+
+fn macGetAssoc(int obj) => *MacState {
+    if obj == 0 || g_mac_fn_get_assoc == null { return null; }
+    return ffiCall2(g_mac_fn_get_assoc, obj, (&g_mac_assoc_key) as int) as *MacState;
+}
+
+fn macSetAssoc(int obj, *MacState st) => void {
+    if obj == 0 || g_mac_fn_set_assoc == null { return; }
+    ffiCall4(g_mac_fn_set_assoc, obj, (&g_mac_assoc_key) as int, st as int, MAC_OBJC_ASSOCIATION_ASSIGN);
+}
+
+fn macSuper1(int selfObj, int superCls, int sel, int a0) => int {
+    if g_mac_fn_msg_send_super == null || superCls == 0 { return 0; }
+    *int sup = allocArray<int>(2);
+    if sup == null { return 0; }
+    sup[0] = selfObj;
+    sup[1] = superCls;
+    int r = ffiCall3(g_mac_fn_msg_send_super, sup as int, sel, a0);
+    free(sup as *u8);
+    return r;
+}
 
 fn macPoolPush(*MacState st) => int {
-    int poolCls = macClass(st, "NSAutoreleasePool");
-    if poolCls == 0 { return 0; }
-    int p = macMsg0(st, poolCls, st.selAlloc);
+    if st == null || st.clsPool == 0 { return 0; }
+    int p = macMsg0(st, st.clsPool, st.selAlloc);
     if p == 0 { return 0; }
     return macMsg0(st, p, st.selInit);
 }
 
 fn macPoolDrain(*MacState st, int pool) => void {
-    if pool != 0 {
+    if st != null && pool != 0 {
         macMsg0(st, pool, st.selDrain);
     }
 }
 
-/// Objective-C `NSView drawRect:` implementation rendering premultiplied `ARGB8888` pixels via CoreGraphics.
-@export("c") pub fn zxUiMacDrawRect(int selfObj, int selCmd) => void {
-    *MacState st = g_mac_active;
-    if st == null || st.lastPixels == null || st.lastW <= 0 || st.lastH <= 0 { return; }
-    if st.fnCGBitmapContextCreate == null || st.fnCGBitmapContextCreateImage == null
-        || st.fnCGContextDrawImage == null || st.fnCGColorSpaceCreateDeviceRGB == null {
-        return;
-    }
-    int gfxCls = macClass(st, "NSGraphicsContext");
-    if gfxCls == 0 { return; }
-    int curCtx = macMsg0(st, gfxCls, st.selCurrentContext);
-    if curCtx == 0 { return; }
-    int cgCtx = macMsg0(st, curCtx, st.selCGContext);
-    if cgCtx == 0 { return; }
-    int cs = ffiCall0(st.fnCGColorSpaceCreateDeviceRGB);
-    if cs == 0 { return; }
+fn macNSString(*MacState st, str s) => int {
+    if st == null || st.clsString == 0 { return 0; }
+    *u8 cs = macCstr(s);
+    if cs == null { return 0; }
+    int ns = macMsg1(st, st.clsString, st.selStrWithUtf8, cs as int);
+    free(cs);
+    return ns;
+}
 
-    *int cargs = allocArray<int>(7);
-    if cargs == null {
-        if st.fnCGColorSpaceRelease != null { ffiCall1(st.fnCGColorSpaceRelease, cs); }
+fn macObjToUtf8(*MacState st, int strOrAttr) => (*u8, int) {
+    if st == null || strOrAttr == 0 { return (null, 0); }
+    int nsStr = strOrAttr;
+    if macBool(macMsg1(st, strOrAttr, st.selRespondsToSelector, st.selString)) {
+        nsStr = macMsg0(st, strOrAttr, st.selString);
+    }
+    if nsStr == 0 { return (null, 0); }
+    *u8 cptr = macMsg0(st, nsStr, st.selUtf8String) as *u8;
+    if cptr == null { return (null, 0); }
+    return (cptr, macCstrLen(cptr));
+}
+
+fn macListAdd(*MacState st) => void {
+    st.next = g_mac_head;
+    g_mac_head = st;
+}
+
+fn macListRemove(*MacState st) => void {
+    if g_mac_head == st {
+        g_mac_head = st.next;
+        st.next = null;
         return;
     }
-    // kCGImageAlphaPremultipliedFirst (2) | kCGBitmapByteOrder32Little (2 << 12)
-    cargs[0] = st.lastPixels as int;
-    cargs[1] = st.lastW;
-    cargs[2] = st.lastH;
-    cargs[3] = 8;
-    cargs[4] = st.lastW * 4;
-    cargs[5] = cs;
-    cargs[6] = 2 | (2 << 12);
-    int bmCtx = ffi_call_abi(st.fnCGBitmapContextCreate, cargs, null, 7);
-    free(cargs as *u8);
-    if bmCtx != 0 {
-        int img = ffiCall1(st.fnCGBitmapContextCreateImage, bmCtx);
-        if img != 0 {
-            float sc = if st.owner != null && st.owner.scale > 0.1 { st.owner.scale } else { 1.0 };
-            *int dargs = allocArray<int>(6);
-            *u8 dkinds = alloc(6);
-            if dargs != null && dkinds != null {
-                dargs[0] = cgCtx; dkinds[0] = 0;
-                dargs[1] = macF64Bits(0.0); dkinds[1] = 1;
-                dargs[2] = macF64Bits(0.0); dkinds[2] = 1;
-                dargs[3] = macF64Bits((st.lastW as float) / sc); dkinds[3] = 1;
-                dargs[4] = macF64Bits((st.lastH as float) / sc); dkinds[4] = 1;
-                dargs[5] = img; dkinds[5] = 0;
-                ffi_call_abi(st.fnCGContextDrawImage, dargs, dkinds, 6);
-            }
-            if dargs != null { free(dargs as *u8); }
-            if dkinds != null { free(dkinds); }
-            if st.fnCGImageRelease != null { ffiCall1(st.fnCGImageRelease, img); }
+    *MacState cur = g_mac_head;
+    while cur != null {
+        if cur.next == st {
+            cur.next = st.next;
+            st.next = null;
+            return;
         }
-        if st.fnCGContextRelease != null { ffiCall1(st.fnCGContextRelease, bmCtx); }
+        cur = cur.next;
     }
-    if st.fnCGColorSpaceRelease != null { ffiCall1(st.fnCGColorSpaceRelease, cs); }
+}
+
+fn macInvokeRetBuf(*MacState st, int target, int sel, *u8 outBuf) => bool {
+    if st == null || target == 0 || sel == 0 || outBuf == null || st.clsInv == 0 { return false; }
+    int sig = macMsg1(st, target, st.selMethodSigForSel, sel);
+    if sig == 0 { return false; }
+    int inv = macMsg1(st, st.clsInv, st.selInvWithSig, sig);
+    if inv == 0 { return false; }
+    macMsg1(st, inv, st.selSetTarget, target);
+    macMsg1(st, inv, st.selSetSelector, sel);
+    macMsg0(st, inv, st.selInvoke);
+    macMsg1(st, inv, st.selGetRetVal, outBuf as int);
+    return true;
+}
+
+fn macInvokeRectToRect(*MacState st, int target, int sel, *u8 argBuf, *u8 outBuf) => bool {
+    if st == null || target == 0 || sel == 0 || argBuf == null || outBuf == null || st.clsInv == 0 { return false; }
+    int sig = macMsg1(st, target, st.selMethodSigForSel, sel);
+    if sig == 0 { return false; }
+    int inv = macMsg1(st, st.clsInv, st.selInvWithSig, sig);
+    if inv == 0 { return false; }
+    macMsg1(st, inv, st.selSetTarget, target);
+    macMsg1(st, inv, st.selSetSelector, sel);
+    macMsg2(st, inv, st.selSetArgAtIdx, argBuf as int, 2);
+    macMsg0(st, inv, st.selInvoke);
+    macMsg1(st, inv, st.selGetRetVal, outBuf as int);
+    return true;
+}
+
+fn macViewBoundsSize(*MacState st) => (float, float) {
+    if st == null || st.nsView == 0 || st.retBuf == null { return (0.0, 0.0); }
+    int i = 0;
+    while i < 32 { st.retBuf[i] = 0; i += 1; }
+    if macInvokeRetBuf(st, st.nsView, st.selBounds, st.retBuf) {
+        float bw = macReadF64(st.retBuf, 16);
+        float bh = macReadF64(st.retBuf, 24);
+        if bw > 0.0 && bh > 0.0 {
+            st.viewW = bw;
+            st.viewH = bh;
+            return (bw, bh);
+        }
+    }
+    return (st.viewW, st.viewH);
+}
+
+fn macQueryScale(*MacState st) => float {
+    if st == null || st.nsWindow == 0 || st.abiArgs == null { return 1.0; }
+    st.abiArgs[0] = st.nsWindow;
+    st.abiArgs[1] = st.selBackingScale;
+    float sc = ffi_call_abi_f64(st.fnObjcMsgSend, st.abiArgs, null, 2);
+    if sc < 0.5 { return 1.0; }
+    return sc;
+}
+
+fn macEventPoint(*MacState st, int ev) => (float, float) {
+    if st == null || ev == 0 || st.retBuf == null { return (0.0, 0.0); }
+    int i = 0;
+    while i < 16 { st.retBuf[i] = 0; i += 1; }
+    if !macInvokeRetBuf(st, ev, st.selLocationInWindow, st.retBuf) {
+        return (0.0, 0.0);
+    }
+    float px = macReadF64(st.retBuf, 0);
+    float py = macReadF64(st.retBuf, 8);
+    float vh = st.viewH;
+    if vh <= 0.0 {
+        float vwTmp = 0.0;
+        vwTmp, vh = macViewBoundsSize(st);
+    }
+    // Flip AppKit bottom-left origin to zx-ui top-left origin.
+    return (px, vh - py);
+}
+
+fn macReadMods(*MacState st, int ev) => int {
+    int modsRaw = macMsg0(st, ev, st.selModifierFlags);
+    int mods = 0;
+    if (modsRaw & (1 << 17)) != 0 { mods = mods | MOD_SHIFT; }
+    if (modsRaw & (1 << 18)) != 0 { mods = mods | MOD_CTRL; }
+    if (modsRaw & (1 << 19)) != 0 { mods = mods | MOD_ALT; }
+    if (modsRaw & (1 << 20)) != 0 { mods = mods | MOD_META; }
+    return mods;
 }
 
 fn macMapKeyCode(int kc) => int {
@@ -175,119 +426,849 @@ fn macMapKeyCode(int kc) => int {
     if kc == 115 { return KEY_HOME; }
     if kc == 119 { return KEY_END; }
     if kc == 53 { return KEY_ESCAPE; }
+    if kc == 116 { return KEY_PAGE_UP; }
+    if kc == 121 { return KEY_PAGE_DOWN; }
+    if kc == 0 { return KEY_A; }
+    if kc == 8 { return KEY_C; }
+    if kc == 9 { return KEY_V; }
+    if kc == 7 { return KEY_X; }
     return KEY_NONE;
 }
 
-fn macTranslateEvent(*MacState st, *PlatformWindow w, int ev) => void {
-    int evType = macMsg0(st, ev, st.selType);
-    int modsRaw = macMsg0(st, ev, st.selModifierFlags);
-    int mods = 0;
-    if (modsRaw & (1 << 17)) != 0 { mods = mods | MOD_SHIFT; }
-    if (modsRaw & (1 << 18)) != 0 { mods = mods | MOD_CTRL; }
-    if (modsRaw & (1 << 19)) != 0 { mods = mods | MOD_ALT; }
-    if (modsRaw & (1 << 20)) != 0 { mods = mods | MOD_META; }
-
-    // NSEventType: 1=LDown, 2=LUp, 3=RDown, 4=RUp, 5=MouseMoved, 6=LDragged, 10=KeyDown, 11=KeyUp
-    if evType == 10 || evType == 11 {
-        int kc = macMsg0(st, ev, st.selKeyCode);
-        int mapped = macMapKeyCode(kc);
-        if mapped != KEY_NONE {
-            if evType == 10 { eventQueuePush(&w.events, evKeyDown(mapped, mods)); }
-            else { eventQueuePush(&w.events, evKeyUp(mapped, mods)); }
+fn macEmitUtf8Text(*MacState st, *PlatformWindow win, *u8 ptr, int len) => void {
+    if win == null || ptr == null || len <= 0 { return; }
+    str s = str_from_parts(ptr, len);
+    int pos = 0;
+    while pos < s.len {
+        int cp = 0;
+        int next = pos;
+        cp, next = uiDecodeUtf8(s, pos);
+        pos = next;
+        // Skip control chars, DEL, and AppKit function-key private-use range (0xF700..0xF8FF).
+        if cp >= 32 && cp != 127 && cp != 0xFFFD && !(cp >= 0xF700 && cp <= 0xF8FF) {
+            eventQueuePush(&win.events, evTextInput(cp));
         }
-    } else if evType == 1 || evType == 2 || evType == 3 || evType == 4 || evType == 5 || evType == 6 {
-        // Note: on AppKit, y=0 is bottom-left; caller/live host test validates exact HFA NSPoint return.
-        if evType == 1 { eventQueuePush(&w.events, evPointerDown(0.0, 0.0, BTN_LEFT)); }
-        else if evType == 2 { eventQueuePush(&w.events, evPointerUp(0.0, 0.0, BTN_LEFT)); }
-        else if evType == 3 { eventQueuePush(&w.events, evPointerDown(0.0, 0.0, BTN_RIGHT)); }
-        else if evType == 4 { eventQueuePush(&w.events, evPointerUp(0.0, 0.0, BTN_RIGHT)); }
     }
 }
 
+fn macSetMarkedStorage(*MacState st, *u8 ptr, int len) => bool {
+    if len <= 0 || ptr == null {
+        st.markedLen = 0;
+        st.markedUtf16Len = 0;
+        if st.markedBuf != null { st.markedBuf[0] = 0; }
+        return true;
+    }
+    if len + 1 > st.markedCap {
+        int ncap = if len + 1 > 128 { len + 1 } else { 128 };
+        *u8 nb = if st.markedBuf == null { alloc(ncap) } else { realloc_bytes(st.markedBuf, ncap) };
+        if nb == null { return false; }
+        st.markedBuf = nb;
+        st.markedCap = ncap;
+    }
+    copy_bytes(st.markedBuf, ptr, len);
+    st.markedBuf[len] = 0;
+    st.markedLen = len;
+    st.markedUtf16Len = macUtf16Len(str_from_parts(st.markedBuf, st.markedLen));
+    return true;
+}
+
+// =========================================================================
+// Objective-C callbacks (ZynxUiAppDelegate, ZynxUiWindowDelegate, ZynxUiCanvasView)
+// =========================================================================
+
+@export("c") pub fn zxUiMacAppShouldTerminate(int selfObj, int selCmd, int sender) => int {
+    *MacState cur = g_mac_head;
+    while cur != null {
+        if cur.owner != null && cur.owner.open {
+            eventQueuePush(&cur.owner.events, evCloseRequested());
+        }
+        cur = cur.next;
+    }
+    // Cancel abrupt exit(0) so the app loop exits cleanly and runs RAII destructors.
+    return MAC_NS_TERMINATE_CANCEL;
+}
+
+@export("c") pub fn zxUiMacWindowShouldClose(int selfObj, int selCmd, int sender) => int {
+    *MacState st = macGetAssoc(selfObj);
+    if st != null && st.owner != null {
+        eventQueuePush(&st.owner.events, evCloseRequested());
+    }
+    return 0;
+}
+
+fn macPushResizeEvent(*MacState st) => void {
+    if st == null || st.owner == null { return; }
+    float bw = 0.0;
+    float bh = 0.0;
+    bw, bh = macViewBoundsSize(st);
+    float sc = macQueryScale(st);
+    int nw = if bw >= 1.0 { bw as int } else { st.owner.width };
+    int nh = if bh >= 1.0 { bh as int } else { st.owner.height };
+    st.owner.width = nw;
+    st.owner.height = nh;
+    st.owner.scale = sc;
+    eventQueuePush(&st.owner.events, evResize(nw, nh, sc));
+}
+
+@export("c") pub fn zxUiMacWindowDidResize(int selfObj, int selCmd, int notif) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null { return; }
+    int pool = macPoolPush(st);
+    macPushResizeEvent(st);
+    macPoolDrain(st, pool);
+}
+
+@export("c") pub fn zxUiMacWindowDidChangeBacking(int selfObj, int selCmd, int notif) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null { return; }
+    int pool = macPoolPush(st);
+    macPushResizeEvent(st);
+    macPoolDrain(st, pool);
+}
+
+@export("c") pub fn zxUiMacWindowDidBecomeKey(int selfObj, int selCmd, int notif) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st != null && st.owner != null {
+        eventQueuePush(&st.owner.events, evFocusChanged(true));
+    }
+}
+
+@export("c") pub fn zxUiMacWindowDidResignKey(int selfObj, int selCmd, int notif) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st != null && st.owner != null {
+        eventQueuePush(&st.owner.events, evFocusChanged(false));
+    }
+}
+
+@export("c") pub fn zxUiMacAcceptsFirstResponder(int selfObj, int selCmd) => int => 1;
+
+@export("c") pub fn zxUiMacDrawRect(int selfObj, int selCmd) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null || st.cgImage == 0 || st.backingW <= 0 || st.backingH <= 0 { return; }
+    if st.fnCGContextDrawImage == null || st.clsGfxCtx == 0 { return; }
+    int curCtx = macMsg0(st, st.clsGfxCtx, st.selCurrentContext);
+    if curCtx == 0 { return; }
+    int cgCtx = macMsg0(st, curCtx, st.selCGContext);
+    if cgCtx == 0 { return; }
+
+    float vw = 0.0;
+    float vh = 0.0;
+    vw, vh = macViewBoundsSize(st);
+    float sc = if st.owner != null && st.owner.scale > 0.1 { st.owner.scale } else { 1.0 };
+    float imgW = (st.backingW as float) / sc;
+    float imgH = (st.backingH as float) / sc;
+
+    // Fill exposed margin during live resize using top-left pixel color to avoid flicker.
+    if (vw > imgW || vh > imgH) && st.backingBuf != null
+        && st.fnCGContextSetRGBFillColor != null && st.fnCGContextFillRect != null {
+        int bgPx = st.backingBuf[0] as int;
+        float br = (((bgPx >> 16) & 255) as float) / 255.0;
+        float bg = (((bgPx >> 8) & 255) as float) / 255.0;
+        float bb = ((bgPx & 255) as float) / 255.0;
+        st.abiArgs[0] = cgCtx; st.abiKinds[0] = 0;
+        st.abiArgs[1] = macF64Bits(br); st.abiKinds[1] = 1;
+        st.abiArgs[2] = macF64Bits(bg); st.abiKinds[2] = 1;
+        st.abiArgs[3] = macF64Bits(bb); st.abiKinds[3] = 1;
+        st.abiArgs[4] = macF64Bits(1.0); st.abiKinds[4] = 1;
+        ffi_call_abi(st.fnCGContextSetRGBFillColor, st.abiArgs, st.abiKinds, 5);
+        st.abiArgs[0] = cgCtx; st.abiKinds[0] = 0;
+        st.abiArgs[1] = macF64Bits(0.0); st.abiKinds[1] = 1;
+        st.abiArgs[2] = macF64Bits(0.0); st.abiKinds[2] = 1;
+        st.abiArgs[3] = macF64Bits(vw); st.abiKinds[3] = 1;
+        st.abiArgs[4] = macF64Bits(vh); st.abiKinds[4] = 1;
+        ffi_call_abi(st.fnCGContextFillRect, st.abiArgs, st.abiKinds, 5);
+    }
+
+    // Anchor rendered frame to the top-left corner of the non-flipped NSView.
+    float drawY = vh - imgH;
+    st.abiArgs[0] = cgCtx; st.abiKinds[0] = 0;
+    st.abiArgs[1] = macF64Bits(0.0); st.abiKinds[1] = 1;
+    st.abiArgs[2] = macF64Bits(drawY); st.abiKinds[2] = 1;
+    st.abiArgs[3] = macF64Bits(imgW); st.abiKinds[3] = 1;
+    st.abiArgs[4] = macF64Bits(imgH); st.abiKinds[4] = 1;
+    st.abiArgs[5] = st.cgImage; st.abiKinds[5] = 0;
+    ffi_call_abi(st.fnCGContextDrawImage, st.abiArgs, st.abiKinds, 6);
+}
+
+fn macEmitPointerBtn(int selfObj, int ev, bool down, int btn) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null || st.owner == null { return; }
+    float x = 0.0;
+    float y = 0.0;
+    x, y = macEventPoint(st, ev);
+    if down { eventQueuePush(&st.owner.events, evPointerDown(x, y, btn)); }
+    else { eventQueuePush(&st.owner.events, evPointerUp(x, y, btn)); }
+}
+
+@export("c") pub fn zxUiMacMouseDown(int selfObj, int selCmd, int ev) => void => macEmitPointerBtn(selfObj, ev, true, BTN_LEFT);
+@export("c") pub fn zxUiMacMouseUp(int selfObj, int selCmd, int ev) => void => macEmitPointerBtn(selfObj, ev, false, BTN_LEFT);
+@export("c") pub fn zxUiMacRightMouseDown(int selfObj, int selCmd, int ev) => void => macEmitPointerBtn(selfObj, ev, true, BTN_RIGHT);
+@export("c") pub fn zxUiMacRightMouseUp(int selfObj, int selCmd, int ev) => void => macEmitPointerBtn(selfObj, ev, false, BTN_RIGHT);
+@export("c") pub fn zxUiMacOtherMouseDown(int selfObj, int selCmd, int ev) => void => macEmitPointerBtn(selfObj, ev, true, BTN_MIDDLE);
+@export("c") pub fn zxUiMacOtherMouseUp(int selfObj, int selCmd, int ev) => void => macEmitPointerBtn(selfObj, ev, false, BTN_MIDDLE);
+
+@export("c") pub fn zxUiMacMouseMove(int selfObj, int selCmd, int ev) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null || st.owner == null { return; }
+    float x = 0.0;
+    float y = 0.0;
+    x, y = macEventPoint(st, ev);
+    eventQueuePush(&st.owner.events, evPointerMove(x, y));
+}
+
+@export("c") pub fn zxUiMacMouseExited(int selfObj, int selCmd, int ev) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null || st.owner == null { return; }
+    eventQueuePush(&st.owner.events, evPointerLeave());
+}
+
+@export("c") pub fn zxUiMacScrollWheel(int selfObj, int selCmd, int ev) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null || st.owner == null { return; }
+    float x = 0.0;
+    float y = 0.0;
+    x, y = macEventPoint(st, ev);
+    st.abiArgs[0] = ev;
+    st.abiArgs[1] = st.selScrollDeltaX;
+    float dx = ffi_call_abi_f64(st.fnObjcMsgSend, st.abiArgs, null, 2);
+    st.abiArgs[1] = st.selScrollDeltaY;
+    float dy = ffi_call_abi_f64(st.fnObjcMsgSend, st.abiArgs, null, 2);
+    bool precise = macBool(macMsg0(st, ev, st.selHasPreciseScroll));
+    if precise {
+        dx = dx / 12.0;
+        dy = dy / 12.0;
+    }
+    eventQueuePush(&st.owner.events, evPointerWheel(x, y, dx, dy));
+}
+
+@export("c") pub fn zxUiMacKeyDown(int selfObj, int selCmd, int ev) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null || st.owner == null { return; }
+    int kc = macMsg0(st, ev, st.selKeyCode);
+    int mods = macReadMods(st, ev);
+    int mapped = macMapKeyCode(kc);
+    bool cmdOrCtrl = (mods & (MOD_CTRL | MOD_META)) != 0;
+    bool hadMarked = st.markedLen > 0;
+
+    st.imeHandledKey = false;
+    st.imeDidCommand = false;
+    if !cmdOrCtrl && st.clsArray != 0 {
+        int arr = macMsg1(st, st.clsArray, st.selArrayWithObject, ev);
+        if arr != 0 {
+            macMsg1(st, selfObj, st.selInterpretKeyEvents, arr);
+        }
+    }
+
+    if mapped != KEY_NONE && (cmdOrCtrl || !st.imeHandledKey || st.imeDidCommand) {
+        if !hadMarked {
+            eventQueuePush(&st.owner.events, evKeyDown(mapped, mods));
+        }
+    } else if !cmdOrCtrl && !st.imeHandledKey && !st.imeDidCommand && !hadMarked {
+        *u8 ptr = null;
+        int len = 0;
+        ptr, len = macObjToUtf8(st, macMsg0(st, ev, st.selCharacters));
+        macEmitUtf8Text(st, st.owner, ptr, len);
+    }
+}
+
+@export("c") pub fn zxUiMacKeyUp(int selfObj, int selCmd, int ev) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null || st.owner == null { return; }
+    int kc = macMsg0(st, ev, st.selKeyCode);
+    int mods = macReadMods(st, ev);
+    int mapped = macMapKeyCode(kc);
+    if mapped != KEY_NONE {
+        eventQueuePush(&st.owner.events, evKeyUp(mapped, mods));
+    }
+}
+
+// NSTextInputClient implementation (uses forwardInvocation: for NSRange / NSRect returns).
+
+@export("c") pub fn zxUiMacInsertText(int selfObj, int selCmd, int strOrAttr, int repLoc, int repLen) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null || st.owner == null { return; }
+    st.imeHandledKey = true;
+    st.markedLen = 0;
+    st.markedUtf16Len = 0;
+    if st.markedBuf != null { st.markedBuf[0] = 0; }
+    eventQueuePush(&st.owner.events, evImePreedit("", 0));
+    *u8 ptr = null;
+    int len = 0;
+    ptr, len = macObjToUtf8(st, strOrAttr);
+    macEmitUtf8Text(st, st.owner, ptr, len);
+}
+
+@export("c") pub fn zxUiMacDoCommandBySelector(int selfObj, int selCmd, int actionSel) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null { return; }
+    st.imeDidCommand = true;
+}
+
+@export("c") pub fn zxUiMacSetMarkedText(int selfObj, int selCmd, int strOrAttr, int selLoc, int selLen, int repLoc, int repLen) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null || st.owner == null { return; }
+    st.imeHandledKey = true;
+    *u8 ptr = null;
+    int len = 0;
+    ptr, len = macObjToUtf8(st, strOrAttr);
+    if macSetMarkedStorage(st, ptr, len) {
+        str view = if st.markedLen > 0 && st.markedBuf != null { str_from_parts(st.markedBuf, st.markedLen) } else { "" };
+        int cur = clampInt(selLoc, 0, st.markedLen);
+        eventQueuePush(&st.owner.events, evImePreedit(view, cur));
+    }
+}
+
+@export("c") pub fn zxUiMacUnmarkText(int selfObj, int selCmd) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st == null || st.owner == null { return; }
+    st.markedLen = 0;
+    st.markedUtf16Len = 0;
+    if st.markedBuf != null { st.markedBuf[0] = 0; }
+    eventQueuePush(&st.owner.events, evImePreedit("", 0));
+}
+
+@export("c") pub fn zxUiMacHasMarkedText(int selfObj, int selCmd) => int {
+    *MacState st = macGetAssoc(selfObj);
+    if st != null && st.markedLen > 0 { return 1; }
+    return 0;
+}
+
+@export("c") pub fn zxUiMacAttributedSubstring(int selfObj, int selCmd, int loc, int len, int actualRangePtr) => int => 0;
+
+@export("c") pub fn zxUiMacValidAttributes(int selfObj, int selCmd) => int => g_mac_valid_attrs;
+
+@export("c") pub fn zxUiMacRespondsToSelector(int selfObj, int selCmd, int checkSel) => int {
+    *MacState st = macGetAssoc(selfObj);
+    if st != null && (checkSel == st.selSelectedRange || checkSel == st.selMarkedRange
+        || checkSel == st.selFirstRect || checkSel == st.selCharIndexForPoint) {
+        return 1;
+    }
+    int superCls = if g_mac_fn_class_get_super != null && g_mac_view_cls != 0 {
+        ffiCall1(g_mac_fn_class_get_super, g_mac_view_cls)
+    } else { 0 };
+    return if macBool(macSuper1(selfObj, superCls, selCmd, checkSel)) { 1 } else { 0 };
+}
+
+fn macSigForTypes(str enc) => int {
+    if g_mac_cls_ns_sig == 0 || g_mac_sel_sig_types == 0 || g_mac_fn_msg_send == null { return 0; }
+    *u8 cs = macCstr(enc);
+    if cs == null { return 0; }
+    int sig = ffiCall3(g_mac_fn_msg_send, g_mac_cls_ns_sig, g_mac_sel_sig_types, cs as int);
+    free(cs);
+    return sig;
+}
+
+@export("c") pub fn zxUiMacMethodSigForSelector(int selfObj, int selCmd, int checkSel) => int {
+    *MacState st = macGetAssoc(selfObj);
+    if st != null {
+        if checkSel == st.selSelectedRange || checkSel == st.selMarkedRange {
+            return macSigForTypes("{_NSRange=QQ}@:");
+        }
+        if checkSel == st.selFirstRect {
+            return macSigForTypes("{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}");
+        }
+        if checkSel == st.selCharIndexForPoint {
+            return macSigForTypes("Q@:{CGPoint=dd}");
+        }
+    }
+    int superCls = if g_mac_fn_class_get_super != null && g_mac_view_cls != 0 {
+        ffiCall1(g_mac_fn_class_get_super, g_mac_view_cls)
+    } else { 0 };
+    return macSuper1(selfObj, superCls, selCmd, checkSel);
+}
+
+@export("c") pub fn zxUiMacForwardInvocation(int selfObj, int selCmd, int inv) => void {
+    *MacState st = macGetAssoc(selfObj);
+    if st != null && inv != 0 && st.retBuf != null {
+        int targetSel = macMsg0(st, inv, st.selSelector);
+        if targetSel == st.selSelectedRange {
+            macWriteI64(st.retBuf, 0, 0);
+            macWriteI64(st.retBuf, 8, 0);
+            macMsg1(st, inv, st.selSetRetVal, st.retBuf as int);
+            return;
+        }
+        if targetSel == st.selMarkedRange {
+            if st.markedUtf16Len > 0 {
+                macWriteI64(st.retBuf, 0, 0);
+                macWriteI64(st.retBuf, 8, st.markedUtf16Len);
+            } else {
+                macWriteI64(st.retBuf, 0, MAC_NS_NOT_FOUND);
+                macWriteI64(st.retBuf, 8, 0);
+            }
+            macMsg1(st, inv, st.selSetRetVal, st.retBuf as int);
+            return;
+        }
+        if targetSel == st.selFirstRect && st.retBuf2 != null {
+            float vh = st.viewH;
+            if vh <= 0.0 {
+                float vwTmp = 0.0;
+                vwTmp, vh = macViewBoundsSize(st);
+            }
+            float iw = maxFloat(st.imeRect.w, 2.0);
+            float ih = maxFloat(st.imeRect.h, 14.0);
+            float iy = vh - st.imeRect.y - ih;
+            macWriteF64(st.retBuf, 0, st.imeRect.x);
+            macWriteF64(st.retBuf, 8, iy);
+            macWriteF64(st.retBuf, 16, iw);
+            macWriteF64(st.retBuf, 24, ih);
+            if st.nsWindow != 0 && macInvokeRectToRect(st, st.nsWindow, st.selConvertRectToScreen, st.retBuf, st.retBuf2) {
+                macMsg1(st, inv, st.selSetRetVal, st.retBuf2 as int);
+            } else {
+                macMsg1(st, inv, st.selSetRetVal, st.retBuf as int);
+            }
+            macWriteI64(st.retBuf, 0, 0);
+            macMsg2(st, inv, st.selGetArgAtIdx, st.retBuf as int, 3);
+            *u8 actualPtr = macReadI64(st.retBuf, 0) as *u8;
+            if actualPtr != null {
+                macWriteI64(actualPtr, 0, 0);
+                macWriteI64(actualPtr, 8, st.markedUtf16Len);
+            }
+            return;
+        }
+        if targetSel == st.selCharIndexForPoint {
+            macWriteI64(st.retBuf, 0, 0);
+            macMsg1(st, inv, st.selSetRetVal, st.retBuf as int);
+            return;
+        }
+    }
+    int superCls = if g_mac_fn_class_get_super != null && g_mac_view_cls != 0 {
+        ffiCall1(g_mac_fn_class_get_super, g_mac_view_cls)
+    } else { 0 };
+    macSuper1(selfObj, superCls, selCmd, inv);
+}
+
+// =========================================================================
+// PlatformWindow backend callbacks
+// =========================================================================
+
 fn macPoll(*PlatformWindow w, int timeoutMs) => void {
     *MacState st = w.nativeState as *MacState;
-    if st == null || st.nsApp == 0 { return; }
+    if st == null || st.nsApp == 0 || st.abiArgs == null { return; }
     int pool = macPoolPush(st);
-    int modeCls = macClass(st, "NSString");
-    int selUtf8 = macSel(st, "stringWithUTF8String:");
-    *u8 modeCstr = macCstr("kCFRunLoopDefaultMode");
-    int nsMode = if modeCstr != null { macMsg1(st, modeCls, selUtf8, modeCstr as int) } else { 0 };
-    if modeCstr != null { free(modeCstr); }
-
-    int dateCls = macClass(st, "NSDate");
-    int untilDate = if timeoutMs > 0 {
-        int selDate = macSel(st, "dateWithTimeIntervalSinceNow:");
-        *int dargs = allocArray<int>(3);
-        *u8 dkinds = alloc(3);
-        int d = 0;
-        if dargs != null && dkinds != null {
-            dargs[0] = dateCls; dkinds[0] = 0;
-            dargs[1] = selDate; dkinds[1] = 0;
-            dargs[2] = macF64Bits((timeoutMs as float) / 1000.0); dkinds[2] = 1;
-            d = ffi_call_abi(st.fnObjcMsgSend, dargs, dkinds, 3);
-        }
-        if dargs != null { free(dargs as *u8); }
-        if dkinds != null { free(dkinds); }
-        d
+    int nsMode = if st.nsDefaultRunLoopMode != 0 {
+        st.nsDefaultRunLoopMode
     } else {
-        macMsg0(st, dateCls, macSel(st, "distantPast"))
+        macNSString(st, "kCFRunLoopDefaultMode")
     };
 
-    *int args = allocArray<int>(6);
-    if args != null {
-        args[0] = st.nsApp;
-        args[1] = st.selNextEvent;
-        args[2] = -1; // NSEventMaskAny
-        args[3] = untilDate;
-        args[4] = nsMode;
-        args[5] = 1; // dequeue = YES
-        int ev = ffi_call_abi(st.fnObjcMsgSend, args, null, 6);
-        free(args as *u8);
-        if ev != 0 {
-            macTranslateEvent(st, w, ev);
-            macMsg1(st, st.nsApp, st.selSendEvent, ev);
-        }
+    int count = 0;
+    while count < MAC_MAX_POLL_EVENTS {
+        int untilDate = if count == 0 && timeoutMs > 0 {
+            st.abiArgs[0] = st.clsDate; st.abiKinds[0] = 0;
+            st.abiArgs[1] = st.selDateSinceNow; st.abiKinds[1] = 0;
+            st.abiArgs[2] = macF64Bits((timeoutMs as float) / 1000.0); st.abiKinds[2] = 1;
+            ffi_call_abi(st.fnObjcMsgSend, st.abiArgs, st.abiKinds, 3)
+        } else {
+            macMsg0(st, st.clsDate, st.selDistantPast)
+        };
+        st.abiArgs[0] = st.nsApp;
+        st.abiArgs[1] = st.selNextEvent;
+        st.abiArgs[2] = -1; // NSEventMaskAny
+        st.abiArgs[3] = untilDate;
+        st.abiArgs[4] = nsMode;
+        st.abiArgs[5] = 1; // dequeue = YES
+        int ev = ffi_call_abi(st.fnObjcMsgSend, st.abiArgs, null, 6);
+        if ev == 0 { break; }
+        macMsg1(st, st.nsApp, st.selSendEvent, ev);
+        count += 1;
     }
     macPoolDrain(st, pool);
 }
 
 fn macPresent(*PlatformWindow w, *Surface s) => void {
     *MacState st = w.nativeState as *MacState;
-    if st == null || st.nsView == 0 || s == null || s.pixels == null { return; }
-    st.lastPixels = s.pixels;
-    st.lastW = s.width;
-    st.lastH = s.height;
+    if st == null || st.nsView == 0 || s == null || s.pixels == null || s.width <= 0 || s.height <= 0 { return; }
+    if st.fnCGBitmapContextCreate == null || st.fnCGBitmapContextCreateImage == null || st.fnCGColorSpaceCreateDeviceRGB == null {
+        return;
+    }
+    int maxBytes = (~(1 << 63)) / 4;
+    if s.width > maxBytes / s.height { return; }
+    int needBytes = s.width * s.height * 4;
+
+    int pool = macPoolPush(st);
+    // Release old CGImage BEFORE overwriting backingBuf (CoreGraphics may CoW-reference it).
+    if st.cgImage != 0 {
+        if st.fnCGImageRelease != null { ffiCall1(st.fnCGImageRelease, st.cgImage); }
+        st.cgImage = 0;
+    }
+    if needBytes > st.backingCapBytes {
+        *u8 nb = if st.backingBuf == null { alloc(needBytes) } else { realloc_bytes(st.backingBuf as *u8, needBytes) };
+        if nb == null {
+            macPoolDrain(st, pool);
+            return;
+        }
+        st.backingBuf = nb as *u32;
+        st.backingCapBytes = needBytes;
+    }
+    copy_bytes(st.backingBuf as *u8, s.pixels as *u8, needBytes);
+    st.backingW = s.width;
+    st.backingH = s.height;
+
+    int cs = if st.fnCGColorSpaceCreateWithName != null && st.cgColorSpaceSRGB != 0 {
+        ffiCall1(st.fnCGColorSpaceCreateWithName, st.cgColorSpaceSRGB)
+    } else {
+        ffiCall0(st.fnCGColorSpaceCreateDeviceRGB)
+    };
+    if cs == 0 && st.fnCGColorSpaceCreateDeviceRGB != null {
+        cs = ffiCall0(st.fnCGColorSpaceCreateDeviceRGB);
+    }
+    if cs != 0 {
+        // kCGImageAlphaPremultipliedFirst (2) | kCGBitmapByteOrder32Little (2 << 12)
+        st.abiArgs[0] = st.backingBuf as int;
+        st.abiArgs[1] = st.backingW;
+        st.abiArgs[2] = st.backingH;
+        st.abiArgs[3] = 8;
+        st.abiArgs[4] = st.backingW * 4;
+        st.abiArgs[5] = cs;
+        st.abiArgs[6] = 2 | (2 << 12);
+        int bmCtx = ffi_call_abi(st.fnCGBitmapContextCreate, st.abiArgs, null, 7);
+        if bmCtx != 0 {
+            st.cgImage = ffiCall1(st.fnCGBitmapContextCreateImage, bmCtx);
+            if st.fnCGContextRelease != null { ffiCall1(st.fnCGContextRelease, bmCtx); }
+        }
+        if st.fnCGColorSpaceRelease != null { ffiCall1(st.fnCGColorSpaceRelease, cs); }
+    }
+
     macMsg1(st, st.nsView, st.selNeedsDisplay, 1);
+    macMsg0(st, st.nsView, st.selDisplayIfNeeded);
     surfaceClearDirty(s);
+    macPoolDrain(st, pool);
 }
 
 fn macSetTitle(*PlatformWindow w, str title) => void {
     *MacState st = w.nativeState as *MacState;
     if st == null || st.nsWindow == 0 { return; }
     int pool = macPoolPush(st);
-    int strCls = macClass(st, "NSString");
-    *u8 cs = macCstr(title);
-    if cs != null {
-        int nsTitle = macMsg1(st, strCls, macSel(st, "stringWithUTF8String:"), cs as int);
-        free(cs);
-        if nsTitle != 0 {
-            macMsg1(st, st.nsWindow, st.selSetTitle, nsTitle);
+    int nsTitle = macNSString(st, title);
+    if nsTitle != 0 {
+        macMsg1(st, st.nsWindow, st.selSetTitle, nsTitle);
+    }
+    macPoolDrain(st, pool);
+}
+
+fn macSetImeRect(*PlatformWindow w, Rect r) => void {
+    *MacState st = w.nativeState as *MacState;
+    if st == null { return; }
+    st.imeRect = r;
+    if st.nsView != 0 && st.selInputContext != 0 && st.selInvalidateCharCoords != 0 {
+        int ic = macMsg0(st, st.nsView, st.selInputContext);
+        if ic != 0 {
+            macMsg0(st, ic, st.selInvalidateCharCoords);
+        }
+    }
+}
+
+fn macClipboardGet(*PlatformWindow w) => str {
+    *MacState st = w.nativeState as *MacState;
+    if st == null || st.clsPasteboard == 0 { return ""; }
+    int pool = macPoolPush(st);
+    int pb = macMsg0(st, st.clsPasteboard, st.selGeneralPasteboard);
+    int ptype = if st.nsPasteboardTypeString != 0 {
+        st.nsPasteboardTypeString
+    } else {
+        macNSString(st, "public.utf8-plain-text")
+    };
+    *u8 out = null;
+    int n = 0;
+    if pb != 0 && ptype != 0 {
+        int nsStr = macMsg1(st, pb, st.selStringForType, ptype);
+        if nsStr != 0 {
+            *u8 cptr = macMsg0(st, nsStr, st.selUtf8String) as *u8;
+            if cptr != null {
+                n = macCstrLen(cptr);
+                if n > 0 {
+                    out = alloc(n + 1);
+                    if out != null {
+                        copy_bytes(out, cptr, n);
+                        out[n] = 0;
+                    } else {
+                        n = 0;
+                    }
+                }
+            }
+        }
+    }
+    macPoolDrain(st, pool);
+    if out == null || n <= 0 { return ""; }
+    return str_from_parts(out, n);
+}
+
+fn macClipboardSet(*PlatformWindow w, str text) => void {
+    *MacState st = w.nativeState as *MacState;
+    if st == null || st.clsPasteboard == 0 { return; }
+    int pool = macPoolPush(st);
+    int pb = macMsg0(st, st.clsPasteboard, st.selGeneralPasteboard);
+    int ptype = if st.nsPasteboardTypeString != 0 {
+        st.nsPasteboardTypeString
+    } else {
+        macNSString(st, "public.utf8-plain-text")
+    };
+    if pb != 0 && ptype != 0 {
+        macMsg0(st, pb, st.selClearContents);
+        int nsStr = macNSString(st, text);
+        if nsStr != 0 {
+            macMsg2(st, pb, st.selSetStringForType, nsStr, ptype);
         }
     }
     macPoolDrain(st, pool);
 }
 
+fn macFreeState(*MacState st) => void {
+    if st == null { return; }
+    int pool = macPoolPush(st);
+    macListRemove(st);
+    if st.nsView != 0 && st.nsTrackingArea != 0 && st.selRemoveTrackingArea != 0 {
+        macMsg1(st, st.nsView, st.selRemoveTrackingArea, st.nsTrackingArea);
+    }
+    if st.nsWindow != 0 && st.selSetDelegate != 0 {
+        macMsg1(st, st.nsWindow, st.selSetDelegate, 0);
+    }
+    if st.nsView != 0 { macSetAssoc(st.nsView, null); }
+    if st.nsDelegate != 0 { macSetAssoc(st.nsDelegate, null); }
+    if st.nsWindow != 0 && st.selClose != 0 {
+        macMsg0(st, st.nsWindow, st.selClose);
+    }
+    if st.nsTrackingArea != 0 && st.selRelease != 0 {
+        macMsg0(st, st.nsTrackingArea, st.selRelease);
+        st.nsTrackingArea = 0;
+    }
+    if st.nsView != 0 && st.selRelease != 0 {
+        macMsg0(st, st.nsView, st.selRelease);
+        st.nsView = 0;
+    }
+    if st.nsDelegate != 0 && st.selRelease != 0 {
+        macMsg0(st, st.nsDelegate, st.selRelease);
+        st.nsDelegate = 0;
+    }
+    if st.nsWindow != 0 && st.selRelease != 0 {
+        macMsg0(st, st.nsWindow, st.selRelease);
+        st.nsWindow = 0;
+    }
+    if st.cgImage != 0 && st.fnCGImageRelease != null {
+        ffiCall1(st.fnCGImageRelease, st.cgImage);
+        st.cgImage = 0;
+    }
+    macPoolDrain(st, pool);
+    if st.backingBuf != null { free(st.backingBuf as *u8); st.backingBuf = null; }
+    if st.markedBuf != null { free(st.markedBuf); st.markedBuf = null; }
+    if st.retBuf != null { free(st.retBuf); st.retBuf = null; }
+    if st.retBuf2 != null { free(st.retBuf2); st.retBuf2 = null; }
+    if st.abiArgs != null { free(st.abiArgs as *u8); st.abiArgs = null; }
+    if st.abiKinds != null { free(st.abiKinds); st.abiKinds = null; }
+    if st.superBuf != null { free(st.superBuf); st.superBuf = null; }
+    st.owner = null;
+    free(st as *u8);
+}
+
 fn macClose(*PlatformWindow w) => void {
     *MacState st = w.nativeState as *MacState;
     if st == null { return; }
-    if g_mac_active == st { g_mac_active = null; }
-    if st.nsWindow != 0 {
-        macMsg0(st, st.nsWindow, st.selClose);
-        st.nsWindow = 0;
-    }
-    st.lastPixels = null;
-    free(st as *u8);
     w.nativeState = null;
+    macFreeState(st);
+}
+
+fn macAddMethod(*MacState st, int cls, str selName, int imp, str sigEnc) => void {
+    *u8 sig = macCstr(sigEnc);
+    if sig != null {
+        ffiCall4(st.fnClassAddMethod, cls, macSel(st, selName), imp, sig as int);
+        free(sig);
+    }
+}
+
+fn macEnsureClasses(*MacState st) => void {
+    if g_mac_classes_registered { return; }
+    if st.fnObjcAllocClassPair == null || st.fnObjcRegisterClassPair == null || st.fnClassAddMethod == null {
+        return;
+    }
+    int baseObj = macClass(st, "NSObject");
+    int baseView = macClass(st, "NSView");
+
+    // 1. ZynxUiAppDelegate
+    int appDelCls = macClass(st, "ZynxUiAppDelegate");
+    if appDelCls == 0 && baseObj != 0 {
+        *u8 cname = macCstr("ZynxUiAppDelegate");
+        if cname != null {
+            appDelCls = ffiCall3(st.fnObjcAllocClassPair, baseObj, cname as int, 0);
+            free(cname);
+            if appDelCls != 0 {
+                fn(int, int, int) => int fTerm = zxUiMacAppShouldTerminate;
+                macAddMethod(st, appDelCls, "applicationShouldTerminate:", fTerm as int, "Q@:@");
+                ffiCall1(st.fnObjcRegisterClassPair, appDelCls);
+            }
+        }
+    }
+    g_mac_app_delegate_cls = appDelCls;
+
+    // 2. ZynxUiWindowDelegate
+    int winDelCls = macClass(st, "ZynxUiWindowDelegate");
+    if winDelCls == 0 && baseObj != 0 {
+        *u8 cname = macCstr("ZynxUiWindowDelegate");
+        if cname != null {
+            winDelCls = ffiCall3(st.fnObjcAllocClassPair, baseObj, cname as int, 0);
+            free(cname);
+            if winDelCls != 0 {
+                fn(int, int, int) => int fClose = zxUiMacWindowShouldClose;
+                fn(int, int, int) => void fResize = zxUiMacWindowDidResize;
+                fn(int, int, int) => void fBack = zxUiMacWindowDidChangeBacking;
+                fn(int, int, int) => void fFocus = zxUiMacWindowDidBecomeKey;
+                fn(int, int, int) => void fBlur = zxUiMacWindowDidResignKey;
+                macAddMethod(st, winDelCls, "windowShouldClose:", fClose as int, "B@:@");
+                macAddMethod(st, winDelCls, "windowDidResize:", fResize as int, "v@:@");
+                macAddMethod(st, winDelCls, "windowDidChangeBackingProperties:", fBack as int, "v@:@");
+                macAddMethod(st, winDelCls, "windowDidBecomeKey:", fFocus as int, "v@:@");
+                macAddMethod(st, winDelCls, "windowDidResignKey:", fBlur as int, "v@:@");
+                ffiCall1(st.fnObjcRegisterClassPair, winDelCls);
+            }
+        }
+    }
+    g_mac_delegate_cls = winDelCls;
+
+    // 3. ZynxUiCanvasView (Responder + NSTextInputClient)
+    int viewCls = macClass(st, "ZynxUiCanvasView");
+    if viewCls == 0 && baseView != 0 {
+        *u8 cname = macCstr("ZynxUiCanvasView");
+        if cname != null {
+            viewCls = ffiCall3(st.fnObjcAllocClassPair, baseView, cname as int, 0);
+            free(cname);
+            if viewCls != 0 {
+                fn(int, int) => void fDraw = zxUiMacDrawRect;
+                fn(int, int) => int fFirst = zxUiMacAcceptsFirstResponder;
+                fn(int, int, int) => void fMD = zxUiMacMouseDown;
+                fn(int, int, int) => void fMU = zxUiMacMouseUp;
+                fn(int, int, int) => void fRMD = zxUiMacRightMouseDown;
+                fn(int, int, int) => void fRMU = zxUiMacRightMouseUp;
+                fn(int, int, int) => void fOMD = zxUiMacOtherMouseDown;
+                fn(int, int, int) => void fOMU = zxUiMacOtherMouseUp;
+                fn(int, int, int) => void fMM = zxUiMacMouseMove;
+                fn(int, int, int) => void fME = zxUiMacMouseExited;
+                fn(int, int, int) => void fSW = zxUiMacScrollWheel;
+                fn(int, int, int) => void fKD = zxUiMacKeyDown;
+                fn(int, int, int) => void fKU = zxUiMacKeyUp;
+                fn(int, int, int, int, int) => void fIns = zxUiMacInsertText;
+                fn(int, int, int) => void fCmd = zxUiMacDoCommandBySelector;
+                fn(int, int, int, int, int, int, int) => void fMark = zxUiMacSetMarkedText;
+                fn(int, int) => void fUnmark = zxUiMacUnmarkText;
+                fn(int, int) => int fHasMark = zxUiMacHasMarkedText;
+                fn(int, int, int, int, int) => int fAttrSub = zxUiMacAttributedSubstring;
+                fn(int, int) => int fValidAttrs = zxUiMacValidAttributes;
+                fn(int, int, int) => int fResp = zxUiMacRespondsToSelector;
+                fn(int, int, int) => int fSig = zxUiMacMethodSigForSelector;
+                fn(int, int, int) => void fFwd = zxUiMacForwardInvocation;
+
+                macAddMethod(st, viewCls, "drawRect:", fDraw as int, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
+                macAddMethod(st, viewCls, "acceptsFirstResponder", fFirst as int, "B@:");
+                macAddMethod(st, viewCls, "mouseDown:", fMD as int, "v@:@");
+                macAddMethod(st, viewCls, "mouseUp:", fMU as int, "v@:@");
+                macAddMethod(st, viewCls, "rightMouseDown:", fRMD as int, "v@:@");
+                macAddMethod(st, viewCls, "rightMouseUp:", fRMU as int, "v@:@");
+                macAddMethod(st, viewCls, "otherMouseDown:", fOMD as int, "v@:@");
+                macAddMethod(st, viewCls, "otherMouseUp:", fOMU as int, "v@:@");
+                macAddMethod(st, viewCls, "mouseMoved:", fMM as int, "v@:@");
+                macAddMethod(st, viewCls, "mouseDragged:", fMM as int, "v@:@");
+                macAddMethod(st, viewCls, "rightMouseDragged:", fMM as int, "v@:@");
+                macAddMethod(st, viewCls, "otherMouseDragged:", fMM as int, "v@:@");
+                macAddMethod(st, viewCls, "mouseExited:", fME as int, "v@:@");
+                macAddMethod(st, viewCls, "scrollWheel:", fSW as int, "v@:@");
+                macAddMethod(st, viewCls, "keyDown:", fKD as int, "v@:@");
+                macAddMethod(st, viewCls, "keyUp:", fKU as int, "v@:@");
+
+                macAddMethod(st, viewCls, "insertText:replacementRange:", fIns as int, "v@:@{_NSRange=QQ}");
+                macAddMethod(st, viewCls, "doCommandBySelector:", fCmd as int, "v@::");
+                macAddMethod(st, viewCls, "setMarkedText:selectedRange:replacementRange:", fMark as int, "v@:@{_NSRange=QQ}{_NSRange=QQ}");
+                macAddMethod(st, viewCls, "unmarkText", fUnmark as int, "v@:");
+                macAddMethod(st, viewCls, "hasMarkedText", fHasMark as int, "B@:");
+                macAddMethod(st, viewCls, "attributedSubstringForProposedRange:actualRange:", fAttrSub as int, "@@:{_NSRange=QQ}^{_NSRange=QQ}");
+                macAddMethod(st, viewCls, "validAttributesForMarkedText", fValidAttrs as int, "@@:");
+                macAddMethod(st, viewCls, "respondsToSelector:", fResp as int, "B@::");
+                macAddMethod(st, viewCls, "methodSignatureForSelector:", fSig as int, "@@::");
+                macAddMethod(st, viewCls, "forwardInvocation:", fFwd as int, "v@:@");
+
+                if st.fnObjcGetProtocol != null && st.fnClassAddProtocol != null {
+                    *u8 pname = macCstr("NSTextInputClient");
+                    if pname != null {
+                        int proto = ffiCall1(st.fnObjcGetProtocol, pname as int);
+                        free(pname);
+                        if proto != 0 {
+                            ffiCall2(st.fnClassAddProtocol, viewCls, proto);
+                        }
+                    }
+                }
+                ffiCall1(st.fnObjcRegisterClassPair, viewCls);
+            }
+        }
+    }
+    g_mac_view_cls = viewCls;
+    g_mac_classes_registered = true;
+}
+
+fn macMenuAddItem(*MacState st, int menu, str title, str actionSel, str keyEq) => void {
+    int itemCls = macClass(st, "NSMenuItem");
+    if itemCls == 0 { return; }
+    int item = macMsg0(st, itemCls, st.selAlloc);
+    if item == 0 { return; }
+    int nsTitle = macNSString(st, title);
+    int nsKey = macNSString(st, keyEq);
+    int sel = macSel(st, actionSel);
+    int initSel = macSel(st, "initWithTitle:action:keyEquivalent:");
+    item = ffiCall5(st.fnObjcMsgSend, item, initSel, nsTitle, sel, nsKey);
+    if item != 0 {
+        macMsg1(st, menu, macSel(st, "addItem:"), item);
+        macMsg0(st, item, st.selRelease);
+    }
+}
+
+fn macEnsureAppInit(*MacState st) => void {
+    if g_mac_app_initialized { return; }
+    macMsg1(st, st.nsApp, macSel(st, "setActivationPolicy:"), 0); // NSApplicationActivationPolicyRegular
+
+    if g_mac_app_delegate_cls != 0 && g_mac_app_delegate == 0 {
+        int d = macMsg0(st, g_mac_app_delegate_cls, st.selAlloc);
+        if d != 0 {
+            g_mac_app_delegate = macMsg0(st, d, st.selInit);
+            if g_mac_app_delegate != 0 {
+                macMsg1(st, st.nsApp, st.selSetDelegate, g_mac_app_delegate);
+            }
+        }
+    }
+
+    // Minimal App + Window menus so Cmd+Q / Cmd+W / Cmd+M / Cmd+H work cleanly without an .app bundle.
+    int menuCls = macClass(st, "NSMenu");
+    int itemCls = macClass(st, "NSMenuItem");
+    if menuCls != 0 && itemCls != 0 {
+        int selAddItem = macSel(st, "addItem:");
+        int selSetSub = macSel(st, "setSubmenu:");
+        int mainBar = macMsg0(st, macMsg0(st, menuCls, st.selAlloc), st.selInit);
+        int appItem = macMsg0(st, macMsg0(st, itemCls, st.selAlloc), st.selInit);
+        int appMenu = macMsg0(st, macMsg0(st, menuCls, st.selAlloc), st.selInit);
+        macMenuAddItem(st, appMenu, "Hide", "hide:", "h");
+        macMenuAddItem(st, appMenu, "Quit", "terminate:", "q");
+        macMsg1(st, appItem, selSetSub, appMenu);
+        macMsg1(st, mainBar, selAddItem, appItem);
+
+        int winItem = macMsg0(st, macMsg0(st, itemCls, st.selAlloc), st.selInit);
+        int winMenu = macMsg1(st, macMsg0(st, menuCls, st.selAlloc), macSel(st, "initWithTitle:"), macNSString(st, "Window"));
+        macMenuAddItem(st, winMenu, "Close", "performClose:", "w");
+        macMenuAddItem(st, winMenu, "Minimize", "performMiniaturize:", "m");
+        macMsg1(st, winItem, selSetSub, winMenu);
+        macMsg1(st, mainBar, selAddItem, winItem);
+
+        macMsg1(st, st.nsApp, macSel(st, "setMainMenu:"), mainBar);
+        macMsg0(st, appMenu, st.selRelease);
+        macMsg0(st, appItem, st.selRelease);
+        macMsg0(st, winMenu, st.selRelease);
+        macMsg0(st, winItem, st.selRelease);
+        macMsg0(st, mainBar, st.selRelease);
+    }
+
+    if g_mac_valid_attrs == 0 && st.clsArray != 0 {
+        int arr = macMsg0(st, st.clsArray, macSel(st, "array"));
+        if arr != 0 {
+            g_mac_valid_attrs = macMsg0(st, arr, st.selRetain);
+        }
+    }
+
+    macMsg0(st, st.nsApp, macSel(st, "finishLaunching"));
+    g_mac_app_initialized = true;
 }
 
 pub fn macosOpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
@@ -296,11 +1277,21 @@ pub fn macosOpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     }
     *MacState st = allocZeroed<MacState>(1);
     if st == null { return Result::Err(UiError::OutOfMemory); }
+    st.retBuf = allocZeroed<u8>(32);
+    st.retBuf2 = allocZeroed<u8>(32);
+    st.abiArgs = allocArray<int>(12);
+    st.abiKinds = allocZeroed<u8>(12);
+    st.superBuf = allocZeroed<u8>(16);
+    if st.retBuf == null || st.retBuf2 == null || st.abiArgs == null || st.abiKinds == null || st.superBuf == null {
+        macFreeState(st);
+        return Result::Err(UiError::OutOfMemory);
+    }
+
     st.libObjc = openLib("/usr/lib/libobjc.A.dylib");
     st.appKit = openLib("/System/Library/Frameworks/AppKit.framework/AppKit");
     st.coreGfx = openLib("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
     if st.libObjc == null || st.appKit == null || st.coreGfx == null {
-        free(st as *u8);
+        macFreeState(st);
         return Result::Err(UiError::WindowCreateFailed("failed to load libobjc/AppKit/CoreGraphics"));
     }
 
@@ -308,125 +1299,226 @@ pub fn macosOpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
     st.fnObjcAllocClassPair = loadSym(st.libObjc, "objc_allocateClassPair");
     st.fnObjcRegisterClassPair = loadSym(st.libObjc, "objc_registerClassPair");
     st.fnClassAddMethod = loadSym(st.libObjc, "class_addMethod");
+    st.fnClassAddProtocol = loadSym(st.libObjc, "class_addProtocol");
+    st.fnObjcGetProtocol = loadSym(st.libObjc, "objc_getProtocol");
+    st.fnClassGetSuperclass = loadSym(st.libObjc, "class_getSuperclass");
     st.fnSelRegisterName = loadSym(st.libObjc, "sel_registerName");
     st.fnObjcMsgSend = loadSym(st.libObjc, "objc_msgSend");
+    st.fnObjcMsgSendSuper = loadSym(st.libObjc, "objc_msgSendSuper");
+    st.fnGetAssoc = loadSym(st.libObjc, "objc_getAssociatedObject");
+    st.fnSetAssoc = loadSym(st.libObjc, "objc_setAssociatedObject");
     st.fnCGBitmapContextCreate = loadSym(st.coreGfx, "CGBitmapContextCreate");
     st.fnCGBitmapContextCreateImage = loadSym(st.coreGfx, "CGBitmapContextCreateImage");
     st.fnCGContextDrawImage = loadSym(st.coreGfx, "CGContextDrawImage");
     st.fnCGColorSpaceCreateDeviceRGB = loadSym(st.coreGfx, "CGColorSpaceCreateDeviceRGB");
+    st.fnCGColorSpaceCreateWithName = loadSym(st.coreGfx, "CGColorSpaceCreateWithName");
+    *u8 srgbSym = loadSym(st.coreGfx, "kCGColorSpaceSRGB");
+    if srgbSym != null { st.cgColorSpaceSRGB = *(srgbSym as *int); }
     st.fnCGImageRelease = loadSym(st.coreGfx, "CGImageRelease");
     st.fnCGContextRelease = loadSym(st.coreGfx, "CGContextRelease");
     st.fnCGColorSpaceRelease = loadSym(st.coreGfx, "CGColorSpaceRelease");
+    st.fnCGContextSetRGBFillColor = loadSym(st.coreGfx, "CGContextSetRGBFillColor");
+    st.fnCGContextFillRect = loadSym(st.coreGfx, "CGContextFillRect");
 
-    if st.fnObjcGetClass == null || st.fnSelRegisterName == null || st.fnObjcMsgSend == null {
-        free(st as *u8);
+    if st.fnObjcGetClass == null || st.fnSelRegisterName == null || st.fnObjcMsgSend == null
+        || st.fnGetAssoc == null || st.fnSetAssoc == null {
+        macFreeState(st);
         return Result::Err(UiError::WindowCreateFailed("missing Objective-C runtime symbols"));
     }
 
+    g_mac_fn_msg_send = st.fnObjcMsgSend;
+    g_mac_fn_msg_send_super = st.fnObjcMsgSendSuper;
+    g_mac_fn_get_assoc = st.fnGetAssoc;
+    g_mac_fn_set_assoc = st.fnSetAssoc;
+    g_mac_fn_class_get_super = st.fnClassGetSuperclass;
+    g_mac_fn_get_class = st.fnObjcGetClass;
+    g_mac_fn_sel_reg = st.fnSelRegisterName;
+
+    // Cache classes & selectors once per window state
+    st.clsPool = macClass(st, "NSAutoreleasePool");
+    st.clsGfxCtx = macClass(st, "NSGraphicsContext");
+    st.clsString = macClass(st, "NSString");
+    st.clsDate = macClass(st, "NSDate");
+    st.clsArray = macClass(st, "NSArray");
+    st.clsInv = macClass(st, "NSInvocation");
+    st.clsSig = macClass(st, "NSMethodSignature");
+    st.clsPasteboard = macClass(st, "NSPasteboard");
+    st.clsTrackingArea = macClass(st, "NSTrackingArea");
+
     st.selAlloc = macSel(st, "alloc");
     st.selInit = macSel(st, "init");
+    st.selInitWithFrame = macSel(st, "initWithFrame:");
     st.selDrain = macSel(st, "drain");
+    st.selRelease = macSel(st, "release");
+    st.selRetain = macSel(st, "retain");
     st.selNextEvent = macSel(st, "nextEventMatchingMask:untilDate:inMode:dequeue:");
     st.selSendEvent = macSel(st, "sendEvent:");
     st.selSetTitle = macSel(st, "setTitle:");
     st.selNeedsDisplay = macSel(st, "setNeedsDisplay:");
+    st.selDisplayIfNeeded = macSel(st, "displayIfNeeded");
     st.selBackingScale = macSel(st, "backingScaleFactor");
-    st.selType = macSel(st, "type");
-    st.selLocationInWindow = macSel(st, "locationInWindow");
     st.selKeyCode = macSel(st, "keyCode");
     st.selModifierFlags = macSel(st, "modifierFlags");
+    st.selCharacters = macSel(st, "characters");
+    st.selUtf8String = macSel(st, "UTF8String");
+    st.selStrWithUtf8 = macSel(st, "stringWithUTF8String:");
+    st.selDateSinceNow = macSel(st, "dateWithTimeIntervalSinceNow:");
+    st.selDistantPast = macSel(st, "distantPast");
+    st.selLocationInWindow = macSel(st, "locationInWindow");
+    st.selBounds = macSel(st, "bounds");
+    st.selScrollDeltaX = macSel(st, "scrollingDeltaX");
+    st.selScrollDeltaY = macSel(st, "scrollingDeltaY");
+    st.selHasPreciseScroll = macSel(st, "hasPreciseScrollingDeltas");
     st.selClose = macSel(st, "close");
     st.selCurrentContext = macSel(st, "currentContext");
     st.selCGContext = macSel(st, "CGContext");
+    st.selMethodSigForSel = macSel(st, "methodSignatureForSelector:");
+    st.selInvWithSig = macSel(st, "invocationWithMethodSignature:");
+    st.selSetTarget = macSel(st, "setTarget:");
+    st.selSetSelector = macSel(st, "setSelector:");
+    st.selSelector = macSel(st, "selector");
+    st.selInvoke = macSel(st, "invoke");
+    st.selGetRetVal = macSel(st, "getReturnValue:");
+    st.selSetRetVal = macSel(st, "setReturnValue:");
+    st.selSetArgAtIdx = macSel(st, "setArgument:atIndex:");
+    st.selGetArgAtIdx = macSel(st, "getArgument:atIndex:");
+    st.selConvertRectToScreen = macSel(st, "convertRectToScreen:");
+    st.selArrayWithObject = macSel(st, "arrayWithObject:");
+    st.selInterpretKeyEvents = macSel(st, "interpretKeyEvents:");
+    st.selRespondsToSelector = macSel(st, "respondsToSelector:");
+    st.selString = macSel(st, "string");
+    st.selInputContext = macSel(st, "inputContext");
+    st.selInvalidateCharCoords = macSel(st, "invalidateCharacterCoordinates");
+    st.selGeneralPasteboard = macSel(st, "generalPasteboard");
+    st.selClearContents = macSel(st, "clearContents");
+    st.selStringForType = macSel(st, "stringForType:");
+    st.selSetStringForType = macSel(st, "setString:forType:");
+    st.selRemoveTrackingArea = macSel(st, "removeTrackingArea:");
+    st.selSetDelegate = macSel(st, "setDelegate:");
+    st.selSelectedRange = macSel(st, "selectedRange");
+    st.selMarkedRange = macSel(st, "markedRange");
+    st.selFirstRect = macSel(st, "firstRectForCharacterRange:actualRange:");
+    st.selCharIndexForPoint = macSel(st, "characterIndexForPoint:");
+    st.selSigWithTypes = macSel(st, "signatureWithObjCTypes:");
+
+    g_mac_cls_ns_sig = st.clsSig;
+    g_mac_sel_sig_types = st.selSigWithTypes;
+
+    *u8 modeSym = loadSym(st.appKit, "NSDefaultRunLoopMode");
+    if modeSym != null { st.nsDefaultRunLoopMode = *(modeSym as *int); }
+    *u8 pbSym = loadSym(st.appKit, "NSPasteboardTypeString");
+    if pbSym != null { st.nsPasteboardTypeString = *(pbSym as *int); }
+
+    int pool = macPoolPush(st);
+    macEnsureClasses(st);
 
     int appCls = macClass(st, "NSApplication");
     st.nsApp = macMsg0(st, appCls, macSel(st, "sharedApplication"));
-    macMsg1(st, st.nsApp, macSel(st, "setActivationPolicy:"), 0);
+    macEnsureAppInit(st);
 
     int winCls = macClass(st, "NSWindow");
     int winAlloc = macMsg0(st, winCls, st.selAlloc);
     int selInitWin = macSel(st, "initWithContentRect:styleMask:backing:defer:");
     int styleMask = 1 | 2 | 4 | (if cfg.resizable { 8 } else { 0 });
 
-    *int args = allocArray<int>(9);
-    *u8 kinds = alloc(9);
-    if args == null || kinds == null {
-        if args != null { free(args as *u8); }
-        if kinds != null { free(kinds); }
-        free(st as *u8);
-        return Result::Err(UiError::OutOfMemory);
-    }
-    args[0] = winAlloc; kinds[0] = 0;
-    args[1] = selInitWin; kinds[1] = 0;
-    args[2] = macF64Bits(0.0); kinds[2] = 1;
-    args[3] = macF64Bits(0.0); kinds[3] = 1;
-    args[4] = macF64Bits(cfg.width as float); kinds[4] = 1;
-    args[5] = macF64Bits(cfg.height as float); kinds[5] = 1;
-    args[6] = styleMask; kinds[6] = 0;
-    args[7] = 2; kinds[7] = 0;
-    args[8] = 0; kinds[8] = 0;
-    st.nsWindow = ffi_call_abi(st.fnObjcMsgSend, args, kinds, 9);
-    free(args as *u8);
-    free(kinds);
-
+    st.abiArgs[0] = winAlloc; st.abiKinds[0] = 0;
+    st.abiArgs[1] = selInitWin; st.abiKinds[1] = 0;
+    st.abiArgs[2] = macF64Bits(0.0); st.abiKinds[2] = 1;
+    st.abiArgs[3] = macF64Bits(0.0); st.abiKinds[3] = 1;
+    st.abiArgs[4] = macF64Bits(cfg.width as float); st.abiKinds[4] = 1;
+    st.abiArgs[5] = macF64Bits(cfg.height as float); st.abiKinds[5] = 1;
+    st.abiArgs[6] = styleMask; st.abiKinds[6] = 0;
+    st.abiArgs[7] = 2; st.abiKinds[7] = 0; // NSBackingStoreBuffered
+    st.abiArgs[8] = 0; st.abiKinds[8] = 0; // defer = NO
+    st.nsWindow = ffi_call_abi(st.fnObjcMsgSend, st.abiArgs, st.abiKinds, 9);
     if st.nsWindow == 0 {
-        free(st as *u8);
+        macPoolDrain(st, pool);
+        macFreeState(st);
         return Result::Err(UiError::WindowCreateFailed("NSWindow init failed"));
     }
 
-    // Register custom NSView subclass backed by zxUiMacDrawRect when runtime helpers are available.
-    int customView = 0;
-    if st.fnObjcAllocClassPair != null && st.fnObjcRegisterClassPair != null && st.fnClassAddMethod != null {
-        int existing = macClass(st, "ZynxUiCanvasView");
-        if existing == 0 {
-            int baseView = macClass(st, "NSView");
-            *u8 cname = macCstr("ZynxUiCanvasView");
-            if baseView != 0 && cname != null {
-                int newCls = ffiCall3(st.fnObjcAllocClassPair, baseView, cname as int, 0);
-                if newCls != 0 {
-                    *u8 sig = macCstr("v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
-                    fn(int, int) => void drawFn = zxUiMacDrawRect;
-                    if sig != null {
-                        ffiCall4(st.fnClassAddMethod, newCls, macSel(st, "drawRect:"), drawFn as int, sig as int);
-                        free(sig);
-                    }
-                    ffiCall1(st.fnObjcRegisterClassPair, newCls);
-                    existing = newCls;
-                }
-            }
-            if cname != null { free(cname); }
-        }
-        if existing != 0 {
-            int va = macMsg0(st, existing, st.selAlloc);
-            if va != 0 {
-                customView = macMsg0(st, va, st.selInit);
-                if customView != 0 {
-                    macMsg1(st, st.nsWindow, macSel(st, "setContentView:"), customView);
-                }
-            }
-        }
-    }
-    st.nsView = if customView != 0 { customView } else { macMsg0(st, st.nsWindow, macSel(st, "contentView")) };
+    // Prevent AppKit from releasing nsWindow inside [close]; macFreeState releases once explicitly.
+    macMsg1(st, st.nsWindow, macSel(st, "setReleasedWhenClosed:"), 0);
+    macMsg1(st, st.nsWindow, macSel(st, "setAcceptsMouseMovedEvents:"), 1);
 
-    *int sargs = allocArray<int>(2);
-    float scale = 1.0;
-    if sargs != null {
-        sargs[0] = st.nsWindow;
-        sargs[1] = st.selBackingScale;
-        scale = ffi_call_abi_f64(st.fnObjcMsgSend, sargs, null, 2);
-        free(sargs as *u8);
+    st.abiArgs[0] = st.nsWindow; st.abiKinds[0] = 0;
+    st.abiArgs[1] = macSel(st, "setContentMinSize:"); st.abiKinds[1] = 0;
+    st.abiArgs[2] = macF64Bits(if cfg.minWidth > 0 { cfg.minWidth as float } else { 64.0 }); st.abiKinds[2] = 1;
+    st.abiArgs[3] = macF64Bits(if cfg.minHeight > 0 { cfg.minHeight as float } else { 64.0 }); st.abiKinds[3] = 1;
+    ffi_call_abi(st.fnObjcMsgSend, st.abiArgs, st.abiKinds, 4);
+
+    if g_mac_delegate_cls != 0 {
+        int delAlloc = macMsg0(st, g_mac_delegate_cls, st.selAlloc);
+        if delAlloc != 0 {
+            st.nsDelegate = macMsg0(st, delAlloc, st.selInit);
+            if st.nsDelegate != 0 {
+                macSetAssoc(st.nsDelegate, st);
+                macMsg1(st, st.nsWindow, st.selSetDelegate, st.nsDelegate);
+            }
+        }
     }
-    if scale < 0.5 { scale = 1.0; }
+
+    if g_mac_view_cls != 0 {
+        int va = macMsg0(st, g_mac_view_cls, st.selAlloc);
+        if va != 0 {
+            st.abiArgs[0] = va; st.abiKinds[0] = 0;
+            st.abiArgs[1] = st.selInitWithFrame; st.abiKinds[1] = 0;
+            st.abiArgs[2] = macF64Bits(0.0); st.abiKinds[2] = 1;
+            st.abiArgs[3] = macF64Bits(0.0); st.abiKinds[3] = 1;
+            st.abiArgs[4] = macF64Bits(cfg.width as float); st.abiKinds[4] = 1;
+            st.abiArgs[5] = macF64Bits(cfg.height as float); st.abiKinds[5] = 1;
+            st.nsView = ffi_call_abi(st.fnObjcMsgSend, st.abiArgs, st.abiKinds, 6);
+            if st.nsView != 0 {
+                macSetAssoc(st.nsView, st);
+                macMsg1(st, st.nsWindow, macSel(st, "setContentView:"), st.nsView);
+                macMsg1(st, st.nsWindow, macSel(st, "makeFirstResponder:"), st.nsView);
+
+                if st.clsTrackingArea != 0 {
+                    int taAlloc = macMsg0(st, st.clsTrackingArea, st.selAlloc);
+                    if taAlloc != 0 {
+                        // MouseEnteredAndExited (0x01) | MouseMoved (0x02) | ActiveInKeyWindow (0x20) | InVisibleRect (0x200)
+                        int taOpts = 0x01 | 0x02 | 0x20 | 0x200;
+                        st.abiArgs[0] = taAlloc; st.abiKinds[0] = 0;
+                        st.abiArgs[1] = macSel(st, "initWithRect:options:owner:userInfo:"); st.abiKinds[1] = 0;
+                        st.abiArgs[2] = macF64Bits(0.0); st.abiKinds[2] = 1;
+                        st.abiArgs[3] = macF64Bits(0.0); st.abiKinds[3] = 1;
+                        st.abiArgs[4] = macF64Bits(cfg.width as float); st.abiKinds[4] = 1;
+                        st.abiArgs[5] = macF64Bits(cfg.height as float); st.abiKinds[5] = 1;
+                        st.abiArgs[6] = taOpts; st.abiKinds[6] = 0;
+                        st.abiArgs[7] = st.nsView; st.abiKinds[7] = 0;
+                        st.abiArgs[8] = 0; st.abiKinds[8] = 0;
+                        st.nsTrackingArea = ffi_call_abi(st.fnObjcMsgSend, st.abiArgs, st.abiKinds, 9);
+                        if st.nsTrackingArea != 0 {
+                            macMsg1(st, st.nsView, macSel(st, "addTrackingArea:"), st.nsTrackingArea);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if st.nsView == 0 {
+        st.nsView = macMsg0(st, st.nsWindow, macSel(st, "contentView"));
+        if st.nsView != 0 { macMsg0(st, st.nsView, st.selRetain); }
+    }
+
+    st.viewW = cfg.width as float;
+    st.viewH = cfg.height as float;
+    float bw = 0.0;
+    float bh = 0.0;
+    bw, bh = macViewBoundsSize(st);
+    float scale = macQueryScale(st);
 
     *PlatformWindow win = allocZeroed<PlatformWindow>(1);
     if win == null {
-        free(st as *u8);
+        macPoolDrain(st, pool);
+        macFreeState(st);
         return Result::Err(UiError::OutOfMemory);
     }
     *win = PlatformWindow {
         kind: BACKEND_MACOS,
-        width: cfg.width,
-        height: cfg.height,
+        width: if bw >= 1.0 { bw as int } else { cfg.width },
+        height: if bh >= 1.0 { bh as int } else { cfg.height },
         scale: scale,
         open: true,
         events: eventQueueNew(),
@@ -435,14 +1527,17 @@ pub fn macosOpenWindow(WindowConfig cfg) => Result<*PlatformWindow, UiError> {
         presentFn: macPresent,
         pollFn: macPoll,
         setTitleFn: macSetTitle,
-        setImeRectFn: null,
+        setImeRectFn: macSetImeRect,
+        clipboardGetFn: macClipboardGet,
+        clipboardSetFn: macClipboardSet,
     };
     st.owner = win;
-    g_mac_active = st;
+    macListAdd(st);
 
     macSetTitle(win, cfg.title);
     macMsg0(st, st.nsWindow, macSel(st, "center"));
     macMsg1(st, st.nsWindow, macSel(st, "makeKeyAndOrderFront:"), 0);
     macMsg1(st, st.nsApp, macSel(st, "activateIgnoringOtherApps:"), 1);
+    macPoolDrain(st, pool);
     return Result::Ok(win);
 }

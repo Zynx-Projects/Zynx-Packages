@@ -65,8 +65,8 @@ fn drawGraphCanvas(*DisplayList dl, Rect r, *u8 raw) => void {
 fn statusBarText() => str {
     int oid = os_id();
     if oid == OS_WINDOWS { return "Ready | Mode: Retained | Pure Zynx Win32 (verified)"; }
-    if oid == OS_LINUX { return "Ready | Mode: Retained | Linux Wayland/X11 (experimental)"; }
-    if oid == OS_MACOS { return "Ready | Mode: Retained | macOS AppKit (experimental)"; }
+    if oid == OS_LINUX { return "Ready | Mode: Retained | Linux Wayland/X11 (proto-verified)"; }
+    if oid == OS_MACOS { return "Ready | Mode: Retained | macOS AppKit (verified)"; }
     return "Ready | Mode: Retained | Headless";
 }
 
