@@ -260,6 +260,7 @@ fn rasterClear(*Surface s, Color c) => void {
 
 fn rasterFillRect(*Surface s, Rect r, Rect clip, Color c, float opacity) => void {
     Rect ir = rectIntersect(r, clip);
+    if ir.w <= 0.0 || ir.h <= 0.0 { return; }
     int x0 = clampInt(floor(ir.x) as int, 0, s.width);
     int y0 = clampInt(floor(ir.y) as int, 0, s.height);
     int x1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
@@ -299,6 +300,7 @@ fn rasterFillRect(*Surface s, Rect r, Rect clip, Color c, float opacity) => void
 
 fn rasterFillRectGrad(*Surface s, Rect r, Rect clip, Color top, Color bot, float opacity) => void {
     Rect ir = rectIntersect(r, clip);
+    if ir.w <= 0.0 || ir.h <= 0.0 { return; }
     int x0 = clampInt(floor(ir.x) as int, 0, s.width);
     int y0 = clampInt(floor(ir.y) as int, 0, s.height);
     int x1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
@@ -365,6 +367,7 @@ fn rasterFillRoundRect(*Surface s, Rect r, float radius, Rect clip, Color c, flo
         return;
     }
     Rect ir = rectIntersect(r, clip);
+    if ir.w <= 0.0 || ir.h <= 0.0 { return; }
     int x0 = clampInt(floor(ir.x) as int, 0, s.width);
     int y0 = clampInt(floor(ir.y) as int, 0, s.height);
     int x1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
@@ -424,6 +427,7 @@ fn rasterStrokeRoundRect(*Surface s, Rect r, float radius, float thickness, Rect
         return;
     }
     Rect ir = rectIntersect(r, clip);
+    if ir.w <= 0.0 || ir.h <= 0.0 { return; }
     int x0 = clampInt(floor(ir.x) as int, 0, s.width);
     int y0 = clampInt(floor(ir.y) as int, 0, s.height);
     int x1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
@@ -466,6 +470,7 @@ fn rasterShadowRoundRect(*Surface s, Rect r, float radius, float spread, Rect cl
     float sp = maxFloat(spread, 1.0);
     Rect outer = rectNew(r.x - sp, r.y - sp, r.w + sp * 2.0, r.h + sp * 2.0);
     Rect ir = rectIntersect(outer, clip);
+    if ir.w <= 0.0 || ir.h <= 0.0 { return; }
     int x0 = clampInt(floor(ir.x) as int, 0, s.width);
     int y0 = clampInt(floor(ir.y) as int, 0, s.height);
     int x1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
@@ -508,6 +513,7 @@ fn rasterFillCircle(*Surface s, float cx, float cy, float radius, Rect clip, Col
     if radius <= 0.0 { return; }
     Rect box = rectNew(cx - radius - 1.0, cy - radius - 1.0, radius * 2.0 + 2.0, radius * 2.0 + 2.0);
     Rect ir = rectIntersect(box, clip);
+    if ir.w <= 0.0 || ir.h <= 0.0 { return; }
     int x0 = clampInt(floor(ir.x) as int, 0, s.width);
     int y0 = clampInt(floor(ir.y) as int, 0, s.height);
     int x1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
@@ -558,6 +564,7 @@ fn rasterDrawLine(*Surface s, float x0f, float y0f, float x1f, float y1f, float 
     float maxX = maxFloat(x0f, x1f) + halfT + 1.0;
     float maxY = maxFloat(y0f, y1f) + halfT + 1.0;
     Rect ir = rectIntersect(rectNew(minX, minY, maxX - minX, maxY - minY), clip);
+    if ir.w <= 0.0 || ir.h <= 0.0 { return; }
     int x0 = clampInt(floor(ir.x) as int, 0, s.width);
     int y0 = clampInt(floor(ir.y) as int, 0, s.height);
     int x1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
@@ -637,25 +644,27 @@ fn rasterDrawText(*Surface s, float startX, float startY, str text, float fontSi
                             if ((mask >> (GLYPH_W - 1 - gx)) & 1) != 0 {
                                 Rect dot = rectNew(curX + (gx as float) * sc, curY + (gy as float) * sc, dotSz, dotSz);
                                 Rect ir = rectIntersect(dot, clip);
-                                int px0 = clampInt(floor(ir.x) as int, 0, s.width);
-                                int py0 = clampInt(floor(ir.y) as int, 0, s.height);
-                                int px1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
-                                int py1 = clampInt(ceil(ir.y + ir.h) as int, 0, s.height);
-                                if px1 > px0 && py1 > py0 {
-                                    if px0 < minDx { minDx = px0; }
-                                    if py0 < minDy { minDy = py0; }
-                                    if px1 > maxDx { maxDx = px1; }
-                                    if py1 > maxDy { maxDy = py1; }
-                                    int y = py0;
-                                    while y < py1 {
-                                        int row = y * s.stride;
-                                        int x = px0;
-                                        if isOpaque {
-                                            while x < px1 { s.pixels[row + x] = solidPx; x += 1; }
-                                        } else {
-                                            while x < px1 { blendPixel(&s.pixels[row + x], cr, cg, cb, a, 255); x += 1; }
+                                if ir.w > 0.0 && ir.h > 0.0 {
+                                    int px0 = clampInt(floor(ir.x) as int, 0, s.width);
+                                    int py0 = clampInt(floor(ir.y) as int, 0, s.height);
+                                    int px1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);
+                                    int py1 = clampInt(ceil(ir.y + ir.h) as int, 0, s.height);
+                                    if px1 > px0 && py1 > py0 {
+                                        if px0 < minDx { minDx = px0; }
+                                        if py0 < minDy { minDy = py0; }
+                                        if px1 > maxDx { maxDx = px1; }
+                                        if py1 > maxDy { maxDy = py1; }
+                                        int y = py0;
+                                        while y < py1 {
+                                            int row = y * s.stride;
+                                            int x = px0;
+                                            if isOpaque {
+                                                while x < px1 { s.pixels[row + x] = solidPx; x += 1; }
+                                            } else {
+                                                while x < px1 { blendPixel(&s.pixels[row + x], cr, cg, cb, a, 255); x += 1; }
+                                            }
+                                            y += 1;
                                         }
-                                        y += 1;
                                     }
                                 }
                             }
@@ -676,6 +685,7 @@ fn rasterDrawText(*Surface s, float startX, float startY, str text, float fontSi
 fn rasterDrawImage(*Surface s, Rect dst, *u32 imgPx, int imgW, int imgH, Rect clip, float opacity) => void {
     if imgPx == null || imgW <= 0 || imgH <= 0 || dst.w <= 0.0 || dst.h <= 0.0 { return; }
     Rect ir = rectIntersect(dst, clip);
+    if ir.w <= 0.0 || ir.h <= 0.0 { return; }
     int x0 = clampInt(floor(ir.x) as int, 0, s.width);
     int y0 = clampInt(floor(ir.y) as int, 0, s.height);
     int x1 = clampInt(ceil(ir.x + ir.w) as int, 0, s.width);

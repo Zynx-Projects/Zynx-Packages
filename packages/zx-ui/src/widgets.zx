@@ -901,7 +901,9 @@ fn emitNode(*UiContext ctx, int id) => void {
 
     bool pushedClip = false;
     if n.style.clip && kind != NODE_TEXT_INPUT && kind != NODE_CANVAS {
-        dlPushClip(&ctx.dl, r);
+        // Inset ScrollView clip so children do not paint over its 2px sunken border.
+        Rect clipR = if kind == NODE_SCROLL_VIEW { rectInset(r, 2.0, 2.0, 2.0, 2.0) } else { r };
+        dlPushClip(&ctx.dl, clipR);
         pushedClip = true;
     }
 

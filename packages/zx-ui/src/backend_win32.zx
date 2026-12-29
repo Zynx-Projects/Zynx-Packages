@@ -77,6 +77,9 @@ struct Win32State {
 }
 
 bool g_w32_class_registered = false;
+*u8 g_w32_user32 = null;
+*u8 g_w32_fn_get_long = null;
+*u8 g_w32_fn_def_proc = null;
 
 fn w32ReadI32(*u8 buf, int off) => int {
     int u = zx_core::readU32Le(&buf[off]);
@@ -198,7 +201,8 @@ fn w32BlitRect(*Win32State st, int hdc, *u32 pixels, int fullW, int fullH, int d
     st.abiArgs[3] = cw;
     st.abiArgs[4] = ch;
     st.abiArgs[5] = x0;
-    st.abiArgs[6] = y0;
+    // Win32 SetDIBitsToDevice measures ySrc from the bottom-left even for top-down DIBs (biHeight < 0).
+    st.abiArgs[6] = fullH - (y0 + ch);
     st.abiArgs[7] = 0;
     st.abiArgs[8] = fullH;
     st.abiArgs[9] = pixels as int;
@@ -216,12 +220,24 @@ fn w32QueryScale(*Win32State st, int hwnd) => float {
     return (dpi as float) / 96.0;
 }
 
+fn w32EnsureUser32Syms() => void {
+    if g_w32_user32 == null {
+        g_w32_user32 = openLib("user32.dll");
+    }
+    if g_w32_user32 != null {
+        if g_w32_fn_get_long == null {
+            g_w32_fn_get_long = loadSym(g_w32_user32, "GetWindowLongPtrW");
+        }
+        if g_w32_fn_def_proc == null {
+            g_w32_fn_def_proc = loadSym(g_w32_user32, "DefWindowProcW");
+        }
+    }
+}
+
 fn w32GetState(int hwnd) => *Win32State {
-    *u8 user32 = openLib("user32.dll");
-    if user32 == null { return null; }
-    *u8 fnGet = loadSym(user32, "GetWindowLongPtrW");
-    if fnGet == null { return null; }
-    return ffiCall2(fnGet, hwnd, GWLP_USERDATA) as *Win32State;
+    w32EnsureUser32Syms();
+    if g_w32_fn_get_long == null { return null; }
+    return ffiCall2(g_w32_fn_get_long, hwnd, GWLP_USERDATA) as *Win32State;
 }
 
 /// Win32 `WNDPROC` callback using Zynx's `@export("c")` ABI wrapper and per-window `GWLP_USERDATA`.
@@ -242,12 +258,9 @@ fn w32GetState(int hwnd) => *Win32State {
 
     *Win32State st = w32GetState(hwnd);
     if st == null || st.fnDefWindowProcW == null {
-        *u8 u32 = openLib("user32.dll");
-        if u32 != null {
-            *u8 defFn = loadSym(u32, "DefWindowProcW");
-            if defFn != null {
-                return ffiCall4(defFn, hwnd, msg, wParam, lParam);
-            }
+        w32EnsureUser32Syms();
+        if g_w32_fn_def_proc != null {
+            return ffiCall4(g_w32_fn_def_proc, hwnd, msg, wParam, lParam);
         }
         return 0;
     }
