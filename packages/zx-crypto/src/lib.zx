@@ -57,6 +57,12 @@ pub val int ARGON2_VERSION_13 = 0x13;
 pub val int ARGON2_BLOCK_WORDS = 128;
 pub val int ARGON2_BLOCK_BYTES = 1024;
 pub val int ARGON2_SYNC_POINTS = 4;
+/// Maximum derived key length for PBKDF2-HMAC-SHA256 per RFC 8018 §5.2 (`(2^32 - 1) * 32`).
+pub val int PBKDF2_SHA256_MAX_DK_LEN = 0xFFFFFFFF * 32;
+/// Conservative default cost limits enforced by `argon2VerifyPhc` against untrusted PHC inputs.
+pub val int ARGON2_DEFAULT_MAX_MEMORY_KIB = 1048576; // 1 GiB
+pub val int ARGON2_DEFAULT_MAX_ITERATIONS = 64;
+pub val int ARGON2_DEFAULT_MAX_PARALLELISM = 64;
 
 /// Error variants returned by `zx-crypto` operations.
 pub enum CryptoError {
@@ -411,6 +417,9 @@ pub fn base64Decode(str b64, []u8 out) => Result<int, CryptoError> {
 
 /// Encodes `src` using unpadded RFC 4648 URL-safe Base64 (`-` and `_`) into `out`.
 pub fn base64UrlEncodeNoPad([]u8 src, []u8 out) => Result<int, CryptoError> {
+    if src.len > ((zx_core::MAX_I64 / 4) * 3 + 2) {
+        return Result::Err(CryptoError::InvalidInput);
+    }
     int full = src.len / 3;
     int rem = src.len - full * 3;
     int need = full * 4 + (if rem == 0 { 0 } else if rem == 1 { 2 } else { 3 });
@@ -540,10 +549,7 @@ pub fn randomHex(int numBytes) => Result<str, CryptoError> {
         return Result::Err(CryptoError::InvalidInput);
     }
     if numBytes == 0 {
-        *u8 empty = alloc(1);
-        if empty == null { return Result::Err(CryptoError::OutOfMemory); }
-        empty[0] = 0;
-        return Result::Ok(str_from_parts(empty, 0));
+        return Result::Ok(str_from_parts(null, 0));
     }
     *u8 raw = allocZeroed<u8>(numBytes);
     if raw == null { return Result::Err(CryptoError::OutOfMemory); }
@@ -583,38 +589,38 @@ AtomicInt gSha256KState = AtomicInt { value: 0 };
 *int gSha256K = null;
 
 fn sha256GetK() => *int {
-    int st = atomicLoad(&gSha256KState);
-    if st == 2 { return gSha256K; }
-    if atomicCompareExchange(&gSha256KState, 0, 1) {
-        *int k = alloc(64 * 8) as *int;
-        if k == null {
-            atomicStore(&gSha256KState, 0);
-            return null;
+    while true {
+        int st = atomicLoad(&gSha256KState);
+        if st == 2 { return gSha256K; }
+        if st == 0 && atomicCompareExchange(&gSha256KState, 0, 1) {
+            *int k = alloc(64 * 8) as *int;
+            if k == null {
+                atomicStore(&gSha256KState, 0);
+                return null;
+            }
+            k[0] = 0x428a2f98; k[1] = 0x71374491; k[2] = 0xb5c0fbcf; k[3] = 0xe9b5dba5;
+            k[4] = 0x3956c25b; k[5] = 0x59f111f1; k[6] = 0x923f82a4; k[7] = 0xab1c5ed5;
+            k[8] = 0xd807aa98; k[9] = 0x12835b01; k[10] = 0x243185be; k[11] = 0x550c7dc3;
+            k[12] = 0x72be5d74; k[13] = 0x80deb1fe; k[14] = 0x9bdc06a7; k[15] = 0xc19bf174;
+            k[16] = 0xe49b69c1; k[17] = 0xefbe4786; k[18] = 0x0fc19dc6; k[19] = 0x240ca1cc;
+            k[20] = 0x2de92c6f; k[21] = 0x4a7484aa; k[22] = 0x5cb0a9dc; k[23] = 0x76f988da;
+            k[24] = 0x983e5152; k[25] = 0xa831c66d; k[26] = 0xb00327c8; k[27] = 0xbf597fc7;
+            k[28] = 0xc6e00bf3; k[29] = 0xd5a79147; k[30] = 0x06ca6351; k[31] = 0x14292967;
+            k[32] = 0x27b70a85; k[33] = 0x2e1b2138; k[34] = 0x4d2c6dfc; k[35] = 0x53380d13;
+            k[36] = 0x650a7354; k[37] = 0x766a0abb; k[38] = 0x81c2c92e; k[39] = 0x92722c85;
+            k[40] = 0xa2bfe8a1; k[41] = 0xa81a664b; k[42] = 0xc24b8b70; k[43] = 0xc76c51a3;
+            k[44] = 0xd192e819; k[45] = 0xd6990624; k[46] = 0xf40e3585; k[47] = 0x106aa070;
+            k[48] = 0x19a4c116; k[49] = 0x1e376c08; k[50] = 0x2748774c; k[51] = 0x34b0bcb5;
+            k[52] = 0x391c0cb3; k[53] = 0x4ed8aa4a; k[54] = 0x5b9cca4f; k[55] = 0x682e6ff3;
+            k[56] = 0x748f82ee; k[57] = 0x78a5636f; k[58] = 0x84c87814; k[59] = 0x8cc70208;
+            k[60] = 0x90befffa; k[61] = 0xa4506ceb; k[62] = 0xbef9a3f7; k[63] = 0xc67178f2;
+            gSha256K = k;
+            atomicStore(&gSha256KState, 2);
+            return k;
         }
-        k[0] = 0x428a2f98; k[1] = 0x71374491; k[2] = 0xb5c0fbcf; k[3] = 0xe9b5dba5;
-        k[4] = 0x3956c25b; k[5] = 0x59f111f1; k[6] = 0x923f82a4; k[7] = 0xab1c5ed5;
-        k[8] = 0xd807aa98; k[9] = 0x12835b01; k[10] = 0x243185be; k[11] = 0x550c7dc3;
-        k[12] = 0x72be5d74; k[13] = 0x80deb1fe; k[14] = 0x9bdc06a7; k[15] = 0xc19bf174;
-        k[16] = 0xe49b69c1; k[17] = 0xefbe4786; k[18] = 0x0fc19dc6; k[19] = 0x240ca1cc;
-        k[20] = 0x2de92c6f; k[21] = 0x4a7484aa; k[22] = 0x5cb0a9dc; k[23] = 0x76f988da;
-        k[24] = 0x983e5152; k[25] = 0xa831c66d; k[26] = 0xb00327c8; k[27] = 0xbf597fc7;
-        k[28] = 0xc6e00bf3; k[29] = 0xd5a79147; k[30] = 0x06ca6351; k[31] = 0x14292967;
-        k[32] = 0x27b70a85; k[33] = 0x2e1b2138; k[34] = 0x4d2c6dfc; k[35] = 0x53380d13;
-        k[36] = 0x650a7354; k[37] = 0x766a0abb; k[38] = 0x81c2c92e; k[39] = 0x92722c85;
-        k[40] = 0xa2bfe8a1; k[41] = 0xa81a664b; k[42] = 0xc24b8b70; k[43] = 0xc76c51a3;
-        k[44] = 0xd192e819; k[45] = 0xd6990624; k[46] = 0xf40e3585; k[47] = 0x106aa070;
-        k[48] = 0x19a4c116; k[49] = 0x1e376c08; k[50] = 0x2748774c; k[51] = 0x34b0bcb5;
-        k[52] = 0x391c0cb3; k[53] = 0x4ed8aa4a; k[54] = 0x5b9cca4f; k[55] = 0x682e6ff3;
-        k[56] = 0x748f82ee; k[57] = 0x78a5636f; k[58] = 0x84c87814; k[59] = 0x8cc70208;
-        k[60] = 0x90befffa; k[61] = 0xa4506ceb; k[62] = 0xbef9a3f7; k[63] = 0xc67178f2;
-        gSha256K = k;
-        atomicStore(&gSha256KState, 2);
-        return k;
-    }
-    while atomicLoad(&gSha256KState) != 2 {
         sleep_ms(1);
     }
-    return gSha256K;
+    return null;
 }
 
 fn sha256CompressRaw(*int state8, *u8 blk, int off, *int w64, *int kt) => void {
@@ -870,42 +876,42 @@ AtomicInt gSha512KState = AtomicInt { value: 0 };
 *int gSha512K = null;
 
 fn sha512GetK() => *int {
-    int st = atomicLoad(&gSha512KState);
-    if st == 2 { return gSha512K; }
-    if atomicCompareExchange(&gSha512KState, 0, 1) {
-        *int k = alloc(80 * 8) as *int;
-        if k == null {
-            atomicStore(&gSha512KState, 0);
-            return null;
+    while true {
+        int st = atomicLoad(&gSha512KState);
+        if st == 2 { return gSha512K; }
+        if st == 0 && atomicCompareExchange(&gSha512KState, 0, 1) {
+            *int k = alloc(80 * 8) as *int;
+            if k == null {
+                atomicStore(&gSha512KState, 0);
+                return null;
+            }
+            k[0] = 0x428a2f98d728ae22; k[1] = 0x7137449123ef65cd; k[2] = 0xb5c0fbcfec4d3b2f; k[3] = 0xe9b5dba58189dbbc;
+            k[4] = 0x3956c25bf348b538; k[5] = 0x59f111f1b605d019; k[6] = 0x923f82a4af194f9b; k[7] = 0xab1c5ed5da6d8118;
+            k[8] = 0xd807aa98a3030242; k[9] = 0x12835b0145706fbe; k[10] = 0x243185be4ee4b28c; k[11] = 0x550c7dc3d5ffb4e2;
+            k[12] = 0x72be5d74f27b896f; k[13] = 0x80deb1fe3b1696b1; k[14] = 0x9bdc06a725c71235; k[15] = 0xc19bf174cf692694;
+            k[16] = 0xe49b69c19ef14ad2; k[17] = 0xefbe4786384f25e3; k[18] = 0x0fc19dc68b8cd5b5; k[19] = 0x240ca1cc77ac9c65;
+            k[20] = 0x2de92c6f592b0275; k[21] = 0x4a7484aa6ea6e483; k[22] = 0x5cb0a9dcbd41fbd4; k[23] = 0x76f988da831153b5;
+            k[24] = 0x983e5152ee66dfab; k[25] = 0xa831c66d2db43210; k[26] = 0xb00327c898fb213f; k[27] = 0xbf597fc7beef0ee4;
+            k[28] = 0xc6e00bf33da88fc2; k[29] = 0xd5a79147930aa725; k[30] = 0x06ca6351e003826f; k[31] = 0x142929670a0e6e70;
+            k[32] = 0x27b70a8546d22ffc; k[33] = 0x2e1b21385c26c926; k[34] = 0x4d2c6dfc5ac42aed; k[35] = 0x53380d139d95b3df;
+            k[36] = 0x650a73548baf63de; k[37] = 0x766a0abb3c77b2a8; k[38] = 0x81c2c92e47edaee6; k[39] = 0x92722c851482353b;
+            k[40] = 0xa2bfe8a14cf10364; k[41] = 0xa81a664bbc423001; k[42] = 0xc24b8b70d0f89791; k[43] = 0xc76c51a30654be30;
+            k[44] = 0xd192e819d6ef5218; k[45] = 0xd69906245565a910; k[46] = 0xf40e35855771202a; k[47] = 0x106aa07032bbd1b8;
+            k[48] = 0x19a4c116b8d2d0c8; k[49] = 0x1e376c085141ab53; k[50] = 0x2748774cdf8eeb99; k[51] = 0x34b0bcb5e19b48a8;
+            k[52] = 0x391c0cb3c5c95a63; k[53] = 0x4ed8aa4ae3418acb; k[54] = 0x5b9cca4f7763e373; k[55] = 0x682e6ff3d6b2b8a3;
+            k[56] = 0x748f82ee5defb2fc; k[57] = 0x78a5636f43172f60; k[58] = 0x84c87814a1f0ab72; k[59] = 0x8cc702081a6439ec;
+            k[60] = 0x90befffa23631e28; k[61] = 0xa4506cebde82bde9; k[62] = 0xbef9a3f7b2c67915; k[63] = 0xc67178f2e372532b;
+            k[64] = 0xca273eceea26619c; k[65] = 0xd186b8c721c0c207; k[66] = 0xeada7dd6cde0eb1e; k[67] = 0xf57d4f7fee6ed178;
+            k[68] = 0x06f067aa72176fba; k[69] = 0x0a637dc5a2c898a6; k[70] = 0x113f9804bef90dae; k[71] = 0x1b710b35131c471b;
+            k[72] = 0x28db77f523047d84; k[73] = 0x32caab7b40c72493; k[74] = 0x3c9ebe0a15c9bebc; k[75] = 0x431d67c49c100d4c;
+            k[76] = 0x4cc5d4becb3e42b6; k[77] = 0x597f299cfc657e2a; k[78] = 0x5fcb6fab3ad6faec; k[79] = 0x6c44198c4a475817;
+            gSha512K = k;
+            atomicStore(&gSha512KState, 2);
+            return k;
         }
-        k[0] = 0x428a2f98d728ae22; k[1] = 0x7137449123ef65cd; k[2] = 0xb5c0fbcfec4d3b2f; k[3] = 0xe9b5dba58189dbbc;
-        k[4] = 0x3956c25bf348b538; k[5] = 0x59f111f1b605d019; k[6] = 0x923f82a4af194f9b; k[7] = 0xab1c5ed5da6d8118;
-        k[8] = 0xd807aa98a3030242; k[9] = 0x12835b0145706fbe; k[10] = 0x243185be4ee4b28c; k[11] = 0x550c7dc3d5ffb4e2;
-        k[12] = 0x72be5d74f27b896f; k[13] = 0x80deb1fe3b1696b1; k[14] = 0x9bdc06a725c71235; k[15] = 0xc19bf174cf692694;
-        k[16] = 0xe49b69c19ef14ad2; k[17] = 0xefbe4786384f25e3; k[18] = 0x0fc19dc68b8cd5b5; k[19] = 0x240ca1cc77ac9c65;
-        k[20] = 0x2de92c6f592b0275; k[21] = 0x4a7484aa6ea6e483; k[22] = 0x5cb0a9dcbd41fbd4; k[23] = 0x76f988da831153b5;
-        k[24] = 0x983e5152ee66dfab; k[25] = 0xa831c66d2db43210; k[26] = 0xb00327c898fb213f; k[27] = 0xbf597fc7beef0ee4;
-        k[28] = 0xc6e00bf33da88fc2; k[29] = 0xd5a79147930aa725; k[30] = 0x06ca6351e003826f; k[31] = 0x142929670a0e6e70;
-        k[32] = 0x27b70a8546d22ffc; k[33] = 0x2e1b21385c26c926; k[34] = 0x4d2c6dfc5ac42aed; k[35] = 0x53380d139d95b3df;
-        k[36] = 0x650a73548baf63de; k[37] = 0x766a0abb3c77b2a8; k[38] = 0x81c2c92e47edaee6; k[39] = 0x92722c851482353b;
-        k[40] = 0xa2bfe8a14cf10364; k[41] = 0xa81a664bbc423001; k[42] = 0xc24b8b70d0f89791; k[43] = 0xc76c51a30654be30;
-        k[44] = 0xd192e819d6ef5218; k[45] = 0xd69906245565a910; k[46] = 0xf40e35855771202a; k[47] = 0x106aa07032bbd1b8;
-        k[48] = 0x19a4c116b8d2d0c8; k[49] = 0x1e376c085141ab53; k[50] = 0x2748774cdf8eeb99; k[51] = 0x34b0bcb5e19b48a8;
-        k[52] = 0x391c0cb3c5c95a63; k[53] = 0x4ed8aa4ae3418acb; k[54] = 0x5b9cca4f7763e373; k[55] = 0x682e6ff3d6b2b8a3;
-        k[56] = 0x748f82ee5defb2fc; k[57] = 0x78a5636f43172f60; k[58] = 0x84c87814a1f0ab72; k[59] = 0x8cc702081a6439ec;
-        k[60] = 0x90befffa23631e28; k[61] = 0xa4506cebde82bde9; k[62] = 0xbef9a3f7b2c67915; k[63] = 0xc67178f2e372532b;
-        k[64] = 0xca273eceea26619c; k[65] = 0xd186b8c721c0c207; k[66] = 0xeada7dd6cde0eb1e; k[67] = 0xf57d4f7fee6ed178;
-        k[68] = 0x06f067aa72176fba; k[69] = 0x0a637dc5a2c898a6; k[70] = 0x113f9804bef90dae; k[71] = 0x1b710b35131c471b;
-        k[72] = 0x28db77f523047d84; k[73] = 0x32caab7b40c72493; k[74] = 0x3c9ebe0a15c9bebc; k[75] = 0x431d67c49c100d4c;
-        k[76] = 0x4cc5d4becb3e42b6; k[77] = 0x597f299cfc657e2a; k[78] = 0x5fcb6fab3ad6faec; k[79] = 0x6c44198c4a475817;
-        gSha512K = k;
-        atomicStore(&gSha512KState, 2);
-        return k;
-    }
-    while atomicLoad(&gSha512KState) != 2 {
         sleep_ms(1);
     }
-    return gSha512K;
+    return null;
 }
 
 /// Streaming FIPS 180-4 SHA-512 hasher with RAII cleanup and OOM-safe Result methods.
@@ -1397,6 +1403,9 @@ pub fn hkdfSha256Extract([]u8 salt, []u8 ikm, []u8 outPrk32) => Result<int, Cryp
     return hkdfSha256ExtractRaw(sp, salt.len, ip, ikm.len, &outPrk32[0]);
 }
 
+/// Expands `prk32` with `info` into `outOkm[0..okmLen)` per RFC 5869 §2.3.
+/// Safe when `prk32` or `info` alias `outOkm`: `prk32` is consumed into midstates
+/// and `info` is snapshotted once before any output bytes are written.
 pub fn hkdfSha256ExpandRaw(*u8 prk32, *u8 info, int infoLen, *u8 outOkm, int okmLen) => Result<int, CryptoError> {
     if prk32 == null || infoLen < 0 || infoLen > zx_core::MAX_I64 - 33 || okmLen < 0 || okmLen > 8160
     || (infoLen > 0 && info == null) || (okmLen > 0 && outOkm == null) {
@@ -1433,21 +1442,23 @@ pub fn hkdfSha256ExpandRaw(*u8 prk32, *u8 info, int infoLen, *u8 outOkm, int okm
         },
     }
 
+    // Snapshot `info` once at offset 32 so `info` overlapping `outOkm` cannot corrupt later blocks.
+    if infoLen > 0 {
+        copy_bytes(&msgBuf[32], info, infoLen);
+    }
     int written = 0;
     int ctr = 1;
     while ctr <= nBlocks {
-        int mlen = 0;
+        *u8 inPtr = &msgBuf[32];
+        int mlen = infoLen;
         if ctr > 1 {
             copy_bytes(msgBuf, tBuf, 32);
-            mlen = 32;
+            inPtr = msgBuf;
+            mlen = 32 + infoLen;
         }
-        if infoLen > 0 {
-            copy_bytes(&msgBuf[mlen], info, infoLen);
-            mlen += infoLen;
-        }
-        msgBuf[mlen] = ctr as u8;
+        inPtr[mlen] = ctr as u8;
         mlen += 1;
-        hmacSha256WithMidstate(innerMid, outerMid, msgBuf, mlen, tBuf, state, blk64, w64, kt);
+        hmacSha256WithMidstate(innerMid, outerMid, inPtr, mlen, tBuf, state, blk64, w64, kt);
         int take = okmLen - written;
         if take > 32 { take = 32; }
         copy_bytes(&outOkm[written], tBuf, take);
@@ -1489,7 +1500,8 @@ pub fn hkdfSha256([]u8 salt, []u8 ikm, []u8 info, []u8 outOkm) => Result<int, Cr
 /// Derives `dkLen` bytes using PBKDF2-HMAC-SHA256 (RFC 8018 §5.2 / RFC 7914 §11).
 /// Uses precomputed HMAC inner/outer midstates: zero heap allocations per iteration.
 pub fn pbkdf2HmacSha256Raw(*u8 password, int pwLen, *u8 salt, int saltLen, int iterations, *u8 outDk, int dkLen) => Result<int, CryptoError> {
-    if pwLen < 0 || saltLen < 0 || saltLen > zx_core::MAX_I64 - 4 || iterations < 1 || dkLen < 1 || outDk == null
+    if pwLen < 0 || saltLen < 0 || saltLen > zx_core::MAX_I64 - 4 || iterations < 1
+    || dkLen < 1 || dkLen > PBKDF2_SHA256_MAX_DK_LEN || outDk == null
     || (pwLen > 0 && password == null) || (saltLen > 0 && salt == null) {
         return Result::Err(CryptoError::InvalidInput);
     }
@@ -2022,7 +2034,8 @@ pub fn argon2HashRaw(
     *u8 ad, int adLen,
     *u8 outTag, int tagLen
 ) => Result<int, CryptoError> {
-    if iterations < 1 || parallelism < 1 || parallelism > 0xFFFFFF || memoryKiB < 8 * parallelism
+    if iterations < 1 || iterations > 0xFFFFFFFF || parallelism < 1 || parallelism > 0xFFFFFF
+    || memoryKiB < 8 * parallelism || memoryKiB > 0xFFFFFFFF
     || tagLen < 4 || tagLen > 0xFFFFFFFF || pwdLen < 0 || pwdLen > 0xFFFFFFFF
     || saltLen < 0 || saltLen > 0xFFFFFFFF || secretLen < 0 || secretLen > 0xFFFFFFFF
     || adLen < 0 || adLen > 0xFFFFFFFF || outTag == null
@@ -2140,7 +2153,7 @@ pub fn argon2HashRaw(
                     int j2 = 0;
                     if dataInd {
                         int addrSlot = idx & 127;
-                        if addrSlot == 0 {
+                        if addrSlot == 0 || idx == startIdx {
                             addrCtr += 1;
                             secureZeroRaw(inputBlk as *u8, ARGON2_BLOCK_BYTES);
                             inputBlk[0] = pass;
@@ -2256,7 +2269,9 @@ pub fn argon2idHash(int memoryKiB, int iterations, int parallelism, []u8 pwd, []
 /// `$argon2id$v=19$m=<m>,t=<t>,p=<p>$<b64nopad(salt)>$<b64nopad(tag)>` (standard Base64, no `=`).
 /// Caller owns the returned string (`str_free`).
 pub fn argon2idEncodePhc(int memoryKiB, int iterations, int parallelism, []u8 salt, []u8 tag) => Result<str, CryptoError> {
-    if memoryKiB < 8 * parallelism || iterations < 1 || parallelism < 1 || tag.len < 4 {
+    if iterations < 1 || iterations > 0xFFFFFFFF || parallelism < 1 || parallelism > 0xFFFFFF
+    || memoryKiB < 8 * parallelism || memoryKiB > 0xFFFFFFFF
+    || salt.len > 0xFFFFFFFF || tag.len < 4 || tag.len > 0xFFFFFFFF {
         return Result::Err(CryptoError::InvalidInput);
     }
     zx_core::ByteBuf out = zx_core::ByteBuf();
@@ -2304,8 +2319,18 @@ fn phcParsePosInt(str s, *int pos, int maxVal) => Result<int, CryptoError> {
 }
 
 /// Verifies `pwd` against a PHC-encoded `$argon2{d|i|id}$v=19$m=...,t=...,p=...$salt$tag` string
-/// using constant-time tag comparison (`ctEqualRaw`).
-pub fn argon2VerifyPhc(str encoded, []u8 pwd) => Result<bool, CryptoError> {
+/// using constant-time tag comparison (`ctEqualRaw`), enforcing caller-supplied cost limits
+/// before allocating working buffers or hashing.
+pub fn argon2VerifyPhcWithLimits(
+    str encoded,
+    []u8 pwd,
+    int maxMemoryKiB,
+    int maxIterations,
+    int maxParallelism = ARGON2_DEFAULT_MAX_PARALLELISM
+) => Result<bool, CryptoError> {
+    if maxMemoryKiB < 1 || maxIterations < 1 || maxParallelism < 1 {
+        return Result::Err(CryptoError::InvalidInput);
+    }
     int pos = 0;
     Argon2Variant variant = Argon2Variant::Argon2id;
     if encoded.len >= 10 && encoded[0] == 36 && encoded[1] == 97 && encoded[2] == 114 && encoded[3] == 103
@@ -2332,13 +2357,13 @@ pub fn argon2VerifyPhc(str encoded, []u8 pwd) => Result<bool, CryptoError> {
     }
     pos += 7;
     int mCost = 0;
-    match phcParsePosInt(encoded, &pos, 0x7FFFFFFF) { Ok(v) => { mCost = v; }, Err(e) => { return Result::Err(e); } }
+    match phcParsePosInt(encoded, &pos, 0xFFFFFFFF) { Ok(v) => { mCost = v; }, Err(e) => { return Result::Err(e); } }
     if pos + 3 > encoded.len || encoded[pos] != 44 || encoded[pos + 1] != 116 || encoded[pos + 2] != 61 {
         return Result::Err(CryptoError::InvalidEncoding);
     }
     pos += 3;
     int tCost = 0;
-    match phcParsePosInt(encoded, &pos, 0x7FFFFFFF) { Ok(v) => { tCost = v; }, Err(e) => { return Result::Err(e); } }
+    match phcParsePosInt(encoded, &pos, 0xFFFFFFFF) { Ok(v) => { tCost = v; }, Err(e) => { return Result::Err(e); } }
     if pos + 3 > encoded.len || encoded[pos] != 44 || encoded[pos + 1] != 112 || encoded[pos + 2] != 61 {
         return Result::Err(CryptoError::InvalidEncoding);
     }
@@ -2360,7 +2385,13 @@ pub fn argon2VerifyPhc(str encoded, []u8 pwd) => Result<bool, CryptoError> {
 
     int saltLen = b64StdNoPadDecodedLen(saltEncLen);
     int tagLen = b64StdNoPadDecodedLen(tagEncLen);
-    if saltLen < 0 || tagLen < 4 { return Result::Err(CryptoError::InvalidEncoding); }
+    if saltLen < 0 || saltLen > 0xFFFFFFFF || tagLen < 4 || tagLen > 0xFFFFFFFF {
+        return Result::Err(CryptoError::InvalidEncoding);
+    }
+    if pCost < 1 || pCost > 0xFFFFFF || mCost < 8 * pCost || tCost < 1
+    || mCost > maxMemoryKiB || tCost > maxIterations || pCost > maxParallelism {
+        return Result::Err(CryptoError::InvalidInput);
+    }
 
     *u8 saltBuf = if saltLen > 0 { allocZeroed<u8>(saltLen) } else { null };
     *u8 expTag = allocZeroed<u8>(tagLen);
@@ -2402,6 +2433,19 @@ pub fn argon2VerifyPhc(str encoded, []u8 pwd) => Result<bool, CryptoError> {
     free(expTag);
     free(actTag);
     return Result::Ok(ok);
+}
+
+/// Verifies `pwd` against a PHC-encoded `$argon2{d|i|id}$v=19$m=...,t=...,p=...$salt$tag` string
+/// using constant-time tag comparison (`ctEqualRaw`) and default DoS-safe cost limits
+/// (`ARGON2_DEFAULT_MAX_MEMORY_KIB`, `ARGON2_DEFAULT_MAX_ITERATIONS`, `ARGON2_DEFAULT_MAX_PARALLELISM`).
+pub fn argon2VerifyPhc(str encoded, []u8 pwd) => Result<bool, CryptoError> {
+    return argon2VerifyPhcWithLimits(
+        encoded,
+        pwd,
+        ARGON2_DEFAULT_MAX_MEMORY_KIB,
+        ARGON2_DEFAULT_MAX_ITERATIONS,
+        ARGON2_DEFAULT_MAX_PARALLELISM
+    );
 }
 
 // =========================================================================
@@ -2722,7 +2766,9 @@ fn aeadComputeTagWithWork(*u8 key32, *u8 nonce12, *u8 aad, int aadLen, *u8 ct, i
 }
 
 /// Encrypts and authenticates `plaintext` using ChaCha20-Poly1305 (RFC 8439).
-/// Supports in-place (`outCiphertext == plaintext`); rejects partial overlap.
+/// Supports in-place (`outCiphertext == plaintext`); rejects partial overlap between
+/// `plaintext` and `outCiphertext`, and rejects overlap between `outCiphertext` or `outTag16`
+/// and any input buffer (`key32`, `nonce12`, `aad`, and for `outTag16`, `plaintext`/`outCiphertext`).
 /// Allocates tag scratch BEFORE mutating `outCiphertext` so OOM never leaves partial ciphertext.
 pub fn chacha20Poly1305SealRaw(*u8 key32, *u8 nonce12, *u8 aad, int aadLen, *u8 plaintext, int ptLen, *u8 outCiphertext, *u8 outTag16) => Result<int, CryptoError> {
     if key32 == null || nonce12 == null || outTag16 == null || aadLen < 0 || ptLen < 0
@@ -2730,7 +2776,19 @@ pub fn chacha20Poly1305SealRaw(*u8 key32, *u8 nonce12, *u8 aad, int aadLen, *u8 
     || (ptLen > 0 && (plaintext == null || outCiphertext == null)) {
         return Result::Err(CryptoError::InvalidInput);
     }
-    if ptLen > 0 && plaintext != outCiphertext && zx_core::rangesOverlap(plaintext, ptLen, outCiphertext, ptLen) {
+    if ptLen > 0 && (
+        (plaintext != outCiphertext && zx_core::rangesOverlap(plaintext, ptLen, outCiphertext, ptLen))
+        || zx_core::rangesOverlap(outCiphertext, ptLen, key32, 32)
+        || zx_core::rangesOverlap(outCiphertext, ptLen, nonce12, 12)
+        || zx_core::rangesOverlap(outCiphertext, ptLen, aad, aadLen)
+    ) {
+        return Result::Err(CryptoError::InvalidInput);
+    }
+    if zx_core::rangesOverlap(outTag16, 16, key32, 32)
+    || zx_core::rangesOverlap(outTag16, 16, nonce12, 12)
+    || zx_core::rangesOverlap(outTag16, 16, aad, aadLen)
+    || zx_core::rangesOverlap(outTag16, 16, plaintext, ptLen)
+    || zx_core::rangesOverlap(outTag16, 16, outCiphertext, ptLen) {
         return Result::Err(CryptoError::InvalidInput);
     }
     *u8 work96 = allocZeroed<u8>(96);
@@ -2784,6 +2842,8 @@ pub fn chacha20Poly1305Seal([]u8 key32, []u8 nonce12, []u8 aad, []u8 plaintext, 
     return chacha20Poly1305SealRaw(&key32[0], &nonce12[0], ap, aad.len, pp, plaintext.len, cp, &outTag16[0]);
 }
 
+/// Generates a random 12-byte nonce into `outNonce12` and seals `plaintext`.
+/// Rejects overlap between `outNonce12` and any other input/output buffer before generating the nonce.
 pub fn chacha20Poly1305SealRandomNonce([]u8 key32, []u8 aad, []u8 plaintext, []u8 outCiphertext, []u8 outNonce12, []u8 outTag16) => Result<int, CryptoError> {
     if key32.len != 32 { return Result::Err(CryptoError::InvalidKeyLength); }
     if outNonce12.len < 12 || outCiphertext.len < plaintext.len || outTag16.len < 16 {
@@ -2792,22 +2852,37 @@ pub fn chacha20Poly1305SealRandomNonce([]u8 key32, []u8 aad, []u8 plaintext, []u
     if plaintext.len > MAX_CHACHA20_BYTES {
         return Result::Err(CryptoError::InvalidInput);
     }
-    match randomBytesRaw(&outNonce12[0], 12) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
     *u8 ap = if aad.len > 0 { &aad[0] } else { null };
     *u8 pp = if plaintext.len > 0 { &plaintext[0] } else { null };
     *u8 cp = if plaintext.len > 0 { &outCiphertext[0] } else { null };
+    if zx_core::rangesOverlap(&outNonce12[0], 12, &key32[0], 32)
+    || zx_core::rangesOverlap(&outNonce12[0], 12, ap, aad.len)
+    || zx_core::rangesOverlap(&outNonce12[0], 12, pp, plaintext.len)
+    || zx_core::rangesOverlap(&outNonce12[0], 12, cp, plaintext.len)
+    || zx_core::rangesOverlap(&outNonce12[0], 12, &outTag16[0], 16) {
+        return Result::Err(CryptoError::InvalidInput);
+    }
+    match randomBytesRaw(&outNonce12[0], 12) { Ok(_) => {}, Err(e) => { return Result::Err(e); } }
     return chacha20Poly1305SealRaw(&key32[0], &outNonce12[0], ap, aad.len, pp, plaintext.len, cp, &outTag16[0]);
 }
 
 /// Verifies the Poly1305 tag first (constant-time intent) and then decrypts `ciphertext`.
-/// Rejects partial overlap between `ciphertext` and `outPlaintext`.
+/// Supports in-place (`outPlaintext == ciphertext`); rejects partial overlap between
+/// `ciphertext` and `outPlaintext`, and rejects overlap between `outPlaintext` and
+/// `key32`, `nonce12`, `aad`, or `tag16`.
 pub fn chacha20Poly1305OpenRaw(*u8 key32, *u8 nonce12, *u8 aad, int aadLen, *u8 ciphertext, int ctLen, *u8 tag16, *u8 outPlaintext) => Result<int, CryptoError> {
     if key32 == null || nonce12 == null || tag16 == null || aadLen < 0 || ctLen < 0
     || ctLen > MAX_CHACHA20_BYTES || (aadLen > 0 && aad == null)
     || (ctLen > 0 && (ciphertext == null || outPlaintext == null)) {
         return Result::Err(CryptoError::InvalidInput);
     }
-    if ctLen > 0 && ciphertext != outPlaintext && zx_core::rangesOverlap(ciphertext, ctLen, outPlaintext, ctLen) {
+    if ctLen > 0 && (
+        (ciphertext != outPlaintext && zx_core::rangesOverlap(ciphertext, ctLen, outPlaintext, ctLen))
+        || zx_core::rangesOverlap(outPlaintext, ctLen, key32, 32)
+        || zx_core::rangesOverlap(outPlaintext, ctLen, nonce12, 12)
+        || zx_core::rangesOverlap(outPlaintext, ctLen, aad, aadLen)
+        || zx_core::rangesOverlap(outPlaintext, ctLen, tag16, 16)
+    ) {
         return Result::Err(CryptoError::InvalidInput);
     }
     *u8 work = allocZeroed<u8>(112); // work96 + expectedTag16

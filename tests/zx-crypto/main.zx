@@ -242,6 +242,33 @@ fn testHmacKdf() => bool {
     str s2 = "NaCl";
     if !expectOk(pbkdf2HmacSha256(sliceFromParts<u8>(pw2.ptr, pw2.len), sliceFromParts<u8>(s2.ptr, s2.len), 80000, out64), "pbkdf2 rfc7914_2") { return false; }
     if !expectHexEq("pbkdf2_rfc7914_2", out64, "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d") { return false; }
+
+    // HKDF-Expand info/out overlap safety (info aliases prefix of outOkm across multiple blocks)
+    *u8 ovBuf = allocZeroed<u8>(64);
+    *u8 refBuf = allocZeroed<u8>(64);
+    *u8 infoCopy = allocZeroed<u8>(16);
+    defer free(ovBuf); defer free(refBuf); defer free(infoCopy);
+    int ii = 0;
+    while ii < 16 {
+        u8 bv = (0xA0 + ii) as u8;
+        ovBuf[ii] = bv;
+        infoCopy[ii] = bv;
+        ii += 1;
+    }
+    if !expectOk(hkdfSha256Expand(out32, sliceFromParts<u8>(infoCopy, 16), sliceFromParts<u8>(refBuf, 64)), "hkdf ref") { return false; }
+    if !expectOk(hkdfSha256Expand(out32, sliceFromParts<u8>(ovBuf, 16), sliceFromParts<u8>(ovBuf, 64)), "hkdf overlap") { return false; }
+    if !ctEqual(sliceFromParts<u8>(ovBuf, 64), sliceFromParts<u8>(refBuf, 64)) { printf("FAIL hkdf info/out overlap\n"); return false; }
+
+    // PBKDF2 RFC 8018 dkLen upper bound & overflow guard
+    int maxI64 = ~(1 << 63);
+    match pbkdf2HmacSha256Raw(pw1.ptr, pw1.len, s1.ptr, s1.len, 1, d64, maxI64) {
+        Ok(_) => { printf("FAIL pbkdf2 MAX_I64 accepted\n"); return false; },
+        Err(_) => {},
+    }
+    match pbkdf2HmacSha256Raw(pw1.ptr, pw1.len, s1.ptr, s1.len, 1, d64, PBKDF2_SHA256_MAX_DK_LEN + 1) {
+        Ok(_) => { printf("FAIL pbkdf2 > RFC8018 max accepted\n"); return false; },
+        Err(_) => {},
+    }
     return true;
 }
 
@@ -303,24 +330,87 @@ fn testBlake2bAndArgon2() => bool {
     if !expectOk(argon2idHash(8, 2, 1, sliceFromParts<u8>(pwTxt.ptr, pwTxt.len), sliceFromParts<u8>(saltTxt.ptr, saltTxt.len), sliceFromParts<u8>(tag100, 100)), "argon2id t100") { return false; }
     if !expectHexEq("argon2id_t100", sliceFromParts<u8>(tag100, 100), "db1e62b79afe0f2c739355f0877cff44f3136710ed09d78a91b1988f37773f36f8c9d0cf52e4c89a8bc83a766e68c3014c9974477e078bcb5a2a6f323a4420d308fdfdbe455ce4559d4d529ada52405ada924417d7d670c0d897e9f5a36aa4613299ea1b") { return false; }
 
-    // Invalid parameter rejections
+    // Invalid parameter rejections (incl. uint32 truncation guards)
     match argon2idHash(7, 1, 1, pSl, sSl, tSl) { Ok(_) => { return false; }, Err(_) => {}, }
     match argon2idHash(8, 0, 1, pSl, sSl, tSl) { Ok(_) => { return false; }, Err(_) => {}, }
     match argon2idHash(8, 1, 0, pSl, sSl, tSl) { Ok(_) => { return false; }, Err(_) => {}, }
     match argon2idHash(8, 1, 1, pSl, sSl, sliceFromParts<u8>(tag32, 3)) { Ok(_) => { return false; }, Err(_) => {}, }
+    match argon2HashRaw(Argon2Variant::Argon2id, 0x100000008, 1, 1, pSl.ptr, pSl.len, sSl.ptr, sSl.len, null, 0, null, 0, tag32, 32) { Ok(_) => { printf("FAIL argon2 m > u32\n"); return false; }, Err(_) => {}, }
+    match argon2HashRaw(Argon2Variant::Argon2id, 8, 0x100000001, 1, pSl.ptr, pSl.len, sSl.ptr, sSl.len, null, 0, null, 0, tag32, 32) { Ok(_) => { printf("FAIL argon2 t > u32\n"); return false; }, Err(_) => {}, }
+    match argon2HashRaw(Argon2Variant::Argon2id, 8, 1, 0x1000000, pSl.ptr, pSl.len, sSl.ptr, sSl.len, null, 0, null, 0, tag32, 32) { Ok(_) => { printf("FAIL argon2 p > u24\n"); return false; }, Err(_) => {}, }
+    match argon2idEncodePhc(0x100000008, 1, 1, sSl, tSl) { Ok(s) => { str_free(s); printf("FAIL encodePhc m > u32\n"); return false; }, Err(_) => {}, }
+    match argon2idEncodePhc(8, 0x100000001, 1, sSl, tSl) { Ok(s) => { str_free(s); printf("FAIL encodePhc t > u32\n"); return false; }, Err(_) => {}, }
+    match argon2idEncodePhc(8, 1, 0x1000000, sSl, tSl) { Ok(s) => { str_free(s); printf("FAIL encodePhc p > u24\n"); return false; }, Err(_) => {}, }
+    match argon2idEncodePhc(8, 1, (1 << 62), sSl, tSl) { Ok(s) => { str_free(s); printf("FAIL encodePhc p overflow\n"); return false; }, Err(_) => {}, }
+
+    // Regression vectors for segLen > 2 (initial address block generation & 128-slot rollover, vs argon2-cffi 25.1.0)
+    []u8 emptyArg = sliceFromParts<u8>(null, 0);
+    []u8 pwTxtSl = sliceFromParts<u8>(pwTxt.ptr, pwTxt.len);
+    []u8 saltTxtSl = sliceFromParts<u8>(saltTxt.ptr, saltTxt.len);
+
+    Argon2Params d20 = Argon2Params { variant: Argon2Variant::Argon2d, memoryKiB: 20, iterations: 1, parallelism: 1, tagLen: 32 };
+    if !expectOk(argon2Hash(d20, pwTxtSl, saltTxtSl, emptyArg, emptyArg, tSl), "argon2d m20") { return false; }
+    if !expectHexEq("argon2d_m20_t1_p1", tSl, "626ea6c901cf47843fe73731014d7316b861bd28f78ed08c1e23f1a872cc6178") { return false; }
+
+    Argon2Params i20 = Argon2Params { variant: Argon2Variant::Argon2i, memoryKiB: 20, iterations: 1, parallelism: 1, tagLen: 32 };
+    if !expectOk(argon2Hash(i20, pwTxtSl, saltTxtSl, emptyArg, emptyArg, tSl), "argon2i m20") { return false; }
+    if !expectHexEq("argon2i_m20_t1_p1", tSl, "7e3203be2aa0d6dd87bbc801bde2fa957beb29f0fdb10fb032e01d3c3f5439a6") { return false; }
+
+    Argon2Params id20 = Argon2Params { variant: Argon2Variant::Argon2id, memoryKiB: 20, iterations: 1, parallelism: 1, tagLen: 32 };
+    if !expectOk(argon2Hash(id20, pwTxtSl, saltTxtSl, emptyArg, emptyArg, tSl), "argon2id m20") { return false; }
+    if !expectHexEq("argon2id_m20_t1_p1", tSl, "704eff4dcfedc2fbf107976b2f615db19a715429636fc766dba794f566456f1a") { return false; }
+
+    Argon2Params id520 = Argon2Params { variant: Argon2Variant::Argon2id, memoryKiB: 520, iterations: 1, parallelism: 1, tagLen: 32 };
+    if !expectOk(argon2Hash(id520, pwTxtSl, saltTxtSl, emptyArg, emptyArg, tSl), "argon2id m520") { return false; }
+    if !expectHexEq("argon2id_m520_t1_p1", tSl, "4a2e4ab948938db07c43f4b16e6919c3aa4f9dc6da0af0d9e1a7c8f128329feb") { return false; }
+
+    Argon2Params i520 = Argon2Params { variant: Argon2Variant::Argon2i, memoryKiB: 520, iterations: 2, parallelism: 1, tagLen: 32 };
+    if !expectOk(argon2Hash(i520, pwTxtSl, saltTxtSl, emptyArg, emptyArg, tSl), "argon2i m520") { return false; }
+    if !expectHexEq("argon2i_m520_t2_p1", tSl, "172206ceba10b59b45e14548110de41ef859889d867f05ff73d06b776669a7d0") { return false; }
+
+    // Standard argon2-cffi PHC string interop + cost limit checks
+    str stdPhc = "$argon2id$v=19$m=20,t=1,p=1$c29tZXNhbHQ$cE7/Tc/twvvxB5drL2FdsZpxVCljb8dm26eU9WZFbxo";
+    str badPw = "wrongpw";
+    match argon2VerifyPhc(stdPhc, pwTxtSl) {
+        Ok(ok) => { if !ok { printf("FAIL std phc verify good\n"); return false; } },
+        Err(_) => { printf("FAIL std phc verify err\n"); return false; },
+    }
+    match argon2VerifyPhc(stdPhc, sliceFromParts<u8>(badPw.ptr, badPw.len)) {
+        Ok(ok) => { if ok { printf("FAIL std phc verify bad\n"); return false; } },
+        Err(_) => { printf("FAIL std phc verify bad err\n"); return false; },
+    }
+    match argon2VerifyPhcWithLimits(stdPhc, pwTxtSl, 20, 1, 1) {
+        Ok(ok) => { if !ok { printf("FAIL phc with exact limits\n"); return false; } },
+        Err(_) => { printf("FAIL phc with exact limits err\n"); return false; },
+    }
+    match argon2VerifyPhcWithLimits(stdPhc, pwTxtSl, 19, 1, 1) { Ok(_) => { printf("FAIL phc maxMemory bypass\n"); return false; }, Err(_) => {}, }
+    match argon2VerifyPhcWithLimits(stdPhc, pwTxtSl, 0, 1, 1) { Ok(_) => { printf("FAIL phc zero maxMemory\n"); return false; }, Err(_) => {}, }
+    match argon2VerifyPhcWithLimits(stdPhc, pwTxtSl, 20, 0, 1) { Ok(_) => { printf("FAIL phc zero maxIter\n"); return false; }, Err(_) => {}, }
+    match argon2VerifyPhcWithLimits(stdPhc, pwTxtSl, 20, 1, 0) { Ok(_) => { printf("FAIL phc zero maxPar\n"); return false; }, Err(_) => {}, }
+    match argon2VerifyPhc("$argon2id$v=19$m=8,t=2147483647,p=1$c29tZXNhbHQ$cE7/Tc/twvvxB5drL2FdsZpxVCljb8dm26eU9WZFbxo", pwTxtSl) {
+        Ok(_) => { printf("FAIL phc huge t accepted\n"); return false; },
+        Err(_) => {},
+    }
+    match argon2VerifyPhc("$argon2id$v=19$m=2147483647,t=1,p=1$c29tZXNhbHQ$cE7/Tc/twvvxB5drL2FdsZpxVCljb8dm26eU9WZFbxo", pwTxtSl) {
+        Ok(_) => { printf("FAIL phc huge m accepted\n"); return false; },
+        Err(_) => {},
+    }
 
     // PHC encode/verify round-trip + wrong password
-    if !expectOk(argon2idHash(8, 2, 1, sliceFromParts<u8>(pwTxt.ptr, pwTxt.len), sliceFromParts<u8>(saltTxt.ptr, saltTxt.len), tSl), "argon2id phc hash") { return false; }
-    match argon2idEncodePhc(8, 2, 1, sliceFromParts<u8>(saltTxt.ptr, saltTxt.len), tSl) {
+    if !expectOk(argon2idHash(8, 2, 1, pwTxtSl, saltTxtSl, tSl), "argon2id phc hash") { return false; }
+    match argon2idEncodePhc(8, 2, 1, saltTxtSl, tSl) {
         Ok(phc) => {
-            match argon2VerifyPhc(phc, sliceFromParts<u8>(pwTxt.ptr, pwTxt.len)) {
+            match argon2VerifyPhc(phc, pwTxtSl) {
                 Ok(ok) => { if !ok { str_free(phc); printf("FAIL phc verify good\n"); return false; } },
                 Err(_) => { str_free(phc); return false; },
             }
-            str badPw = "wrongpw";
             match argon2VerifyPhc(phc, sliceFromParts<u8>(badPw.ptr, badPw.len)) {
                 Ok(ok) => { if ok { str_free(phc); printf("FAIL phc verify bad\n"); return false; } },
                 Err(_) => { str_free(phc); return false; },
+            }
+            match argon2VerifyPhcWithLimits(phc, pwTxtSl, 8, 1, 1) {
+                Ok(_) => { str_free(phc); printf("FAIL phc maxIter bypass\n"); return false; },
+                Err(_) => {},
             }
             str_free(phc);
         },
@@ -423,8 +513,35 @@ fn testAead() => bool {
     if !expectOk(chacha20Poly1305SealRandomNonce(k282, aad282, ptSl, ctSl, sliceFromParts<u8>(rn1, 12), tagSl), "rn1") { return false; }
     if !expectOk(chacha20Poly1305Open(k282, sliceFromParts<u8>(rn1, 12), aad282, ctSl, tagSl, outSl), "rn1 open") { return false; }
     if !ctEqual(outSl, ptSl) { return false; }
-    if !expectOk(chacha20Poly1305SealRandomNonce(k282, aad282, ptSl, ctSl, sliceFromParts<u8>(rn2, 12), tagSl), "rn2") { return false; }
+    match chacha20Poly1305SealRandomNonce(k282, aad282, ptSl, ctSl, sliceFromParts<u8>(rn2, 12), tagSl) { Ok(_) => {}, Err(_) => { return false; }, }
     if ctEqual(sliceFromParts<u8>(rn1, 12), sliceFromParts<u8>(rn2, 12)) { return false; }
+
+    // Strict AEAD aliasing rejections (key/nonce/aad/tag must not overlap output buffers)
+    u8 k0Save = k282Buf[0];
+    u8 n0Save = n282Buf[0];
+    u8 a0Save = aad282Buf[0];
+    u8 t0Save = tagBuf[0];
+    match chacha20Poly1305SealRaw(k282Buf, n282Buf, aad282Buf, 12, pt.ptr, 12, k282Buf, tagBuf) { Ok(_) => { printf("FAIL seal ct==key\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRaw(k282Buf, n282Buf, aad282Buf, 12, pt.ptr, 12, n282Buf, tagBuf) { Ok(_) => { printf("FAIL seal ct==nonce\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRaw(k282Buf, n282Buf, aad282Buf, 12, pt.ptr, 12, aad282Buf, tagBuf) { Ok(_) => { printf("FAIL seal ct==aad\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRaw(k282Buf, n282Buf, aad282Buf, 12, pt.ptr, 16, outBuf, k282Buf) { Ok(_) => { printf("FAIL seal tag==key\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRaw(k282Buf, n282Buf, aad282Buf, 12, pt.ptr, 16, outBuf, n282Buf) { Ok(_) => { printf("FAIL seal tag==nonce\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRaw(k282Buf, n282Buf, aad282Buf, 12, pt.ptr, 16, outBuf, aad282Buf) { Ok(_) => { printf("FAIL seal tag==aad\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRaw(k282Buf, n282Buf, aad282Buf, 12, outBuf, 16, ctBuf, outBuf) { Ok(_) => { printf("FAIL seal tag==pt\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRaw(k282Buf, n282Buf, aad282Buf, 12, pt.ptr, 16, outBuf, outBuf) { Ok(_) => { printf("FAIL seal tag==ct\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305OpenRaw(k282Buf, n282Buf, aad282Buf, 12, ctBuf, 16, tagBuf, k282Buf) { Ok(_) => { printf("FAIL open pt==key\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305OpenRaw(k282Buf, n282Buf, aad282Buf, 12, ctBuf, 12, tagBuf, n282Buf) { Ok(_) => { printf("FAIL open pt==nonce\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305OpenRaw(k282Buf, n282Buf, aad282Buf, 12, ctBuf, 12, tagBuf, aad282Buf) { Ok(_) => { printf("FAIL open pt==aad\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305OpenRaw(k282Buf, n282Buf, aad282Buf, 12, ctBuf, 16, tagBuf, tagBuf) { Ok(_) => { printf("FAIL open pt==tag\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRandomNonce(k282, aad282, ptSl, ctSl, sliceFromParts<u8>(k282Buf, 12), tagSl) { Ok(_) => { printf("FAIL rn==key\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRandomNonce(k282, aad282, ptSl, ctSl, sliceFromParts<u8>(aad282Buf, 12), tagSl) { Ok(_) => { printf("FAIL rn==aad\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRandomNonce(k282, aad282, ptSl, ctSl, sliceFromParts<u8>(ctBuf, 12), tagSl) { Ok(_) => { printf("FAIL rn==ct\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRandomNonce(k282, aad282, ptSl, ctSl, sliceFromParts<u8>(tagBuf, 12), tagSl) { Ok(_) => { printf("FAIL rn==tag\n"); return false; }, Err(_) => {}, }
+    match chacha20Poly1305SealRandomNonce(k282, aad282, outSl, ctSl, sliceFromParts<u8>(outBuf, 12), tagSl) { Ok(_) => { printf("FAIL rn==pt\n"); return false; }, Err(_) => {}, }
+    if k282Buf[0] != k0Save || n282Buf[0] != n0Save || aad282Buf[0] != a0Save || tagBuf[0] != t0Save {
+        printf("FAIL overlap mutated caller inputs\n");
+        return false;
+    }
 
     free(k282Buf); free(n282Buf); free(aad282Buf);
     free(ctBuf); free(outBuf); free(tagBuf); free(rn1); free(rn2);
@@ -518,7 +635,11 @@ fn testCsprng() => bool {
         },
         Err(_) => { return false; },
     }
-    match randomHex(0) { Ok(h) => { if h.len != 0 { str_free(h); return false; } str_free(h); }, Err(_) => { return false; }, }
+    int rz = 0;
+    while rz < 64 {
+        match randomHex(0) { Ok(h) => { if h.len != 0 { str_free(h); return false; } str_free(h); }, Err(_) => { return false; }, }
+        rz += 1;
+    }
     match randomHex(-1) { Ok(_) => { return false; }, Err(_) => {}, }
     randomBytesOrPanic(sa);
     return true;

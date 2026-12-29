@@ -19,8 +19,8 @@
 ## 2. 现有密码学原语（`zx-crypto 0.1.1`）
 
 - **哈希与 MAC**：SHA-256（FIPS 180-4，`< 2^61` 字节上限）、SHA-512、BLAKE2b（RFC 7693，支持 keyed 模式）、HMAC-SHA256（RFC 4231，预计算内外 midstate）。
-- **KDF 与密码哈希**：HKDF-SHA256（RFC 5869）、PBKDF2-HMAC-SHA256（RFC 7914，零堆分配热点循环）、Argon2d / Argon2i / Argon2id v`0x13`（RFC 9106，含 PHC 编码/常量时间校验，全块矩阵擦除）。
-- **AEAD 与流密码**：ChaCha20 + Poly1305 + ChaCha20-Poly1305 AEAD（RFC 8439，支持 `SealRandomNonce` 与 AAD）。
+- **KDF 与密码哈希**：HKDF-SHA256（RFC 5869，`info`/`prk` 支持与输出重叠）、PBKDF2-HMAC-SHA256（RFC 7914，零堆分配热点循环，执行 RFC 8018 `(2^32-1)*32` 长度上限）、Argon2d / Argon2i / Argon2id v`0x13`（RFC 9106，含 PHC 编码/常量时间校验、`argon2VerifyPhcWithLimits` 成本上限策略与 `argon2VerifyPhc` 安全默认上限、全块矩阵擦除）。
+- **AEAD 与流密码**：ChaCha20 + Poly1305 + ChaCha20-Poly1305 AEAD（RFC 8439，支持 `SealRandomNonce` 与 AAD；允许 `out == in` 原地加解密，拒绝部分重叠及输出与 `key`/`nonce`/`aad`/`tag` 重叠）。
 - **编码与随机数**：Hex、Base64、Base64URL（RFC 4648，预校验无部分写入）、OS CSPRNG（`std/entropy`）。
 
 ## 3. 大整数原语（`zx-bigint 0.1.0`，零包依赖）
