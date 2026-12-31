@@ -1,6 +1,7 @@
 import "std/console";
 import "std/mem";
 import "std/net";
+import "std/os";
 import "std/result";
 import "std/sync";
 import "std/thread";
@@ -179,10 +180,51 @@ fn testCodecs() => bool {
 }
 
 struct LoopbackState {
+    *HttpServer srv;
     AtomicInt ready;
     AtomicInt ok;
     AtomicInt seenDnsHost;
     int port;
+}
+
+val int LINUX_SYS_FORK = 57;
+val int LINUX_SYS_WAIT4 = 61;
+val int LINUX_SYS_KILL = 62;
+val int LINUX_SIGKILL = 9;
+val int LINUX_EINTR = -4;
+
+fn useLinuxFork() => bool => os_id() == OS_LINUX && arch_id() == ARCH_X64;
+
+fn waitChildOk(int pid) => bool {
+    if pid <= 0 {
+        return false;
+    }
+    int status = 0;
+    int rc = linux_syscall6(LINUX_SYS_WAIT4, pid, (&status) as int, 0, 0, 0, 0);
+    while rc == LINUX_EINTR {
+        rc = linux_syscall6(LINUX_SYS_WAIT4, pid, (&status) as int, 0, 0, 0, 0);
+    }
+    return rc == pid && (status & 0xFFFFFFFF) == 0;
+}
+
+fn killAndWaitChild(int pid) => void {
+    if pid <= 0 {
+        return;
+    }
+    linux_syscall6(LINUX_SYS_KILL, pid, LINUX_SIGKILL, 0, 0, 0, 0);
+    waitChildOk(pid);
+}
+
+fn bindLoopbackHttpServer(*HttpServer srv, int startPort) => int {
+    int p = startPort;
+    int tries = 0;
+    while tries < 32 {
+        match srv.bind(127, 0, 0, 1, p, backlog: 8) {
+            Ok(_) => { return p; },
+            Err(_) => { p += 1; tries += 1; },
+        }
+    }
+    return -1;
 }
 
 struct MockDnsArg {
@@ -237,25 +279,7 @@ fn sendBigChunked(*HttpConn conn) => bool {
     return true;
 }
 
-fn serverThread(*u8 rawArg) => void {
-    *LoopbackState st = rawArg as *LoopbackState;
-    HttpServer srv = HttpServer();
-    int p = st.port;
-    bool bound = false;
-    int tries = 0;
-    while !bound && tries < 32 {
-        match srv.bind(127, 0, 0, 1, p, backlog: 8) {
-            Ok(_) => { bound = true; },
-            Err(_) => { p += 1; tries += 1; },
-        }
-    }
-    if !bound {
-        atomicStore(&st.ready, -1);
-        return;
-    }
-    st.port = p;
-    atomicStore(&st.ready, 1);
-
+fn runServerLoop(*HttpServer srv, *LoopbackState st) => bool {
     // 11 valid requests + 5 smuggling/malformed requests = 16 total.
     int handled = 0;
     int rejected = 0;
@@ -317,7 +341,14 @@ fn serverThread(*u8 rawArg) => void {
     }
     if handled == 11 && rejected == 5 {
         atomicStore(&st.ok, 1);
+        return atomicLoad(&st.seenDnsHost) == 1;
     }
+    return false;
+}
+
+fn serverThread(*u8 rawArg) => void {
+    *LoopbackState st = rawArg as *LoopbackState;
+    runServerLoop(st.srv, st);
 }
 
 fn makeUrlHost(str host, int port, str path) => str {
@@ -364,22 +395,39 @@ fn sendRawExpectClose(int port, str wire) => bool {
 }
 
 fn testLoopback() => bool {
-    LoopbackState st = LoopbackState {
-        ready: AtomicInt { value: 0 },
-        ok: AtomicInt { value: 0 },
-        seenDnsHost: AtomicInt { value: 0 },
-        port: 19400,
-    };
-    Thread th = spawn_thread(serverThread, &st as *u8);
-    int waited = 0;
-    while atomicLoad(&st.ready) == 0 && waited < 500 {
-        sleep_ms(1);
-        waited += 1;
-    }
-    if atomicLoad(&st.ready) <= 0 {
-        join_thread(th);
+    HttpServer srv = HttpServer();
+    int boundPort = bindLoopbackHttpServer(&srv, 19400);
+    if boundPort <= 0 {
         printf("FAIL loopback bind\n");
         return false;
+    }
+    LoopbackState st = LoopbackState {
+        srv: &srv,
+        ready: AtomicInt { value: 1 },
+        ok: AtomicInt { value: 0 },
+        seenDnsHost: AtomicInt { value: 0 },
+        port: boundPort,
+    };
+
+    // Zynx v0.6.0 Linux x64's bump-slab `alloc` (`xrt_linux_slab_cur`) is not thread-safe;
+    // isolate concurrent server/DNS actors in forked child processes on Linux x64.
+    bool forkMode = useLinuxFork();
+    int srvPid = -1;
+    Thread th = Thread { handle: 0 };
+    if forkMode {
+        srvPid = linux_syscall6(LINUX_SYS_FORK, 0, 0, 0, 0, 0, 0);
+        if srvPid < 0 {
+            printf("FAIL loopback fork\n");
+            return false;
+        }
+        if srvPid == 0 {
+            bool srvOk = runServerLoop(&srv, &st);
+            srv.close();
+            exit_proc(if srvOk { 0 } else { 1 });
+        }
+        srv.close();
+    } else {
+        th = spawn_thread(serverThread, &st as *u8);
     }
 
     // 1. GET /ping
@@ -451,11 +499,38 @@ fn testLoopback() => bool {
     int dnsPort = 15380;
     match dnsSock.bind(127, 0, 0, 1, dnsPort) {
         Ok(_) => {},
-        Err(_) => { dnsPort = 15381; match dnsSock.bind(127, 0, 0, 1, dnsPort) { Ok(_) => {}, Err(_) => { join_thread(th); printf("FAIL dns bind\n"); return false; }, } },
+        Err(_) => {
+            dnsPort = 15381;
+            match dnsSock.bind(127, 0, 0, 1, dnsPort) {
+                Ok(_) => {},
+                Err(_) => {
+                    if forkMode { killAndWaitChild(srvPid); } else { join_thread(th); }
+                    printf("FAIL dns bind\n");
+                    return false;
+                },
+            }
+        },
     }
     dnsSock.setRecvTimeout(3000);
     MockDnsArg darg = MockDnsArg { sock: &dnsSock };
-    Thread dth = spawn_thread(mockDnsLocal, (&darg) as *u8);
+    int dnsPid = -1;
+    Thread dth = Thread { handle: 0 };
+    if forkMode {
+        dnsPid = linux_syscall6(LINUX_SYS_FORK, 0, 0, 0, 0, 0, 0);
+        if dnsPid < 0 {
+            killAndWaitChild(srvPid);
+            printf("FAIL dns fork\n");
+            return false;
+        }
+        if dnsPid == 0 {
+            mockDnsLocal((&darg) as *u8);
+            dnsSock.close();
+            exit_proc(0);
+        }
+        dnsSock.close();
+    } else {
+        dth = spawn_thread(mockDnsLocal, (&darg) as *u8);
+    }
     DnsConfig dcfg = dnsConfigForServer(Ipv4Addr { a: 127, b: 0, c: 0, d: 1 }, port: dnsPort, timeoutMs: 2000);
     dcfg.useHostsFile = false;
     str u11 = makeUrlHost("svc.local", st.port, "/dns-check");
@@ -464,7 +539,12 @@ fn testLoopback() => bool {
         Err(_) => false,
     };
     str_free(u11);
-    join_thread(dth);
+    bool dnsOk = true;
+    if forkMode {
+        dnsOk = waitChildOk(dnsPid);
+    } else {
+        join_thread(dth);
+    }
 
     // 12..16. Smuggling & malformed request rejections on server
     bool sm1 = sendRawExpectClose(st.port, "GET / HTTP/1.1\nHost: x\n\n");
@@ -473,7 +553,13 @@ fn testLoopback() => bool {
     bool sm4 = sendRawExpectClose(st.port, "BAD LINE\r\nHost: x\r\nContent-Length: 5000000\r\n\r\n");
     bool sm5 = sendRawExpectClose(st.port, "GET / HTTP/1.1\r\nX-A: 1\r\n\r\n");
 
-    join_thread(th);
+    bool serverOk = false;
+    if forkMode {
+        serverOk = waitChildOk(srvPid);
+    } else {
+        join_thread(th);
+        serverOk = atomicLoad(&st.seenDnsHost) == 1 && atomicLoad(&st.ok) == 1;
+    }
     if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 || !ok10 || !ok11 {
         printf("FAIL loopback client checks: {} {} {} {} {} {} {} {} {} {} {}\n",
             if ok1 { 1 } else { 0 }, if ok2 { 1 } else { 0 }, if ok3 { 1 } else { 0 },
@@ -486,7 +572,7 @@ fn testLoopback() => bool {
         printf("FAIL smuggling rejection checks\n");
         return false;
     }
-    if atomicLoad(&st.seenDnsHost) != 1 || atomicLoad(&st.ok) != 1 {
+    if !dnsOk || !serverOk {
         printf("FAIL loopback server count/host\n");
         return false;
     }

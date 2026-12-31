@@ -510,7 +510,12 @@ fn main() => int {
 
         $runOut = (& $hostBin) -join "`n"
         if ($LASTEXITCODE -ne 0) {
-            throw "Consumer binary exited with $LASTEXITCODE for $($meta.Name)"
+            $rc = $LASTEXITCODE
+            if ($runOut.Length -gt 0) {
+                Write-Host "--- stdout ---"
+                Write-Host $runOut
+            }
+            throw "Consumer binary exited with $rc for $($meta.Name)"
         }
         if ((Test-Path $pkgTestMain -PathType Leaf) -and (Test-Path $pkgTestExpected -PathType Leaf)) {
             $normActual = $runOut.Replace("`r`n", "`n").TrimEnd("`n")

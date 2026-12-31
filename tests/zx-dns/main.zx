@@ -242,7 +242,39 @@ fn testHostsAndResolvConf() => bool {
     return true;
 }
 
+val int LINUX_SYS_FORK = 57;
+val int LINUX_SYS_WAIT4 = 61;
+val int LINUX_SYS_KILL = 62;
+val int LINUX_SIGKILL = 9;
+val int LINUX_EINTR = -4;
+
+fn useLinuxFork() => bool => os_id() == OS_LINUX && arch_id() == ARCH_X64;
+
+fn waitChildOk(int pid) => bool {
+    if pid <= 0 {
+        return false;
+    }
+    int status = 0;
+    int rc = linux_syscall6(LINUX_SYS_WAIT4, pid, (&status) as int, 0, 0, 0, 0);
+    while rc == LINUX_EINTR {
+        rc = linux_syscall6(LINUX_SYS_WAIT4, pid, (&status) as int, 0, 0, 0, 0);
+    }
+    return rc == pid && (status & 0xFFFFFFFF) == 0;
+}
+
+fn killAndWaitChild(int pid) => void {
+    if pid <= 0 {
+        return;
+    }
+    linux_syscall6(LINUX_SYS_KILL, pid, LINUX_SIGKILL, 0, 0, 0, 0);
+    waitChildOk(pid);
+}
+
 fn testUdpAndTcpFallbackLoopback() => bool {
+    // Zynx v0.6.0 Linux x64's bump-slab `alloc` (`xrt_linux_slab_cur`) is not thread-safe;
+    // isolate concurrent mock DNS servers in forked child processes on Linux x64.
+    bool forkMode = useLinuxFork();
+
     // 1. Plain UDP loopback
     UdpSocket srv = UdpSocket();
     int port = 15353;
@@ -255,12 +287,32 @@ fn testUdpAndTcpFallbackLoopback() => bool {
     }
     srv.setRecvTimeout(3000);
     MockDnsArg arg = MockDnsArg { sock: &srv, truncate: false, a: 203, b: 0, c: 113, d: 7 };
-    Thread th = spawn_thread(mockDnsServer, (&arg) as *u8);
+    int pid = -1;
+    Thread th = Thread { handle: 0 };
+    if forkMode {
+        pid = linux_syscall6(LINUX_SYS_FORK, 0, 0, 0, 0, 0, 0);
+        if pid < 0 { return false; }
+        if pid == 0 {
+            mockDnsServer((&arg) as *u8);
+            srv.close();
+            exit_proc(0);
+        }
+        srv.close();
+    } else {
+        th = spawn_thread(mockDnsServer, (&arg) as *u8);
+    }
     Ipv4Addr resolved = match resolveIpv4WithServer("service.example", Ipv4Addr { a: 127, b: 0, c: 0, d: 1 }, port: port, timeoutMs: 2000) {
         Ok(ip) => ip,
-        Err(_) => { join_thread(th); return false; },
+        Err(_) => {
+            if forkMode { killAndWaitChild(pid); } else { join_thread(th); }
+            return false;
+        },
     };
-    join_thread(th);
+    if forkMode {
+        if !waitChildOk(pid) { return false; }
+    } else {
+        join_thread(th);
+    }
     if (resolved.a as int) != 203 || (resolved.b as int) != 0 || (resolved.c as int) != 113 || (resolved.d as int) != 7 {
         return false;
     }
@@ -283,14 +335,49 @@ fn testUdpAndTcpFallbackLoopback() => bool {
     udpTc.setRecvTimeout(3000);
     MockDnsArg uArg = MockDnsArg { sock: &udpTc, truncate: true, a: 0, b: 0, c: 0, d: 0 };
     MockTcpDnsArg tArg = MockTcpDnsArg { listener: &tcpSrv, a: 198, b: 51, c: 100, d: 99 };
-    Thread uth = spawn_thread(mockDnsServer, (&uArg) as *u8);
-    Thread tth = spawn_thread(mockTcpDnsServer, (&tArg) as *u8);
+    int uPid = -1;
+    int tPid = -1;
+    Thread uth = Thread { handle: 0 };
+    Thread tth = Thread { handle: 0 };
+    if forkMode {
+        uPid = linux_syscall6(LINUX_SYS_FORK, 0, 0, 0, 0, 0, 0);
+        if uPid < 0 { return false; }
+        if uPid == 0 {
+            tcpSrv.close();
+            mockDnsServer((&uArg) as *u8);
+            udpTc.close();
+            exit_proc(0);
+        }
+        tPid = linux_syscall6(LINUX_SYS_FORK, 0, 0, 0, 0, 0, 0);
+        if tPid < 0 {
+            killAndWaitChild(uPid);
+            return false;
+        }
+        if tPid == 0 {
+            udpTc.close();
+            mockTcpDnsServer((&tArg) as *u8);
+            tcpSrv.close();
+            exit_proc(0);
+        }
+        udpTc.close();
+        tcpSrv.close();
+    } else {
+        uth = spawn_thread(mockDnsServer, (&uArg) as *u8);
+        tth = spawn_thread(mockTcpDnsServer, (&tArg) as *u8);
+    }
     Ipv4Addr tcpIp = match resolveIpv4WithServer("big.example", Ipv4Addr { a: 127, b: 0, c: 0, d: 1 }, port: fbPort, timeoutMs: 2000) {
         Ok(ip) => ip,
-        Err(_) => { join_thread(uth); join_thread(tth); return false; },
+        Err(_) => {
+            if forkMode { killAndWaitChild(uPid); killAndWaitChild(tPid); } else { join_thread(uth); join_thread(tth); }
+            return false;
+        },
     };
-    join_thread(uth);
-    join_thread(tth);
+    if forkMode {
+        if !waitChildOk(uPid) || !waitChildOk(tPid) { return false; }
+    } else {
+        join_thread(uth);
+        join_thread(tth);
+    }
     return (tcpIp.a as int) == 198 && (tcpIp.b as int) == 51 && (tcpIp.c as int) == 100 && (tcpIp.d as int) == 99;
 }
 

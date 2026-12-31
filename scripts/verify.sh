@@ -418,7 +418,23 @@ EOF
   fi
 
   chmod +x "$host_bin"
-  run_out="$("$host_bin")"
+  run_err_file="$WORK_DIR/${name}-stderr.log"
+  set +e
+  run_out="$("$host_bin" 2>"$run_err_file")"
+  run_rc=$?
+  set -e
+  if [[ "$run_rc" -ne 0 ]]; then
+    echo "Consumer binary exited with $run_rc for $name" >&2
+    if [[ -n "$run_out" ]]; then
+      echo "--- stdout ---" >&2
+      echo "$run_out" >&2
+    fi
+    if [[ -s "$run_err_file" ]]; then
+      echo "--- stderr ---" >&2
+      cat "$run_err_file" >&2
+    fi
+    exit "$run_rc"
+  fi
   if [[ -f "$pkg_test_main" && -f "$pkg_test_expected" ]]; then
     if ! python3 - "$pkg_test_expected" "$run_out" "$name" <<'PY'
 import sys
