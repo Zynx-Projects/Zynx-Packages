@@ -270,6 +270,11 @@ sha256_file() {
   fi
 }
 
+ZXPKG_HAS_WITH_SOURCE=0
+if "$ZXPKG" --help 2>&1 | grep -q -- "--with-source"; then
+  ZXPKG_HAS_WITH_SOURCE=1
+fi
+
 for dir in "${PKG_DIRS[@]}"; do
   base="$(basename "$dir")"
   mf="$dir/manifest.zm"
@@ -352,7 +357,11 @@ for dir in "${PKG_DIRS[@]}"; do
 
   out_file="$OUT_DIR/${name}-${version}.zp"
   echo "[pack]  $name $version -> $out_file"
-  "$ZXPKG" pack --dir "$dir" -o "$out_file" --zynxc "$ZYNXC" --std-dir "$STD_DIR"
+  pack_args=(pack --dir "$dir" -o "$out_file" --zynxc "$ZYNXC" --std-dir "$STD_DIR")
+  if [[ "$ZXPKG_HAS_WITH_SOURCE" -eq 1 ]]; then
+    pack_args+=(--with-source -L "$dep_lib_dir")
+  fi
+  "$ZXPKG" "${pack_args[@]}"
 done
 
 SUMS_FILE="$OUT_DIR/SHA256SUMS"

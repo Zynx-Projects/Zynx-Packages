@@ -279,6 +279,8 @@ New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 try {
     $results = @()
     $checkedEngines = @{}
+    $zxpkgHelp = ((& $ZxPkg --help 2>&1) -join "`n")
+    $zxpkgHasWithSource = $zxpkgHelp.Contains("--with-source")
     foreach ($dir in $pkgDirs) {
         $manifestPath = Join-Path $dir.FullName "manifest.zm"
         if (-not (Test-Path $manifestPath -PathType Leaf)) {
@@ -349,7 +351,11 @@ try {
 
         $outFile = Join-Path $OutDir "$($meta.Name)-$($meta.Version).zp"
         Write-Host "[pack]  $($meta.Name) $($meta.Version) -> $outFile"
-        & $ZxPkg pack --dir $dir.FullName -o $outFile --zynxc $ZynxC --std-dir $StdDir
+        $packArgs = @("pack", "--dir", $dir.FullName, "-o", $outFile, "--zynxc", $ZynxC, "--std-dir", $StdDir)
+        if ($zxpkgHasWithSource) {
+            $packArgs += @("--with-source", "-L", $depLibDir)
+        }
+        & $ZxPkg @packArgs
         if ($LASTEXITCODE -ne 0) {
             throw "zxpkg pack failed for $($meta.Name)"
         }

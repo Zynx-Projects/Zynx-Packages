@@ -53,6 +53,65 @@ def _build_synthetic_zp(name: str, version: str, manifest_text: str) -> bytes:
     return bytes(out)
 
 
+def _build_synthetic_zp_zpe1(name: str, version: str, manifest_text: str) -> bytes:
+    """Build an 8-section ZPX1 (ZPE1 footer, codec=0 uncompressed) package for tests."""
+    import zlib
+
+    mf_bytes = manifest_text.encode("utf-8")
+    ck_bytes = f"{hashlib.sha256(mf_bytes).hexdigest()}  manifest.zm\n".encode("utf-8")
+    entries = [("CHECKSUMS", ck_bytes), ("manifest.zm", mf_bytes)]
+    zxa = bytearray()
+    zxa += b"ZXA1" + struct.pack("<II", 1, len(entries))
+    for rel, content in entries:
+        rb = rel.encode("utf-8")
+        zxa += struct.pack("<I", len(rb)) + rb
+        zxa += struct.pack("<III", 0o644, 0, len(content)) + content
+
+    zxi = b"ZXI1" + struct.pack("<III", 1, 0, 0)
+    zxb = b"ZXB1" + struct.pack("<II", 1, 0)
+    draw = (
+        struct.pack("<II", 1, len(zxb)) + zxb
+        + struct.pack("<II", 2, len(zxa)) + bytes(zxa)
+    )
+    nb = name.encode("utf-8")
+    vb = version.encode("utf-8")
+    cv = b"zynxc-0.7.0"
+    flags = 1 | 2 | (2 << 2)  # HAS_ZXB1 | HAS_ZXA1 | O2 (uncompressed codec=0)
+
+    out = bytearray()
+    out += b"ZPX1" + struct.pack("<IIII", 1, 0, flags, 0)
+    out += struct.pack("<I", len(nb)) + nb
+    out += struct.pack("<I", len(vb)) + vb
+    out += struct.pack("<I", len(cv)) + cv
+    out += struct.pack("<IIII", len(zxi), len(zxi), len(draw), len(draw))
+    out += struct.pack("<I", 0)  # header ext count = 0
+    out += zxi
+    out += draw
+    check_off = len(out)
+
+    int_hash = hashlib.sha256(bytes(out)).digest()
+    iface_hash = hashlib.sha256(zxi).digest()
+    raw_hash = hashlib.sha256(draw).digest()
+    rec_pct = 5
+    rs_k = 200
+    rs_p = rec_pct * 2
+    num_stripes = (check_off + rs_k - 1) // rs_k
+    parity = bytes(num_stripes * rs_p)
+
+    zxc = bytearray()
+    zxc += b"ZXC1" + struct.pack("<I", 1) + int_hash + iface_hash + raw_hash
+    zxc += struct.pack("<I", 1) + bytes([rec_pct, rs_k, rs_p, 0])
+    zxc += struct.pack("<III", num_stripes, check_off, len(parity))
+    zxc += struct.pack("<I", zlib.crc32(bytes(zxc)) & 0xFFFFFFFF)
+    out += zxc + parity
+
+    tail_ext_off = len(out)
+    out += struct.pack("<I", 0)  # trailer ext count = 0
+    total_size = len(out) + 28
+    out += struct.pack("<QQQ", check_off, tail_ext_off, total_size) + b"ZPE1"
+    return bytes(out)
+
+
 class TestSemVerParsing(unittest.TestCase):
     def test_valid_versions(self) -> None:
         self.assertEqual(str(semver.parse_version("0.6.0")), "0.6.0")
@@ -365,6 +424,38 @@ zx-core = "0.1.0"
             )
             self.assertEqual(rc, 1)
             self.assertIn("does not match source manifest", err)
+
+    def test_zpe1_layout_and_manifest_extraction(self) -> None:
+        src_mf = (
+            'name = "zx-demo"\nversion = "0.1.0"\nkind = "lib"\n'
+            'exports = ["src/lib.zx"]\n\n[dependencies]\n\n[engines]\n'
+            'zynx = ">=0.7.0 <1.0.0"\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            mf_path = root / "manifest.zm"
+            mf_path.write_text(src_mf, encoding="utf-8", newline="\n")
+            zp_path = root / "zx-demo-0.1.0.zp"
+            zp_path.write_bytes(_build_synthetic_zp_zpe1("zx-demo", "0.1.0", src_mf))
+
+            abi, target_id, zxa_ver, mf_text = semver.inspect_zp_archive(
+                zp_path, expected_name="zx-demo", validate_layout=True
+            )
+            self.assertEqual((abi, target_id, zxa_ver), (1, 0, 1))
+            self.assertEqual(mf_text, src_mf)
+
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = semver.main(["verify-zp-layout", "--zp", str(zp_path), "--name", "zx-demo"])
+            self.assertEqual(rc, 0, err_buf.getvalue())
+
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = semver.main([
+                    "verify-zp-manifest", "--manifest", str(mf_path),
+                    "--zp", str(zp_path), "--version", "0.7.0",
+                ])
+            self.assertEqual(rc, 0, err_buf.getvalue())
 
 
 if __name__ == "__main__":

@@ -6,4 +6,4 @@ exports = ["src/lib.zx"]
 [dependencies]
 
 [engines]
-zynx = ">=0.6.0-rc.1 <1.0.0"
+zynx = ">=0.7.0 <1.0.0"
