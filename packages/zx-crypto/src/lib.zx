@@ -15,11 +15,17 @@
 //! third-party cryptographic audit. `ctEqual` and `secureZero` express source-level intent;
 //! future optimizing backends will require compiler barriers / volatile intrinsics.
 
-import "std/entropy";
-import "std/mem";
-import "std/result";
-import "std/sync";
+import "std/math/entropy";
+import "std/core/mem";
+import "std/core/result";
+import "std/sync/sync";
 import "zx-core" as zx_core;
+import "./sha384";
+import "./aes_gcm";
+import "./curve25519";
+import "./ec_field";
+import "./p256";
+import "./p384";
 
 /// Output byte length of SHA-256 and HMAC-SHA256 digests.
 pub val int SHA256_DIGEST_SIZE = 32;
@@ -2942,4 +2948,138 @@ pub fn chacha20Poly1305Open([]u8 key32, []u8 nonce12, []u8 aad, []u8 ciphertext,
     *u8 cp = if ciphertext.len > 0 { &ciphertext[0] } else { null };
     *u8 pp = if ciphertext.len > 0 { &outPlaintext[0] } else { null };
     return chacha20Poly1305OpenRaw(&key32[0], &nonce12[0], ap, aad.len, cp, ciphertext.len, &tag16[0], pp);
+}
+
+// =========================================================================
+// zx-crypto 0.2.0 Tier-2 exports: error messages, SHA-384, AES-GCM,
+// X25519, Ed25519, NIST P-256, NIST P-384
+// =========================================================================
+
+/// Returns a static human-readable message for a `CryptoError` (no `str_free` needed).
+pub fn cryptoErrorMessage(CryptoError e) => str {
+    return match e {
+        InvalidInput => "crypto: invalid input",
+        InvalidKeyLength => "crypto: invalid key length",
+        InvalidNonceLength => "crypto: invalid nonce length",
+        InvalidEncoding => "crypto: invalid encoding",
+        BufferTooSmall => "crypto: output buffer too small",
+        AlreadyFinalized => "crypto: hasher already finalized",
+        AuthFailed => "crypto: authentication tag verification failed",
+        RngUnavailable => "crypto: OS CSPRNG unavailable",
+        RngFailed => "crypto: OS CSPRNG read failed",
+        OutOfMemory => "crypto: out of memory",
+    };
+}
+
+fn crSha512Bool(*u8 data, int len, *u8 out64) => bool {
+    return match sha512Raw(data, len, out64) { Ok(_) => true, Err(_) => false };
+}
+
+fn crHmac256Bool(*u8 key, int keyLen, *u8 msg, int msgLen, *u8 out32) => bool {
+    return match hmacSha256Raw(key, keyLen, msg, msgLen, out32) { Ok(_) => true, Err(_) => false };
+}
+
+/// FIPS 180-4 SHA-384 digest into `out48`.
+pub fn sha384Raw(*u8 data, int len, *u8 out48) => Result<int, CryptoError> {
+    return if sha384ImplRaw(data, len, out48) { Result::Ok(48) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// RFC 2104 / RFC 4231 HMAC-SHA384 into `out48`.
+pub fn hmacSha384Raw(*u8 key, int keyLen, *u8 msg, int msgLen, *u8 out48) => Result<int, CryptoError> {
+    return if hmacSha384ImplRaw(key, keyLen, msg, msgLen, out48) { Result::Ok(48) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// RFC 5869 HKDF-Extract using SHA-384.
+pub fn hkdfSha384ExtractRaw(*u8 salt, int saltLen, *u8 ikm, int ikmLen, *u8 outPrk48) => Result<int, CryptoError> {
+    return if hkdfSha384ExtractImplRaw(salt, saltLen, ikm, ikmLen, outPrk48) { Result::Ok(48) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// RFC 5869 HKDF-Expand using SHA-384.
+pub fn hkdfSha384ExpandRaw(*u8 prk48, *u8 info, int infoLen, *u8 outOkm, int okmLen) => Result<int, CryptoError> {
+    return if hkdfSha384ExpandImplRaw(prk48, info, infoLen, outOkm, okmLen) { Result::Ok(okmLen) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// SP 800-38D AES-128/256-GCM Seal (`keyLen` = 16 or 32, 12B nonce, 16B tag).
+pub fn aesGcmSealRaw(*u8 key, int keyLen, *u8 nonce12, *u8 aad, int aadLen, *u8 pt, int ptLen, *u8 outCt, *u8 outTag16) => Result<int, CryptoError> {
+    if keyLen != 16 && keyLen != 32 { return Result::Err(CryptoError::InvalidKeyLength); }
+    return if aesGcmSealImplRaw(key, keyLen, nonce12, aad, aadLen, pt, ptLen, outCt, outTag16) {
+        Result::Ok(ptLen)
+    } else {
+        Result::Err(CryptoError::InvalidInput)
+    };
+}
+
+/// SP 800-38D AES-128/256-GCM Open (`keyLen` = 16 or 32, 12B nonce, 16B tag, CT tag verify).
+pub fn aesGcmOpenRaw(*u8 key, int keyLen, *u8 nonce12, *u8 aad, int aadLen, *u8 ct, int ctLen, *u8 tag16, *u8 outPt) => Result<int, CryptoError> {
+    if keyLen != 16 && keyLen != 32 { return Result::Err(CryptoError::InvalidKeyLength); }
+    return if aesGcmOpenImplRaw(key, keyLen, nonce12, aad, aadLen, ct, ctLen, tag16, outPt) {
+        Result::Ok(ctLen)
+    } else {
+        Result::Err(CryptoError::AuthFailed)
+    };
+}
+
+/// RFC 7748 X25519 scalar multiplication (rejects all-zero shared secrets).
+pub fn x25519(*u8 out32, *u8 scalar32, *u8 peerPub32) => Result<int, CryptoError> {
+    return if x25519ImplRaw(out32, scalar32, peerPub32, true) { Result::Ok(32) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// RFC 7748 X25519 basepoint multiplication (`u = 9`).
+pub fn x25519Base(*u8 outPub32, *u8 scalar32) => Result<int, CryptoError> {
+    return if x25519BaseImplRaw(outPub32, scalar32) { Result::Ok(32) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// RFC 8032 Ed25519 public key derivation from 32-byte seed.
+pub fn ed25519PublicKey(*u8 seed32, *u8 outPub32) => Result<int, CryptoError> {
+    return if ed25519PublicKeyImpl(seed32, outPub32, crSha512Bool) { Result::Ok(32) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// RFC 8032 Ed25519 signing.
+pub fn ed25519Sign(*u8 seed32, *u8 pub32, *u8 msg, int msgLen, *u8 outSig64) => Result<int, CryptoError> {
+    return if ed25519SignImpl(seed32, pub32, msg, msgLen, outSig64, crSha512Bool) { Result::Ok(64) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// RFC 8032 Ed25519 strict verification (`S < L`, canonical `A` and `R`).
+pub fn ed25519Verify(*u8 pub32, *u8 msg, int msgLen, *u8 sig64) => bool {
+    return ed25519VerifyImpl(pub32, msg, msgLen, sig64, crSha512Bool);
+}
+
+/// NIST P-256 uncompressed public key (`0x04 || x || y`, 65B) from 32B private scalar.
+pub fn p256PublicFromPriv(*u8 priv32, *u8 outPub65) => Result<int, CryptoError> {
+    return if p256PublicFromPrivImpl(priv32, outPub65) { Result::Ok(65) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// NIST P-256 ECDHE shared x-coordinate (32B).
+pub fn p256Ecdh(*u8 priv32, *u8 peerPub65, *u8 outShared32) => Result<int, CryptoError> {
+    return if p256EcdhImpl(priv32, peerPub65, outShared32) { Result::Ok(32) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// NIST P-256 deterministic RFC 6979 ECDSA-SHA256 signing (`r || s`, 64B).
+pub fn p256Sign(*u8 priv32, *u8 hash32, *u8 outSig64) => Result<int, CryptoError> {
+    return if p256SignImpl(priv32, hash32, outSig64, crHmac256Bool) { Result::Ok(64) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// NIST P-256 ECDSA verification (`pub65` uncompressed, `sig64` raw `r || s`).
+pub fn p256Verify(*u8 pub65, *u8 hash32, *u8 sig64) => bool {
+    return p256VerifyImpl(pub65, hash32, sig64);
+}
+
+/// NIST P-384 uncompressed public key (`0x04 || x || y`, 97B) from 48B private scalar.
+pub fn p384PublicFromPriv(*u8 priv48, *u8 outPub97) => Result<int, CryptoError> {
+    return if p384PublicFromPrivImpl(priv48, outPub97) { Result::Ok(97) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// NIST P-384 ECDHE shared x-coordinate (48B).
+pub fn p384Ecdh(*u8 priv48, *u8 peerPub97, *u8 outShared48) => Result<int, CryptoError> {
+    return if p384EcdhImpl(priv48, peerPub97, outShared48) { Result::Ok(48) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// NIST P-384 deterministic RFC 6979 ECDSA-SHA384 signing (`r || s`, 96B).
+pub fn p384Sign(*u8 priv48, *u8 hash48, *u8 outSig96) => Result<int, CryptoError> {
+    return if p384SignImpl(priv48, hash48, outSig96, hmacSha384ImplRaw) { Result::Ok(96) } else { Result::Err(CryptoError::InvalidInput) };
+}
+
+/// NIST P-384 ECDSA verification (`pub97` uncompressed, `sig96` raw `r || s`).
+pub fn p384Verify(*u8 pub97, *u8 hash48, *u8 sig96) => bool {
+    return p384VerifyImpl(pub97, hash48, sig96);
 }

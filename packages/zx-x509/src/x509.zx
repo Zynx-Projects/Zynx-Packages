@@ -1,0 +1,502 @@
+//! RFC 5280 X.509 v3 certificate parsing, signature verification, and chain validation.
+
+import "std/core/mem";
+import "std/core/result";
+import "std/time/time";
+import "zx-core" as zx_core;
+import "zx-crypto" as zx_crypto;
+import "./asn1";
+import "./hostname";
+import "./rsa";
+
+pub val int X509_KEY_UNKNOWN = 0;
+pub val int X509_KEY_RSA = 1;
+pub val int X509_KEY_EC_P256 = 2;
+pub val int X509_KEY_EC_P384 = 3;
+pub val int X509_KEY_ED25519 = 4;
+
+pub val int X509_SIG_UNKNOWN = 0;
+pub val int X509_SIG_RSA_PKCS1_SHA256 = 1;
+pub val int X509_SIG_RSA_PKCS1_SHA384 = 2;
+pub val int X509_SIG_RSA_PKCS1_SHA512 = 3;
+pub val int X509_SIG_RSA_PSS_SHA256 = 4;
+pub val int X509_SIG_RSA_PSS_SHA384 = 5;
+pub val int X509_SIG_RSA_PSS_SHA512 = 6;
+pub val int X509_SIG_ECDSA_SHA256 = 7;
+pub val int X509_SIG_ECDSA_SHA384 = 8;
+pub val int X509_SIG_ED25519 = 9;
+
+/// Error variants returned by `zx-x509`.
+pub enum X509Error {
+    InvalidDer,
+    InvalidPem,
+    UnsupportedAlgorithm,
+    SignatureInvalid,
+    Expired,
+    NotYetValid,
+    HostnameMismatch,
+    NotCa,
+    PathLenExceeded,
+    UntrustedRoot,
+    ChainTooDeep,
+    OutOfMemory,
+}
+
+/// Returns a static human-readable message for an `X509Error` (no `str_free` needed).
+pub fn x509ErrorMessage(X509Error e) => str {
+    return match e {
+        InvalidDer => "x509: malformed ASN.1 DER certificate",
+        InvalidPem => "x509: malformed PEM encoding",
+        UnsupportedAlgorithm => "x509: unsupported key or signature algorithm",
+        SignatureInvalid => "x509: certificate signature verification failed",
+        Expired => "x509: certificate has expired",
+        NotYetValid => "x509: certificate is not yet valid",
+        HostnameMismatch => "x509: certificate does not match hostname",
+        NotCa => "x509: issuer certificate lacks CA basic constraint",
+        PathLenExceeded => "x509: certificate chain exceeds pathLenConstraint",
+        UntrustedRoot => "x509: certificate chain does not terminate in a trusted root",
+        ChainTooDeep => "x509: certificate chain exceeds maximum depth",
+        OutOfMemory => "x509: out of memory",
+    };
+}
+
+/// Parsed X.509 certificate owning a copy of its DER bytes.
+pub class X509Cert {
+    pub ByteBuf der;
+    pub int tbsOff;
+    pub int tbsLen;
+    pub int sigAlg;
+    pub int sigOff;
+    pub int sigLen;
+    pub int issuerOff;
+    pub int issuerLen;
+    pub int subjectOff;
+    pub int subjectLen;
+    pub int notBeforeSec;
+    pub int notAfterSec;
+    pub int keyType;
+    pub int keyBytesOff; // uncompressed EC point / Ed25519 32B / RSA modulus
+    pub int keyBytesLen;
+    pub int rsaExpOff;
+    pub int rsaExpLen;
+    pub bool isCa;
+    pub bool hasPathLen;
+    pub int pathLen;
+    pub bool hasKeyUsage;
+    pub int keyUsageBits;
+    pub bool hasSan;
+    pub int sanOff;
+    pub int sanLen;
+    pub bool valid;
+
+    pub X509Cert() {
+        this.der = ByteBuf();
+        this.tbsOff = 0; this.tbsLen = 0;
+        this.sigAlg = X509_SIG_UNKNOWN;
+        this.sigOff = 0; this.sigLen = 0;
+        this.issuerOff = 0; this.issuerLen = 0;
+        this.subjectOff = 0; this.subjectLen = 0;
+        this.notBeforeSec = 0; this.notAfterSec = 0;
+        this.keyType = X509_KEY_UNKNOWN;
+        this.keyBytesOff = 0; this.keyBytesLen = 0;
+        this.rsaExpOff = 0; this.rsaExpLen = 0;
+        this.isCa = false;
+        this.hasPathLen = false; this.pathLen = 0;
+        this.hasKeyUsage = false; this.keyUsageBits = 0;
+        this.hasSan = false; this.sanOff = 0; this.sanLen = 0;
+        this.valid = false;
+    }
+
+    pub fn rawDer() => *u8 => this.der.data;
+    pub fn rawDerLen() => int => this.der.len;
+}
+
+fn x509ParseTwoDigits(*u8 p, *int out) => bool {
+    u8 a = p[0]; u8 b = p[1];
+    if !zx_core::asciiIsDigit(a) || !zx_core::asciiIsDigit(b) { return false; }
+    *out = ((a - 48) as int) * 10 + ((b - 48) as int);
+    return true;
+}
+
+fn x509IsLeapYear(int y) => bool => (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+
+fn x509DaysInMonth(int y, int m) => int {
+    if m == 2 { return if x509IsLeapYear(y) { 29 } else { 28 }; }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30; }
+    return 31;
+}
+
+fn x509CivilToUnix(int y, int m, int d, int hh, int mm, int ss) => int {
+    // Howard Hinnant days-from-civil inverse.
+    int yy = if m <= 2 { y - 1 } else { y };
+    int era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 };
+    int yoe = yy - era * 400;
+    int mp = if m > 2 { m - 3 } else { m + 9 };
+    int doy = (153 * mp + 2) / 5 + d - 1;
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int days = era * 146097 + doe - 719468;
+    return days * 86400 + hh * 3600 + mm * 60 + ss;
+}
+
+fn x509ParseDerTime(*u8 buf, Asn1Tlv tlv, *int outSec) => bool {
+    int y = 0; int mo = 0; int d = 0; int hh = 0; int mm = 0; int ss = 0;
+    int p = tlv.valOff;
+    if tlv.tag == ASN1_UTC_TIME {
+        if tlv.valLen != 13 || (buf[p + 12] as int) != 90 { return false; }
+        int y2 = 0;
+        if !x509ParseTwoDigits(&buf[p], &y2) { return false; }
+        y = if y2 >= 50 { 1900 + y2 } else { 2000 + y2 }; // RFC 5280 §4.1.2.5.1
+        p += 2;
+    } else if tlv.tag == ASN1_GEN_TIME {
+        if tlv.valLen != 15 || (buf[p + 14] as int) != 90 { return false; }
+        int yHi = 0; int yLo = 0;
+        if !x509ParseTwoDigits(&buf[p], &yHi) || !x509ParseTwoDigits(&buf[p + 2], &yLo) { return false; }
+        y = yHi * 100 + yLo;
+        p += 4;
+    } else {
+        return false;
+    }
+    if !x509ParseTwoDigits(&buf[p], &mo) || !x509ParseTwoDigits(&buf[p + 2], &d)
+        || !x509ParseTwoDigits(&buf[p + 4], &hh) || !x509ParseTwoDigits(&buf[p + 6], &mm)
+        || !x509ParseTwoDigits(&buf[p + 8], &ss) {
+        return false;
+    }
+    if mo < 1 || mo > 12 || d < 1 || d > x509DaysInMonth(y, mo) || hh > 23 || mm > 59 || ss > 59 {
+        return false;
+    }
+    *outSec = x509CivilToUnix(y, mo, d, hh, mm, ss);
+    return true;
+}
+
+fn x509ParseSigAlg(*u8 buf, Asn1Tlv algSeq) => int {
+    if algSeq.tag != ASN1_SEQUENCE { return X509_SIG_UNKNOWN; }
+    Asn1Tlv oid = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadExact(buf, algSeq.valOff, algSeq.endOff, ASN1_OID, &oid) {
+        return X509_SIG_UNKNOWN;
+    }
+    if derOidEqHex(buf, oid, "2a864886f70d01010b") { return X509_SIG_RSA_PKCS1_SHA256; }
+    if derOidEqHex(buf, oid, "2a864886f70d01010c") { return X509_SIG_RSA_PKCS1_SHA384; }
+    if derOidEqHex(buf, oid, "2a864886f70d01010d") { return X509_SIG_RSA_PKCS1_SHA512; }
+    if derOidEqHex(buf, oid, "2a8648ce3d040302") { return X509_SIG_ECDSA_SHA256; }
+    if derOidEqHex(buf, oid, "2a8648ce3d040303") { return X509_SIG_ECDSA_SHA384; }
+    if derOidEqHex(buf, oid, "2b6570") { return X509_SIG_ED25519; }
+    if derOidEqHex(buf, oid, "2a864886f70d01010a") {
+        // Parse RSASSA-PSS hash algorithm parameter ([0] AlgorithmIdentifier).
+        Asn1Tlv params = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        if !derReadExact(buf, oid.endOff, algSeq.endOff, ASN1_SEQUENCE, &params) {
+            return X509_SIG_RSA_PSS_SHA256;
+        }
+        Asn1Tlv hCtx = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        if derReadExact(buf, params.valOff, params.endOff, ASN1_CTX_0, &hCtx) {
+            Asn1Tlv hSeq = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+            Asn1Tlv hOid = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+            if derReadExact(buf, hCtx.valOff, hCtx.endOff, ASN1_SEQUENCE, &hSeq)
+                && derReadExact(buf, hSeq.valOff, hSeq.endOff, ASN1_OID, &hOid) {
+                if derOidEqHex(buf, hOid, "608648016503040202") { return X509_SIG_RSA_PSS_SHA384; }
+                if derOidEqHex(buf, hOid, "608648016503040203") { return X509_SIG_RSA_PSS_SHA512; }
+                if derOidEqHex(buf, hOid, "608648016503040201") { return X509_SIG_RSA_PSS_SHA256; }
+            }
+        }
+        return X509_SIG_RSA_PSS_SHA256;
+    }
+    return X509_SIG_UNKNOWN;
+}
+
+/// Parses an X.509 DER certificate into `out`.
+pub fn x509ParseDer(*u8 der, int derLen, *X509Cert out) => Result<int, X509Error> {
+    if der == null || derLen < 32 || out == null {
+        return Result::Err(X509Error::InvalidDer);
+    }
+    out.valid = false;
+    out.der.clear();
+    match out.der.pushBytes(der, derLen) {
+        Ok(_) => {},
+        Err(_) => { return Result::Err(X509Error::OutOfMemory); },
+    }
+    *u8 b = out.der.data;
+    int total = out.der.len;
+
+    Asn1Tlv root = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadExact(b, 0, total, ASN1_SEQUENCE, &root) || root.endOff != total {
+        return Result::Err(X509Error::InvalidDer);
+    }
+    Asn1Tlv tbs = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    Asn1Tlv outerAlg = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    Asn1Tlv sigBits = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadExact(b, root.valOff, root.endOff, ASN1_SEQUENCE, &tbs) { return Result::Err(X509Error::InvalidDer); }
+    if !derReadExact(b, tbs.endOff, root.endOff, ASN1_SEQUENCE, &outerAlg) { return Result::Err(X509Error::InvalidDer); }
+    if !derReadExact(b, outerAlg.endOff, root.endOff, ASN1_BIT_STRING, &sigBits) || sigBits.endOff != root.endOff {
+        return Result::Err(X509Error::InvalidDer);
+    }
+    if sigBits.valLen < 2 || (b[sigBits.valOff] as int) != 0 {
+        return Result::Err(X509Error::InvalidDer);
+    }
+
+    out.tbsOff = tbs.hdrOff;
+    out.tbsLen = tbs.endOff - tbs.hdrOff;
+    out.sigAlg = x509ParseSigAlg(b, outerAlg);
+    out.sigOff = sigBits.valOff + 1;
+    out.sigLen = sigBits.valLen - 1;
+
+    // Parse TBSCertificate fields.
+    int cur = tbs.valOff;
+    Asn1Tlv field = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadNext(b, cur, tbs.endOff, &field) { return Result::Err(X509Error::InvalidDer); }
+    if field.tag == ASN1_CTX_0 { // optional version
+        cur = field.endOff;
+        if !derReadNext(b, cur, tbs.endOff, &field) { return Result::Err(X509Error::InvalidDer); }
+    }
+    // serialNumber
+    if field.tag != ASN1_INTEGER { return Result::Err(X509Error::InvalidDer); }
+    cur = field.endOff;
+    // inner signature alg (must match outer)
+    Asn1Tlv innerAlg = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadExact(b, cur, tbs.endOff, ASN1_SEQUENCE, &innerAlg) { return Result::Err(X509Error::InvalidDer); }
+    if x509ParseSigAlg(b, innerAlg) != out.sigAlg {
+        return Result::Err(X509Error::InvalidDer);
+    }
+    cur = innerAlg.endOff;
+    // issuer
+    Asn1Tlv issuer = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadExact(b, cur, tbs.endOff, ASN1_SEQUENCE, &issuer) { return Result::Err(X509Error::InvalidDer); }
+    out.issuerOff = issuer.hdrOff;
+    out.issuerLen = issuer.endOff - issuer.hdrOff;
+    cur = issuer.endOff;
+    // validity
+    Asn1Tlv validity = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadExact(b, cur, tbs.endOff, ASN1_SEQUENCE, &validity) { return Result::Err(X509Error::InvalidDer); }
+    Asn1Tlv nb = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    Asn1Tlv na = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadNext(b, validity.valOff, validity.endOff, &nb) || !derReadNext(b, nb.endOff, validity.endOff, &na) {
+        return Result::Err(X509Error::InvalidDer);
+    }
+    if !x509ParseDerTime(b, nb, &out.notBeforeSec) || !x509ParseDerTime(b, na, &out.notAfterSec) {
+        return Result::Err(X509Error::InvalidDer);
+    }
+    cur = validity.endOff;
+    // subject
+    Asn1Tlv subject = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadExact(b, cur, tbs.endOff, ASN1_SEQUENCE, &subject) { return Result::Err(X509Error::InvalidDer); }
+    out.subjectOff = subject.hdrOff;
+    out.subjectLen = subject.endOff - subject.hdrOff;
+    cur = subject.endOff;
+
+    // SubjectPublicKeyInfo
+    Asn1Tlv spki = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadExact(b, cur, tbs.endOff, ASN1_SEQUENCE, &spki) { return Result::Err(X509Error::InvalidDer); }
+    Asn1Tlv spkiAlg = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    Asn1Tlv spkiBits = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadExact(b, spki.valOff, spki.endOff, ASN1_SEQUENCE, &spkiAlg)
+        || !derReadExact(b, spkiAlg.endOff, spki.endOff, ASN1_BIT_STRING, &spkiBits)
+        || spkiBits.valLen < 2 || (b[spkiBits.valOff] as int) != 0 {
+        return Result::Err(X509Error::InvalidDer);
+    }
+    Asn1Tlv kOid = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadExact(b, spkiAlg.valOff, spkiAlg.endOff, ASN1_OID, &kOid) { return Result::Err(X509Error::InvalidDer); }
+    int kbOff = spkiBits.valOff + 1;
+    int kbLen = spkiBits.valLen - 1;
+    if derOidEqHex(b, kOid, "2a864886f70d010101") {
+        // RSA public key: SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+        Asn1Tlv rsaSeq = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        Asn1Tlv modTlv = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        Asn1Tlv expTlv = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        if !derReadExact(b, kbOff, kbOff + kbLen, ASN1_SEQUENCE, &rsaSeq)
+            || !derReadExact(b, rsaSeq.valOff, rsaSeq.endOff, ASN1_INTEGER, &modTlv)
+            || !derReadExact(b, modTlv.endOff, rsaSeq.endOff, ASN1_INTEGER, &expTlv) {
+            return Result::Err(X509Error::InvalidDer);
+        }
+        if !derReadUnsignedIntSlice(b, modTlv, &out.keyBytesOff, &out.keyBytesLen)
+            || !derReadUnsignedIntSlice(b, expTlv, &out.rsaExpOff, &out.rsaExpLen) {
+            return Result::Err(X509Error::InvalidDer);
+        }
+        out.keyType = X509_KEY_RSA;
+    } else if derOidEqHex(b, kOid, "2a8648ce3d0201") {
+        Asn1Tlv curveOid = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        if !derReadExact(b, kOid.endOff, spkiAlg.endOff, ASN1_OID, &curveOid) {
+            return Result::Err(X509Error::InvalidDer);
+        }
+        if derOidEqHex(b, curveOid, "2a8648ce3d030107") && kbLen == 65 {
+            out.keyType = X509_KEY_EC_P256;
+        } else if derOidEqHex(b, curveOid, "2b81040022") && kbLen == 97 {
+            out.keyType = X509_KEY_EC_P384;
+        } else {
+            out.keyType = X509_KEY_UNKNOWN;
+        }
+        out.keyBytesOff = kbOff;
+        out.keyBytesLen = kbLen;
+    } else if derOidEqHex(b, kOid, "2b6570") && kbLen == 32 {
+        out.keyType = X509_KEY_ED25519;
+        out.keyBytesOff = kbOff;
+        out.keyBytesLen = kbLen;
+    } else {
+        out.keyType = X509_KEY_UNKNOWN;
+    }
+
+    cur = spki.endOff;
+    // Scan optional fields for [3] extensions.
+    while cur < tbs.endOff {
+        Asn1Tlv opt = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        if !derReadNext(b, cur, tbs.endOff, &opt) { return Result::Err(X509Error::InvalidDer); }
+        if opt.tag == ASN1_CTX_3 {
+            Asn1Tlv extsSeq = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+            if !derReadExact(b, opt.valOff, opt.endOff, ASN1_SEQUENCE, &extsSeq) { return Result::Err(X509Error::InvalidDer); }
+            int ep = extsSeq.valOff;
+            while ep < extsSeq.endOff {
+                Asn1Tlv ext = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+                if !derReadExact(b, ep, extsSeq.endOff, ASN1_SEQUENCE, &ext) { return Result::Err(X509Error::InvalidDer); }
+                Asn1Tlv eOid = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+                if !derReadExact(b, ext.valOff, ext.endOff, ASN1_OID, &eOid) { return Result::Err(X509Error::InvalidDer); }
+                int valCur = eOid.endOff;
+                Asn1Tlv nextT = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+                if !derReadNext(b, valCur, ext.endOff, &nextT) { return Result::Err(X509Error::InvalidDer); }
+                if nextT.tag == ASN1_BOOLEAN {
+                    bool crit = false;
+                    if !derReadBool(b, nextT, &crit) { return Result::Err(X509Error::InvalidDer); }
+                    if !derReadExact(b, nextT.endOff, ext.endOff, ASN1_OCTET_STRING, &nextT) { return Result::Err(X509Error::InvalidDer); }
+                } else if nextT.tag != ASN1_OCTET_STRING {
+                    return Result::Err(X509Error::InvalidDer);
+                }
+                if derOidEqHex(b, eOid, "551d13") { // BasicConstraints
+                    Asn1Tlv bc = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+                    if derReadExact(b, nextT.valOff, nextT.endOff, ASN1_SEQUENCE, &bc) && bc.valLen > 0 {
+                        Asn1Tlv bcF = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+                        if derReadNext(b, bc.valOff, bc.endOff, &bcF) {
+                            if bcF.tag == ASN1_BOOLEAN {
+                                derReadBool(b, bcF, &out.isCa);
+                                if bcF.endOff < bc.endOff {
+                                    Asn1Tlv pl = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+                                    if derReadExact(b, bcF.endOff, bc.endOff, ASN1_INTEGER, &pl)
+                                        && derReadSmallInt(b, pl, &out.pathLen) {
+                                        out.hasPathLen = true;
+                                    }
+                                }
+                            } else if bcF.tag == ASN1_INTEGER && derReadSmallInt(b, bcF, &out.pathLen) {
+                                out.hasPathLen = true;
+                            }
+                        }
+                    }
+                } else if derOidEqHex(b, eOid, "551d0f") { // KeyUsage
+                    Asn1Tlv ku = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+                    if derReadExact(b, nextT.valOff, nextT.endOff, ASN1_BIT_STRING, &ku) && ku.valLen >= 2 {
+                        out.hasKeyUsage = true;
+                        int bits = b[ku.valOff + 1] as int;
+                        if ku.valLen >= 3 { bits = bits | ((b[ku.valOff + 2] as int) << 8); }
+                        out.keyUsageBits = bits;
+                    }
+                } else if derOidEqHex(b, eOid, "551d11") { // SubjectAltName
+                    out.hasSan = true;
+                    out.sanOff = nextT.valOff;
+                    out.sanLen = nextT.valLen;
+                }
+                ep = ext.endOff;
+            }
+        }
+        cur = opt.endOff;
+    }
+    out.valid = true;
+    return Result::Ok(0);
+}
+
+/// Checks whether `cert` matches `hostname` using RFC 6125 SAN rules.
+pub fn x509VerifyHostname(*X509Cert cert, str hostname) => bool {
+    if cert == null || !cert.valid || !cert.hasSan || hostname.len == 0 {
+        return false;
+    }
+    *u8 b = cert.der.data;
+    Asn1Tlv seq = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    if !derReadExact(b, cert.sanOff, cert.sanOff + cert.sanLen, ASN1_SEQUENCE, &seq) {
+        return false;
+    }
+    int pos = seq.valOff;
+    while pos < seq.endOff {
+        Asn1Tlv item = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        if !derReadNext(b, pos, seq.endOff, &item) { return false; }
+        if item.tag == 0x82 { // dNSName
+            str pat = str_from_parts(&b[item.valOff], item.valLen);
+            if x509MatchDnsPattern(pat, hostname) { return true; }
+        } else if item.tag == 0x87 { // iPAddress
+            if x509MatchIpSan(&b[item.valOff], item.valLen, hostname) { return true; }
+        }
+        pos = item.endOff;
+    }
+    return false;
+}
+
+/// Verifies that `msg[0..msgLen)` has a valid signature `sig[0..sigLen)` under `signer` public key.
+pub fn x509VerifySignatureWithAlg(*X509Cert signer, int sigAlg, *u8 msg, int msgLen, *u8 sig, int sigLen) => bool {
+    if signer == null || !signer.valid { return false; }
+    *u8 kb = &signer.der.data[signer.keyBytesOff];
+    int kl = signer.keyBytesLen;
+    if sigAlg == X509_SIG_ED25519 && signer.keyType == X509_KEY_ED25519 && sigLen == 64 {
+        return zx_crypto::ed25519Verify(kb, msg, msgLen, sig);
+    }
+    if sigAlg == X509_SIG_ECDSA_SHA256 && signer.keyType == X509_KEY_EC_P256 {
+        *u8 h = allocZeroed<u8>(32);
+        *u8 raw = allocZeroed<u8>(64);
+        if h == null || raw == null { if h != null { free(h); } if raw != null { free(raw); } return false; }
+        bool ok = ecdsaDerSigToRaw(sig, sigLen, raw, 32)
+            && match zx_crypto::sha256Raw(msg, msgLen, h) { Ok(_) => true, Err(_) => false }
+            && zx_crypto::p256Verify(kb, h, raw);
+        free(h); free(raw);
+        return ok;
+    }
+    if sigAlg == X509_SIG_ECDSA_SHA384 && signer.keyType == X509_KEY_EC_P384 {
+        *u8 h = allocZeroed<u8>(48);
+        *u8 raw = allocZeroed<u8>(96);
+        if h == null || raw == null { if h != null { free(h); } if raw != null { free(raw); } return false; }
+        bool ok = ecdsaDerSigToRaw(sig, sigLen, raw, 48)
+            && match zx_crypto::sha384Raw(msg, msgLen, h) { Ok(_) => true, Err(_) => false }
+            && zx_crypto::p384Verify(kb, h, raw);
+        free(h); free(raw);
+        return ok;
+    }
+    if signer.keyType == X509_KEY_RSA {
+        *u8 eb = &signer.der.data[signer.rsaExpOff];
+        int el = signer.rsaExpLen;
+        *u8 h = allocZeroed<u8>(64);
+        if h == null { return false; }
+        bool ok = false;
+        if sigAlg == X509_SIG_RSA_PKCS1_SHA256 {
+            ok = match zx_crypto::sha256Raw(msg, msgLen, h) { Ok(_) => true, Err(_) => false }
+                && rsaVerifyPkcs1v15(kb, kl, eb, el, RSA_HASH_SHA256, h, 32, sig, sigLen);
+        } else if sigAlg == X509_SIG_RSA_PKCS1_SHA384 {
+            ok = match zx_crypto::sha384Raw(msg, msgLen, h) { Ok(_) => true, Err(_) => false }
+                && rsaVerifyPkcs1v15(kb, kl, eb, el, RSA_HASH_SHA384, h, 48, sig, sigLen);
+        } else if sigAlg == X509_SIG_RSA_PKCS1_SHA512 {
+            ok = match zx_crypto::sha512Raw(msg, msgLen, h) { Ok(_) => true, Err(_) => false }
+                && rsaVerifyPkcs1v15(kb, kl, eb, el, RSA_HASH_SHA512, h, 64, sig, sigLen);
+        } else if sigAlg == X509_SIG_RSA_PSS_SHA256 {
+            ok = match zx_crypto::sha256Raw(msg, msgLen, h) { Ok(_) => true, Err(_) => false }
+                && rsaVerifyPss(kb, kl, eb, el, RSA_HASH_SHA256, h, 32, sig, sigLen, -1);
+        } else if sigAlg == X509_SIG_RSA_PSS_SHA384 {
+            ok = match zx_crypto::sha384Raw(msg, msgLen, h) { Ok(_) => true, Err(_) => false }
+                && rsaVerifyPss(kb, kl, eb, el, RSA_HASH_SHA384, h, 48, sig, sigLen, -1);
+        } else if sigAlg == X509_SIG_RSA_PSS_SHA512 {
+            ok = match zx_crypto::sha512Raw(msg, msgLen, h) { Ok(_) => true, Err(_) => false }
+                && rsaVerifyPss(kb, kl, eb, el, RSA_HASH_SHA512, h, 64, sig, sigLen, -1);
+        }
+        free(h);
+        return ok;
+    }
+    return false;
+}
+
+/// Verifies that `child` was validly signed by `issuer` and matches issuer DN.
+pub fn x509VerifyIssuedBy(*X509Cert child, *X509Cert issuer) => bool {
+    if child == null || issuer == null || !child.valid || !issuer.valid { return false; }
+    if child.issuerLen != issuer.subjectLen { return false; }
+    if !zx_core::ctEqualRaw(&child.der.data[child.issuerOff], &issuer.der.data[issuer.subjectOff], child.issuerLen) {
+        return false;
+    }
+    return x509VerifySignatureWithAlg(
+        issuer, child.sigAlg,
+        &child.der.data[child.tbsOff], child.tbsLen,
+        &child.der.data[child.sigOff], child.sigLen
+    );
+}
+
+pub fn x509CheckValidity(*X509Cert cert, int nowUnixSec) => Result<int, X509Error> {
+    if nowUnixSec < cert.notBeforeSec { return Result::Err(X509Error::NotYetValid); }
+    if nowUnixSec > cert.notAfterSec { return Result::Err(X509Error::Expired); }
+    return Result::Ok(0);
+}

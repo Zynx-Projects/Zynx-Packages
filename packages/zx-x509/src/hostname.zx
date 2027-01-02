@@ -1,0 +1,82 @@
+//! Strict RFC 6125 DNS hostname & IP SAN matching for X.509 certificates.
+
+import "std/core/mem";
+import "std/net/net";
+import "zx-core" as zx_core;
+
+fn x509TrimDot(str s) => str {
+    if s.len > 0 && s[s.len - 1] == 46 {
+        return str_from_parts(s.ptr, s.len - 1);
+    }
+    return s;
+}
+
+/// Strictly matches a certificate DNS SAN `pattern` against a requested `hostname`.
+/// Allows only a single leftmost complete-label wildcard (`*.example.com`),
+/// rejecting partial wildcards (`f*.example.com`), multi-wildcards, and short suffixes (`*.com`).
+pub fn x509MatchDnsPattern(str patternIn, str hostIn) => bool {
+    str pat = x509TrimDot(patternIn);
+    str host = x509TrimDot(hostIn);
+    if pat.len == 0 || host.len == 0 {
+        return false;
+    }
+    // Reject embedded NUL or whitespace/controls.
+    int i = 0;
+    while i < pat.len { if pat[i] <= 32 || pat[i] >= 127 { return false; } i += 1; }
+    i = 0;
+    while i < host.len { if host[i] <= 32 || host[i] >= 127 { return false; } i += 1; }
+
+    // Wildcard check: only exact "*." prefix allowed.
+    if pat.len >= 2 && pat[0] == 42 {
+        if pat[1] != 46 { return false; }
+        str suffix = str_from_parts(&pat.ptr[2], pat.len - 2);
+        if suffix.len == 0 { return false; }
+        // Disallow wildcards anywhere in suffix and require at least one dot (so "*.com" is rejected).
+        int dotCount = 0;
+        i = 0;
+        while i < suffix.len {
+            if suffix[i] == 42 { return false; }
+            if suffix[i] == 46 { dotCount += 1; }
+            i += 1;
+        }
+        if dotCount < 1 { return false; }
+        // Host must have exact single left-most label followed by "." + suffix.
+        int firstDot = -1;
+        i = 0;
+        while i < host.len {
+            if host[i] == 46 { firstDot = i; break; }
+            i += 1;
+        }
+        if firstDot <= 0 || firstDot + 1 >= host.len { return false; }
+        str hostTail = str_from_parts(&host.ptr[firstDot + 1], host.len - firstDot - 1);
+        return zx_core::asciiEqIgnoreCase(suffix, hostTail);
+    }
+    // Disallow wildcards in non-leading positions.
+    i = 0;
+    while i < pat.len { if pat[i] == 42 { return false; } i += 1; }
+    return zx_core::asciiEqIgnoreCase(pat, host);
+}
+
+/// Checks if a raw IP SAN byte string (`4` bytes IPv4 or `16` bytes IPv6) matches `host`.
+pub fn x509MatchIpSan(*u8 sanBytes, int sanLen, str host) => bool {
+    if sanBytes == null || (sanLen != 4 && sanLen != 16) {
+        return false;
+    }
+    if sanLen == 4 {
+        return match parseIpv4(host) {
+            Ok(v4) => (sanBytes[0] == v4.a) && (sanBytes[1] == v4.b) && (sanBytes[2] == v4.c) && (sanBytes[3] == v4.d),
+            Err(_) => false,
+        };
+    }
+    return match parseIpv6(host) {
+        Ok(v6) => (zx_core::readU16Be(&sanBytes[0]) == (v6.s0 as int))
+            && (zx_core::readU16Be(&sanBytes[2]) == (v6.s1 as int))
+            && (zx_core::readU16Be(&sanBytes[4]) == (v6.s2 as int))
+            && (zx_core::readU16Be(&sanBytes[6]) == (v6.s3 as int))
+            && (zx_core::readU16Be(&sanBytes[8]) == (v6.s4 as int))
+            && (zx_core::readU16Be(&sanBytes[10]) == (v6.s5 as int))
+            && (zx_core::readU16Be(&sanBytes[12]) == (v6.s6 as int))
+            && (zx_core::readU16Be(&sanBytes[14]) == (v6.s7 as int)),
+        Err(_) => false,
+    };
+}

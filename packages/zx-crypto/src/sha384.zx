@@ -1,0 +1,212 @@
+//! FIPS 180-4 SHA-384, RFC 2104/4231 HMAC-SHA384, and RFC 5869 HKDF-SHA384.
+
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+
+pub val int SHA384_DIGEST_SIZE = 48;
+pub val int SHA384_BLOCK_SIZE = 128;
+
+fn s384LoadK(*int k) => void {
+    k[0] = 0x428a2f98d728ae22; k[1] = 0x7137449123ef65cd; k[2] = 0xb5c0fbcfec4d3b2f; k[3] = 0xe9b5dba58189dbbc;
+    k[4] = 0x3956c25bf348b538; k[5] = 0x59f111f1b605d019; k[6] = 0x923f82a4af194f9b; k[7] = 0xab1c5ed5da6d8118;
+    k[8] = 0xd807aa98a3030242; k[9] = 0x12835b0145706fbe; k[10] = 0x243185be4ee4b28c; k[11] = 0x550c7dc3d5ffb4e2;
+    k[12] = 0x72be5d74f27b896f; k[13] = 0x80deb1fe3b1696b1; k[14] = 0x9bdc06a725c71235; k[15] = 0xc19bf174cf692694;
+    k[16] = 0xe49b69c19ef14ad2; k[17] = 0xefbe4786384f25e3; k[18] = 0x0fc19dc68b8cd5b5; k[19] = 0x240ca1cc77ac9c65;
+    k[20] = 0x2de92c6f592b0275; k[21] = 0x4a7484aa6ea6e483; k[22] = 0x5cb0a9dcbd41fbd4; k[23] = 0x76f988da831153b5;
+    k[24] = 0x983e5152ee66dfab; k[25] = 0xa831c66d2db43210; k[26] = 0xb00327c898fb213f; k[27] = 0xbf597fc7beef0ee4;
+    k[28] = 0xc6e00bf33da88fc2; k[29] = 0xd5a79147930aa725; k[30] = 0x06ca6351e003826f; k[31] = 0x142929670a0e6e70;
+    k[32] = 0x27b70a8546d22ffc; k[33] = 0x2e1b21385c26c926; k[34] = 0x4d2c6dfc5ac42aed; k[35] = 0x53380d139d95b3df;
+    k[36] = 0x650a73548baf63de; k[37] = 0x766a0abb3c77b2a8; k[38] = 0x81c2c92e47edaee6; k[39] = 0x92722c851482353b;
+    k[40] = 0xa2bfe8a14cf10364; k[41] = 0xa81a664bbc423001; k[42] = 0xc24b8b70d0f89791; k[43] = 0xc76c51a30654be30;
+    k[44] = 0xd192e819d6ef5218; k[45] = 0xd69906245565a910; k[46] = 0xf40e35855771202a; k[47] = 0x106aa07032bbd1b8;
+    k[48] = 0x19a4c116b8d2d0c8; k[49] = 0x1e376c085141ab53; k[50] = 0x2748774cdf8eeb99; k[51] = 0x34b0bcb5e19b48a8;
+    k[52] = 0x391c0cb3c5c95a63; k[53] = 0x4ed8aa4ae3418acb; k[54] = 0x5b9cca4f7763e373; k[55] = 0x682e6ff3d6b2b8a3;
+    k[56] = 0x748f82ee5defb2fc; k[57] = 0x78a5636f43172f60; k[58] = 0x84c87814a1f0ab72; k[59] = 0x8cc702081a6439ec;
+    k[60] = 0x90befffa23631e28; k[61] = 0xa4506cebde82bde9; k[62] = 0xbef9a3f7b2c67915; k[63] = 0xc67178f2e372532b;
+    k[64] = 0xca273eceea26619c; k[65] = 0xd186b8c721c0c207; k[66] = 0xeada7dd6cde0eb1e; k[67] = 0xf57d4f7fee6ed178;
+    k[68] = 0x06f067aa72176fba; k[69] = 0x0a637dc5a2c898a6; k[70] = 0x113f9804bef90dae; k[71] = 0x1b710b35131c471b;
+    k[72] = 0x28db77f523047d84; k[73] = 0x32caab7b40c72493; k[74] = 0x3c9ebe0a15c9bebc; k[75] = 0x431d67c49c100d4c;
+    k[76] = 0x4cc5d4becb3e42b6; k[77] = 0x597f299cfc657e2a; k[78] = 0x5fcb6fab3ad6faec; k[79] = 0x6c44198c4a475817;
+}
+
+fn s384Compress(*int h, *u8 block, *int k, *int w) => void {
+    int i = 0;
+    while i < 16 {
+        w[i] = zx_core::readU64Be(&block[i * 8]);
+        i += 1;
+    }
+    while i < 80 {
+        int s0 = zx_core::rotr64(w[i - 15], 1) ^ zx_core::rotr64(w[i - 15], 8) ^ zx_core::lshr64(w[i - 15], 7);
+        int s1 = zx_core::rotr64(w[i - 2], 19) ^ zx_core::rotr64(w[i - 2], 61) ^ zx_core::lshr64(w[i - 2], 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        i += 1;
+    }
+    int a = h[0]; int b = h[1]; int c = h[2]; int d = h[3];
+    int e = h[4]; int f = h[5]; int g = h[6]; int hh = h[7];
+    i = 0;
+    while i < 80 {
+        int bigS1 = zx_core::rotr64(e, 14) ^ zx_core::rotr64(e, 18) ^ zx_core::rotr64(e, 41);
+        int ch = (e & f) ^ ((~e) & g);
+        int t1 = hh + bigS1 + ch + k[i] + w[i];
+        int bigS0 = zx_core::rotr64(a, 28) ^ zx_core::rotr64(a, 34) ^ zx_core::rotr64(a, 39);
+        int maj = (a & b) ^ (a & c) ^ (b & c);
+        int t2 = bigS0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+        i += 1;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+/// Computes SHA-384 digest of `data[0..len)` into `out48`.
+pub fn sha384ImplRaw(*u8 data, int len, *u8 out48) => bool {
+    if out48 == null || len < 0 || (len > 0 && data == null) {
+        return false;
+    }
+    *int h = allocZeroed<int>(8);
+    *int k = allocZeroed<int>(80);
+    *int w = allocZeroed<int>(80);
+    *u8 blk = allocZeroed<u8>(128);
+    if h == null || k == null || w == null || blk == null {
+        if h != null { free(h as *u8); }
+        if k != null { free(k as *u8); }
+        if w != null { free(w as *u8); }
+        if blk != null { free(blk); }
+        return false;
+    }
+    s384LoadK(k);
+    h[0] = 0xcbbb9d5dc1059ed8; h[1] = 0x629a292a367cd507;
+    h[2] = 0x9159015a3070dd17; h[3] = 0x152fecd8f70e5939;
+    h[4] = 0x67332667ffc00b31; h[5] = 0x8eb44a8768581511;
+    h[6] = 0xdb0c2e0d64f98fa7; h[7] = 0x47b5481dbefa4fa4;
+
+    int pos = 0;
+    while pos + 128 <= len {
+        s384Compress(h, &data[pos], k, w);
+        pos += 128;
+    }
+    int rem = len - pos;
+    if rem > 0 { copy_bytes(blk, &data[pos], rem); }
+    blk[rem] = 0x80;
+    rem += 1;
+    if rem > 112 {
+        while rem < 128 { blk[rem] = 0; rem += 1; }
+        s384Compress(h, blk, k, w);
+        rem = 0;
+    }
+    while rem < 112 { blk[rem] = 0; rem += 1; }
+    int bitLenLo = len << 3;
+    int bitLenHi = zx_core::lshr64(len, 61);
+    zx_core::writeU64Be(&blk[112], bitLenHi);
+    zx_core::writeU64Be(&blk[120], bitLenLo);
+    s384Compress(h, blk, k, w);
+
+    int i = 0;
+    while i < 6 {
+        zx_core::writeU64Be(&out48[i * 8], h[i]);
+        i += 1;
+    }
+    zx_core::ctZeroRaw(h as *u8, 64);
+    zx_core::ctZeroRaw(w as *u8, 640);
+    zx_core::ctZeroRaw(blk, 128);
+    free(h as *u8); free(k as *u8); free(w as *u8); free(blk);
+    return true;
+}
+
+/// Computes HMAC-SHA384 into `out48`.
+pub fn hmacSha384ImplRaw(*u8 key, int keyLen, *u8 msg, int msgLen, *u8 out48) => bool {
+    if out48 == null || keyLen < 0 || msgLen < 0 || (keyLen > 0 && key == null) || (msgLen > 0 && msg == null) {
+        return false;
+    }
+    *u8 kblk = allocZeroed<u8>(128);
+    *u8 ipadMsg = allocZeroed<u8>(128 + msgLen);
+    *u8 opadIn = allocZeroed<u8>(128 + 48);
+    if kblk == null || ipadMsg == null || opadIn == null {
+        if kblk != null { free(kblk); }
+        if ipadMsg != null { free(ipadMsg); }
+        if opadIn != null { free(opadIn); }
+        return false;
+    }
+    if keyLen > 128 {
+        if !sha384ImplRaw(key, keyLen, kblk) {
+            zx_core::ctZeroRaw(kblk, 128);
+            free(kblk); free(ipadMsg); free(opadIn);
+            return false;
+        }
+    } else if keyLen > 0 {
+        copy_bytes(kblk, key, keyLen);
+    }
+    int i = 0;
+    while i < 128 {
+        ipadMsg[i] = kblk[i] ^ 0x36;
+        opadIn[i] = kblk[i] ^ 0x5C;
+        i += 1;
+    }
+    if msgLen > 0 {
+        copy_bytes(&ipadMsg[128], msg, msgLen);
+    }
+    bool ok = sha384ImplRaw(ipadMsg, 128 + msgLen, &opadIn[128])
+        && sha384ImplRaw(opadIn, 128 + 48, out48);
+    zx_core::ctZeroRaw(kblk, 128);
+    zx_core::ctZeroRaw(ipadMsg, 128 + msgLen);
+    zx_core::ctZeroRaw(opadIn, 128 + 48);
+    free(kblk); free(ipadMsg); free(opadIn);
+    return ok;
+}
+
+/// RFC 5869 HKDF-Extract with SHA-384.
+pub fn hkdfSha384ExtractImplRaw(*u8 salt, int saltLen, *u8 ikm, int ikmLen, *u8 outPrk48) => bool {
+    if outPrk48 == null || saltLen < 0 || ikmLen < 0 { return false; }
+    if salt == null || saltLen == 0 {
+        *u8 z = allocZeroed<u8>(48);
+        if z == null { return false; }
+        bool ok = hmacSha384ImplRaw(z, 48, ikm, ikmLen, outPrk48);
+        free(z);
+        return ok;
+    }
+    return hmacSha384ImplRaw(salt, saltLen, ikm, ikmLen, outPrk48);
+}
+
+/// RFC 5869 HKDF-Expand with SHA-384 (supports `okmLen <= 255 * 48`).
+pub fn hkdfSha384ExpandImplRaw(*u8 prk48, *u8 info, int infoLen, *u8 outOkm, int okmLen) => bool {
+    if prk48 == null || outOkm == null || infoLen < 0 || okmLen < 0 || okmLen > 255 * 48 {
+        return false;
+    }
+    if okmLen == 0 { return true; }
+    if infoLen > 0 && info == null { return false; }
+    *u8 tBuf = allocZeroed<u8>(48);
+    *u8 block = allocZeroed<u8>(48 + infoLen + 1);
+    if tBuf == null || block == null {
+        if tBuf != null { free(tBuf); }
+        if block != null { free(block); }
+        return false;
+    }
+    int prevLen = 0;
+    int pos = 0;
+    int counter = 1;
+    while pos < okmLen {
+        int bLen = 0;
+        if prevLen > 0 { copy_bytes(block, tBuf, prevLen); bLen += prevLen; }
+        if infoLen > 0 { copy_bytes(&block[bLen], info, infoLen); bLen += infoLen; }
+        block[bLen] = counter as u8;
+        bLen += 1;
+        if !hmacSha384ImplRaw(prk48, 48, block, bLen, tBuf) {
+            zx_core::ctZeroRaw(tBuf, 48);
+            zx_core::ctZeroRaw(block, 48 + infoLen + 1);
+            free(tBuf); free(block);
+            return false;
+        }
+        int take = okmLen - pos;
+        if take > 48 { take = 48; }
+        copy_bytes(&outOkm[pos], tBuf, take);
+        pos += take;
+        prevLen = 48;
+        counter += 1;
+    }
+    zx_core::ctZeroRaw(tBuf, 48);
+    zx_core::ctZeroRaw(block, 48 + infoLen + 1);
+    free(tBuf); free(block);
+    return true;
+}

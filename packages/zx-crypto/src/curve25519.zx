@@ -1,0 +1,671 @@
+//! Pure-Zynx Curve25519: X25519 (RFC 7748) and Ed25519 (RFC 8032).
+//!
+//! Uses 16-limb radix-2^16 signed field representation (TweetNaCl layout):
+//! every limb product <= 2^34, sum of 16 terms + 38x fold < 2^44 << 2^63,
+//! completely avoiding signed 64-bit overflow with zero 128-bit multiply intrinsic.
+
+import "std/core/mem";
+import "zx-core" as zx_core;
+
+fn feZero(*int o) => void {
+    int i = 0;
+    while i < 16 { o[i] = 0; i += 1; }
+}
+
+fn feOne(*int o) => void {
+    feZero(o);
+    o[0] = 1;
+}
+
+fn feCopy(*int o, *int a) => void {
+    int i = 0;
+    while i < 16 { o[i] = a[i]; i += 1; }
+}
+
+fn feCarry(*int o) => void {
+    int i = 0;
+    while i < 16 {
+        o[i] += 65536;
+        int c = o[i] >> 16;
+        if i < 15 {
+            o[i + 1] += c - 1;
+        } else {
+            o[0] += 38 * (c - 1);
+        }
+        o[i] -= c << 16;
+        i += 1;
+    }
+}
+
+fn feCSwap(*int p, *int q, int b) => void {
+    int c = 0 - (b & 1);
+    int i = 0;
+    while i < 16 {
+        int t = c & (p[i] ^ q[i]);
+        p[i] = p[i] ^ t;
+        q[i] = q[i] ^ t;
+        i += 1;
+    }
+}
+
+fn feAdd(*int o, *int a, *int b) => void {
+    int i = 0;
+    while i < 16 { o[i] = a[i] + b[i]; i += 1; }
+}
+
+fn feSub(*int o, *int a, *int b) => void {
+    int i = 0;
+    while i < 16 { o[i] = a[i] - b[i]; i += 1; }
+}
+
+fn feMul(*int o, *int a, *int b) => void {
+    *int t = allocZeroed<int>(31);
+    if t == null { return; }
+    int i = 0;
+    while i < 16 {
+        int j = 0;
+        while j < 16 {
+            t[i + j] += a[i] * b[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 15 {
+        t[i] += 38 * t[i + 16];
+        i += 1;
+    }
+    i = 0;
+    while i < 16 { o[i] = t[i]; i += 1; }
+    free(t as *u8);
+    feCarry(o);
+    feCarry(o);
+}
+
+fn feSq(*int o, *int a) => void {
+    feMul(o, a, a);
+}
+
+fn feUnpack(*int o, *u8 n32) => void {
+    int i = 0;
+    while i < 16 {
+        o[i] = (n32[2 * i] as int) + ((n32[2 * i + 1] as int) << 8);
+        i += 1;
+    }
+    o[15] = o[15] & 0x7FFF;
+}
+
+fn fePack(*u8 o32, *int n) => void {
+    *int t = allocZeroed<int>(16);
+    *int m = allocZeroed<int>(16);
+    if t == null || m == null {
+        if t != null { free(t as *u8); }
+        if m != null { free(m as *u8); }
+        return;
+    }
+    feCopy(t, n);
+    feCarry(t);
+    feCarry(t);
+    feCarry(t);
+    int j = 0;
+    while j < 2 {
+        m[0] = t[0] - 0xFFED;
+        int i = 1;
+        while i < 15 {
+            m[i] = t[i] - 0xFFFF - ((m[i - 1] >> 16) & 1);
+            m[i - 1] = m[i - 1] & 0xFFFF;
+            i += 1;
+        }
+        m[15] = t[15] - 0x7FFF - ((m[14] >> 16) & 1);
+        int b = (m[15] >> 16) & 1;
+        m[14] = m[14] & 0xFFFF;
+        feCSwap(t, m, 1 - b);
+        j += 1;
+    }
+    int i = 0;
+    while i < 16 {
+        o32[2 * i] = (t[i] & 0xFF) as u8;
+        o32[2 * i + 1] = ((t[i] >> 8) & 0xFF) as u8;
+        i += 1;
+    }
+    free(t as *u8);
+    free(m as *u8);
+}
+
+fn feInv(*int o, *int iIn) => void {
+    *int c = allocZeroed<int>(16);
+    if c == null { return; }
+    feCopy(c, iIn);
+    int a = 253;
+    while a >= 0 {
+        feSq(c, c);
+        if a != 2 && a != 4 {
+            feMul(c, c, iIn);
+        }
+        a -= 1;
+    }
+    feCopy(o, c);
+    free(c as *u8);
+}
+
+fn fePow2523(*int o, *int iIn) => void {
+    *int c = allocZeroed<int>(16);
+    if c == null { return; }
+    feCopy(c, iIn);
+    int a = 250;
+    while a >= 0 {
+        feSq(c, c);
+        if a != 1 {
+            feMul(c, c, iIn);
+        }
+        a -= 1;
+    }
+    feCopy(o, c);
+    free(c as *u8);
+}
+
+fn feLoad121665(*int o) => void {
+    feZero(o);
+    o[0] = 0xDB41;
+    o[1] = 1;
+}
+
+fn feLoadD(*int o) => void {
+    o[0] = 0x78a3; o[1] = 0x1359; o[2] = 0x4dca; o[3] = 0x75eb;
+    o[4] = 0xd8ab; o[5] = 0x4141; o[6] = 0x0a4d; o[7] = 0x0070;
+    o[8] = 0xe898; o[9] = 0x7779; o[10] = 0x4079; o[11] = 0x8cc7;
+    o[12] = 0xfe73; o[13] = 0x2b6f; o[14] = 0x6cee; o[15] = 0x5203;
+}
+
+fn feLoadD2(*int o) => void {
+    o[0] = 0xf159; o[1] = 0x26b2; o[2] = 0x9b94; o[3] = 0xebd6;
+    o[4] = 0xb156; o[5] = 0x8283; o[6] = 0x149a; o[7] = 0x00e0;
+    o[8] = 0xd130; o[9] = 0xeef3; o[10] = 0x80f2; o[11] = 0x198e;
+    o[12] = 0xfce7; o[13] = 0x56df; o[14] = 0xd9dc; o[15] = 0x2406;
+}
+
+fn feLoadSqrtM1(*int o) => void {
+    o[0] = 0xa0b0; o[1] = 0x4a0e; o[2] = 0x1b27; o[3] = 0xc4ee;
+    o[4] = 0xe478; o[5] = 0xad2f; o[6] = 0x1806; o[7] = 0x2f43;
+    o[8] = 0xd7a7; o[9] = 0x3dfb; o[10] = 0x0099; o[11] = 0x2b4d;
+    o[12] = 0xdf0b; o[13] = 0x4fc1; o[14] = 0x2480; o[15] = 0x2b83;
+}
+
+fn feLoadBx(*int o) => void {
+    o[0] = 0xd51a; o[1] = 0x8f25; o[2] = 0x2d60; o[3] = 0xc956;
+    o[4] = 0xa7b2; o[5] = 0x9525; o[6] = 0xc760; o[7] = 0x692c;
+    o[8] = 0xdc5c; o[9] = 0xfdd6; o[10] = 0xe231; o[11] = 0xc0a4;
+    o[12] = 0x53fe; o[13] = 0xcd6e; o[14] = 0x36d3; o[15] = 0x2169;
+}
+
+fn feLoadBy(*int o) => void {
+    o[0] = 0x6658;
+    int i = 1;
+    while i < 16 { o[i] = 0x6666; i += 1; }
+}
+
+fn feLoadGf0(*int o) => void { feZero(o); }
+
+// =========================================================================
+// X25519 (RFC 7748)
+// =========================================================================
+
+/// Computes X25519 scalar multiplication `out32 = scalar32 * uCoord32`.
+/// Rejects all-zero shared secrets when `rejectZero` is `true` (recommended for ECDH).
+pub fn x25519ImplRaw(*u8 out32, *u8 scalar32, *u8 uCoord32, bool rejectZero) => bool {
+    if out32 == null || scalar32 == null || uCoord32 == null {
+        return false;
+    }
+    *u8 z = allocZeroed<u8>(32);
+    *int gf = allocZeroed<int>(16 * 8);
+    if z == null || gf == null {
+        if z != null { free(z); }
+        if gf != null { free(gf as *u8); }
+        return false;
+    }
+    copy_bytes(z, scalar32, 32);
+    z[31] = ((z[31] as int) & 127) as u8;
+    z[31] = ((z[31] as int) | 64) as u8;
+    z[0] = ((z[0] as int) & 248) as u8;
+
+    *int x = &gf[0];
+    *int a = &gf[16];
+    *int b = &gf[32];
+    *int c = &gf[48];
+    *int d = &gf[64];
+    *int e = &gf[80];
+    *int f = &gf[96];
+    *int c121665 = &gf[112];
+    feLoad121665(c121665);
+
+    feUnpack(x, uCoord32);
+    feOne(a);
+    feCopy(b, x);
+    feZero(c);
+    feOne(d);
+
+    int i = 254;
+    while i >= 0 {
+        int r = ((z[i >> 3] as int) >> (i & 7)) & 1;
+        feCSwap(a, b, r);
+        feCSwap(c, d, r);
+        feAdd(e, a, c);
+        feSub(a, a, c);
+        feAdd(c, b, d);
+        feSub(b, b, d);
+        feSq(d, e);
+        feSq(f, a);
+        feMul(a, c, a);
+        feMul(c, b, e);
+        feAdd(e, a, c);
+        feSub(a, a, c);
+        feSq(b, a);
+        feSub(c, d, f);
+        feMul(a, c, c121665);
+        feAdd(a, a, d);
+        feMul(c, c, a);
+        feMul(a, d, f);
+        feMul(d, b, x);
+        feSq(b, e);
+        feCSwap(a, b, r);
+        feCSwap(c, d, r);
+        i -= 1;
+    }
+    feInv(c, c);
+    feMul(a, a, c);
+    fePack(out32, a);
+    zx_core::ctZeroRaw(z, 32);
+    zx_core::ctZeroRaw(gf as *u8, 16 * 8 * 8);
+    free(z);
+    free(gf as *u8);
+    if rejectZero {
+        *u8 zero32 = allocZeroed<u8>(32);
+        if zero32 == null { return false; }
+        bool isZero = zx_core::ctEqualRaw(out32, zero32, 32);
+        free(zero32);
+        if isZero { return false; }
+    }
+    return true;
+}
+
+/// Computes X25519 basepoint multiplication (`u = 9`).
+pub fn x25519BaseImplRaw(*u8 outPub32, *u8 scalar32) => bool {
+    *u8 base = allocZeroed<u8>(32);
+    if base == null { return false; }
+    base[0] = 9;
+    bool ok = x25519ImplRaw(outPub32, scalar32, base, false);
+    free(base);
+    return ok;
+}
+
+// =========================================================================
+// Ed25519 (RFC 8032) — extended coordinates (x, y, z, t)
+// =========================================================================
+
+fn edLoadL(*u8 l32) => void {
+    l32[0] = 0xed; l32[1] = 0xd3; l32[2] = 0xf5; l32[3] = 0x5c;
+    l32[4] = 0x1a; l32[5] = 0x63; l32[6] = 0x12; l32[7] = 0x58;
+    l32[8] = 0xd6; l32[9] = 0x9c; l32[10] = 0xf7; l32[11] = 0xa2;
+    l32[12] = 0xde; l32[13] = 0xf9; l32[14] = 0xde; l32[15] = 0x14;
+    int i = 16;
+    while i < 31 { l32[i] = 0; i += 1; }
+    l32[31] = 0x10;
+}
+
+fn edAdd(*int p, *int q) => void {
+    // p, q each hold 4*16 ints: X, Y, Z, T
+    *int tbuf = allocZeroed<int>(16 * 9);
+    if tbuf == null { return; }
+    *int a = &tbuf[0]; *int b = &tbuf[16]; *int c = &tbuf[32]; *int d = &tbuf[48];
+    *int e = &tbuf[64]; *int f = &tbuf[80]; *int g = &tbuf[96]; *int h = &tbuf[112];
+    *int d2 = &tbuf[128];
+    feLoadD2(d2);
+
+    feSub(a, &p[16], &p[0]);
+    feSub(b, &q[16], &q[0]);
+    feMul(a, a, b);
+    feAdd(b, &p[16], &p[0]);
+    feAdd(c, &q[16], &q[0]);
+    feMul(b, b, c);
+    feMul(c, &p[48], &q[48]);
+    feMul(c, c, d2);
+    feMul(d, &p[32], &q[32]);
+    feAdd(d, d, d);
+    feSub(e, b, a);
+    feSub(f, d, c);
+    feAdd(g, d, c);
+    feAdd(h, b, a);
+    feMul(&p[0], e, f);
+    feMul(&p[16], h, g);
+    feMul(&p[32], g, f);
+    feMul(&p[48], e, h);
+    free(tbuf as *u8);
+}
+
+fn edCSwapPt(*int p, *int q, int b) => void {
+    int i = 0;
+    while i < 4 {
+        feCSwap(&p[i * 16], &q[i * 16], b);
+        i += 1;
+    }
+}
+
+fn edPackPt(*u8 r32, *int p) => void {
+    *int tx = allocZeroed<int>(16);
+    *int ty = allocZeroed<int>(16);
+    *int zi = allocZeroed<int>(16);
+    if tx == null || ty == null || zi == null {
+        if tx != null { free(tx as *u8); }
+        if ty != null { free(ty as *u8); }
+        if zi != null { free(zi as *u8); }
+        return;
+    }
+    feInv(zi, &p[32]);
+    feMul(tx, &p[0], zi);
+    feMul(ty, &p[16], zi);
+    fePack(r32, ty);
+    *u8 px = allocZeroed<u8>(32);
+    if px != null {
+        fePack(px, tx);
+        r32[31] = ((r32[31] as int) ^ (((px[0] as int) & 1) << 7)) as u8;
+        free(px);
+    }
+    free(tx as *u8); free(ty as *u8); free(zi as *u8);
+}
+
+fn edScalarMult(*int pOut, *int qIn, *u8 s32) => void {
+    *int q = allocZeroed<int>(64);
+    if q == null { return; }
+    int i = 0;
+    while i < 64 { q[i] = qIn[i]; i += 1; }
+    feZero(&pOut[0]);
+    feOne(&pOut[16]);
+    feOne(&pOut[32]);
+    feZero(&pOut[48]);
+    i = 255;
+    while i >= 0 {
+        int b = ((s32[i >> 3] as int) >> (i & 7)) & 1;
+        edCSwapPt(pOut, q, b);
+        edAdd(q, pOut);
+        edAdd(pOut, pOut);
+        edCSwapPt(pOut, q, b);
+        i -= 1;
+    }
+    free(q as *u8);
+}
+
+fn edScalarBase(*int pOut, *u8 s32) => void {
+    *int q = allocZeroed<int>(64);
+    if q == null { return; }
+    feLoadBx(&q[0]);
+    feLoadBy(&q[16]);
+    feOne(&q[32]);
+    feMul(&q[48], &q[0], &q[16]);
+    edScalarMult(pOut, q, s32);
+    free(q as *u8);
+}
+
+fn edModL(*u8 r32, *int x64) => void {
+    *u8 l32 = allocZeroed<u8>(32);
+    if l32 == null { return; }
+    edLoadL(l32);
+    int i = 63;
+    while i >= 32 {
+        int carry = 0;
+        int j = i - 32;
+        while j < i - 12 {
+            x64[j] += carry - 16 * x64[i] * (l32[j - (i - 32)] as int);
+            carry = (x64[j] + 128) >> 8;
+            x64[j] -= carry * 256;
+            j += 1;
+        }
+        x64[j] += carry;
+        x64[i] = 0;
+        i -= 1;
+    }
+    int carry = 0;
+    int j = 0;
+    while j < 32 {
+        x64[j] += carry - (x64[31] >> 4) * (l32[j] as int);
+        carry = x64[j] >> 8;
+        x64[j] = x64[j] & 255;
+        j += 1;
+    }
+    j = 0;
+    while j < 32 {
+        x64[j] -= carry * (l32[j] as int);
+        j += 1;
+    }
+    i = 0;
+    while i < 32 {
+        x64[i + 1] += x64[i] >> 8;
+        r32[i] = (x64[i] & 255) as u8;
+        i += 1;
+    }
+    free(l32);
+}
+
+fn edReduce(*u8 r64) => void {
+    *int x = allocZeroed<int>(64);
+    if x == null { return; }
+    int i = 0;
+    while i < 64 { x[i] = r64[i] as int; r64[i] = 0; i += 1; }
+    edModL(r64, x);
+    zx_core::ctZeroRaw(x as *u8, 64 * 8);
+    free(x as *u8);
+}
+
+fn edUnpackNeg(*int rPt, *u8 p32) => bool {
+    *int buf = allocZeroed<int>(16 * 8);
+    if buf == null { return false; }
+    *int t = &buf[0]; *int chk = &buf[16]; *int num = &buf[32]; *int den = &buf[48];
+    *int den2 = &buf[64]; *int den4 = &buf[80]; *int d = &buf[96]; *int sqrtm1 = &buf[112];
+    feLoadD(d);
+    feLoadSqrtM1(sqrtm1);
+
+    feOne(&rPt[32]);
+    // Reject non-canonical y >= p per RFC 8032 §5.1.3.
+    feUnpack(&rPt[16], p32);
+    *u8 canon = allocZeroed<u8>(32);
+    if canon == null { free(buf as *u8); return false; }
+    fePack(canon, &rPt[16]);
+    bool yCanon = zx_core::ctEqualRaw(canon, p32, 31) && ((canon[31] as int) == ((p32[31] as int) & 0x7F));
+    free(canon);
+    if !yCanon { free(buf as *u8); return false; }
+
+    feSq(num, &rPt[16]);
+    feMul(den, num, d);
+    feSub(num, num, &rPt[32]);
+    feAdd(den, &rPt[32], den);
+    feSq(den2, den);
+    feSq(den4, den2);
+    feMul(t, den4, den2);
+    feMul(t, t, den);
+    feMul(t, t, num);
+    fePow2523(t, t);
+    feMul(t, t, num);
+    feMul(t, t, den2);
+    feMul(&rPt[0], t, den);
+
+    feSq(chk, &rPt[0]);
+    feMul(chk, chk, den);
+    *u8 c1 = allocZeroed<u8>(32);
+    *u8 c2 = allocZeroed<u8>(32);
+    if c1 == null || c2 == null {
+        if c1 != null { free(c1); }
+        if c2 != null { free(c2); }
+        free(buf as *u8);
+        return false;
+    }
+    fePack(c1, chk);
+    fePack(c2, num);
+    bool eqPos = zx_core::ctEqualRaw(c1, c2, 32);
+    if !eqPos {
+        feMul(&rPt[0], &rPt[0], sqrtm1);
+        feSq(chk, &rPt[0]);
+        feMul(chk, chk, den);
+        fePack(c1, chk);
+        if !zx_core::ctEqualRaw(c1, c2, 32) {
+            free(c1); free(c2); free(buf as *u8);
+            return false;
+        }
+    }
+    fePack(c1, &rPt[0]);
+    int wantNeg = (p32[31] as int) >> 7;
+    if ((c1[0] as int) & 1) == wantNeg {
+        // Check zero x with sign bit 1 (non-canonical encoding) — negate is 0, reject if x == 0 && wantNeg == 1.
+        bool xZero = true;
+        int zi = 0;
+        while zi < 32 { if c1[zi] != 0 { xZero = false; } zi += 1; }
+        if xZero && wantNeg == 1 {
+            free(c1); free(c2); free(buf as *u8);
+            return false;
+        }
+        *int zero = allocZeroed<int>(16);
+        if zero != null {
+            feSub(&rPt[0], zero, &rPt[0]);
+            free(zero as *u8);
+        }
+    }
+    feMul(&rPt[48], &rPt[0], &rPt[16]);
+    free(c1); free(c2); free(buf as *u8);
+    return true;
+}
+
+fn edScalarLessThanL(*u8 s32) => bool {
+    *u8 l32 = allocZeroed<u8>(32);
+    if l32 == null { return false; }
+    edLoadL(l32);
+    int i = 31;
+    while i >= 0 {
+        int a = s32[i] as int;
+        int b = l32[i] as int;
+        if a < b { free(l32); return true; }
+        if a > b { free(l32); return false; }
+        i -= 1;
+    }
+    free(l32);
+    return false;
+}
+
+/// Derives an Ed25519 32-byte public key from a 32-byte private seed (`sha512Fn` passed from `lib.zx`).
+pub fn ed25519PublicKeyImpl(*u8 seed32, *u8 outPub32, fn(*u8, int, *u8) => bool sha512Fn) => bool {
+    if seed32 == null || outPub32 == null { return false; }
+    *u8 d = allocZeroed<u8>(64);
+    *int p = allocZeroed<int>(64);
+    if d == null || p == null {
+        if d != null { free(d); }
+        if p != null { free(p as *u8); }
+        return false;
+    }
+    if !sha512Fn(seed32, 32, d) { free(d); free(p as *u8); return false; }
+    d[0] = ((d[0] as int) & 248) as u8;
+    d[31] = ((d[31] as int) & 127) as u8;
+    d[31] = ((d[31] as int) | 64) as u8;
+    edScalarBase(p, d);
+    edPackPt(outPub32, p);
+    zx_core::ctZeroRaw(d, 64);
+    free(d); free(p as *u8);
+    return true;
+}
+
+/// Signs `msg[0..msgLen)` with Ed25519 `(seed32, pub32)` into `outSig64`.
+pub fn ed25519SignImpl(
+    *u8 seed32, *u8 pub32, *u8 msg, int msgLen, *u8 outSig64,
+    fn(*u8, int, *u8) => bool sha512Fn
+) => bool {
+    if seed32 == null || pub32 == null || outSig64 == null || msgLen < 0 || (msgLen > 0 && msg == null) {
+        return false;
+    }
+    *u8 d = allocZeroed<u8>(64);
+    *u8 r = allocZeroed<u8>(64);
+    *u8 hram = allocZeroed<u8>(64);
+    *u8 buf = allocZeroed<u8>(64 + msgLen);
+    *int p = allocZeroed<int>(64);
+    *int x = allocZeroed<int>(64);
+    if d == null || r == null || hram == null || buf == null || p == null || x == null {
+        if d != null { free(d); } if r != null { free(r); } if hram != null { free(hram); }
+        if buf != null { free(buf); } if p != null { free(p as *u8); } if x != null { free(x as *u8); }
+        return false;
+    }
+    if !sha512Fn(seed32, 32, d) {
+        zx_core::ctZeroRaw(d, 64);
+        free(d); free(r); free(hram); free(buf); free(p as *u8); free(x as *u8);
+        return false;
+    }
+    d[0] = ((d[0] as int) & 248) as u8;
+    d[31] = ((d[31] as int) & 127) as u8;
+    d[31] = ((d[31] as int) | 64) as u8;
+
+    copy_bytes(buf, &d[32], 32);
+    if msgLen > 0 { copy_bytes(&buf[32], msg, msgLen); }
+    sha512Fn(buf, 32 + msgLen, r);
+    edReduce(r);
+    edScalarBase(p, r);
+    edPackPt(outSig64, p);
+
+    copy_bytes(buf, outSig64, 32);
+    copy_bytes(&buf[32], pub32, 32);
+    if msgLen > 0 { copy_bytes(&buf[64], msg, msgLen); }
+    sha512Fn(buf, 64 + msgLen, hram);
+    edReduce(hram);
+
+    int i = 0;
+    while i < 32 { x[i] = r[i] as int; i += 1; }
+    i = 0;
+    while i < 32 {
+        int j = 0;
+        while j < 32 {
+            x[i + j] += (hram[i] as int) * (d[j] as int);
+            j += 1;
+        }
+        i += 1;
+    }
+    edModL(&outSig64[32], x);
+
+    zx_core::ctZeroRaw(d, 64); zx_core::ctZeroRaw(r, 64); zx_core::ctZeroRaw(hram, 64);
+    zx_core::ctZeroRaw(buf, 64 + msgLen); zx_core::ctZeroRaw(x as *u8, 64 * 8);
+    free(d); free(r); free(hram); free(buf); free(p as *u8); free(x as *u8);
+    return true;
+}
+
+/// Strictly verifies an Ed25519 signature (`S < L`, canonical `A`, canonical `R`).
+pub fn ed25519VerifyImpl(
+    *u8 pub32, *u8 msg, int msgLen, *u8 sig64,
+    fn(*u8, int, *u8) => bool sha512Fn
+) => bool {
+    if pub32 == null || sig64 == null || msgLen < 0 || (msgLen > 0 && msg == null) {
+        return false;
+    }
+    if !edScalarLessThanL(&sig64[32]) {
+        return false;
+    }
+    *int q = allocZeroed<int>(64);
+    *int p = allocZeroed<int>(64);
+    *u8 h = allocZeroed<u8>(64);
+    *u8 t = allocZeroed<u8>(32);
+    *u8 buf = allocZeroed<u8>(64 + msgLen);
+    if q == null || p == null || h == null || t == null || buf == null {
+        if q != null { free(q as *u8); } if p != null { free(p as *u8); }
+        if h != null { free(h); } if t != null { free(t); } if buf != null { free(buf); }
+        return false;
+    }
+    if !edUnpackNeg(q, pub32) {
+        free(q as *u8); free(p as *u8); free(h); free(t); free(buf);
+        return false;
+    }
+    copy_bytes(buf, sig64, 32);
+    copy_bytes(&buf[32], pub32, 32);
+    if msgLen > 0 { copy_bytes(&buf[64], msg, msgLen); }
+    bool ok = false;
+    if sha512Fn(buf, 64 + msgLen, h) {
+        edReduce(h);
+        edScalarMult(p, q, h);
+        edScalarBase(q, &sig64[32]);
+        edAdd(p, q);
+        edPackPt(t, p);
+        ok = zx_core::ctEqualRaw(t, sig64, 32);
+    }
+    free(q as *u8); free(p as *u8); free(h); free(t); free(buf);
+    return ok;
+}

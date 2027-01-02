@@ -1,0 +1,257 @@
+//! Cross-platform root CA `TrustStore` and X.509 chain verification.
+//! - Windows x64: `crypt32.dll` (`CertOpenSystemStoreW("ROOT")`)
+//! - Linux x64 / ARM64: `SSL_CERT_FILE` -> `/etc/ssl/certs/ca-certificates.crt` etc.
+//! - macOS ARM64: `SSL_CERT_FILE` -> `/etc/ssl/cert.pem`
+
+import "std/core/mem";
+import "std/core/result";
+import "std/io/fs";
+import "std/sys/ffi";
+import "std/sys/os";
+import "std/time/time";
+import "zx-core" as zx_core;
+import "./pem";
+import "./x509";
+
+/// Collection of trusted root CA certificates with RAII ownership.
+pub class TrustStore {
+    private **X509Cert roots;
+    private int countVal;
+    private int capVal;
+
+    pub TrustStore() {
+        this.roots = null;
+        this.countVal = 0;
+        this.capVal = 0;
+    }
+
+    ~TrustStore() {
+        this.clear();
+        if this.roots != null {
+            free(this.roots as *u8);
+            this.roots = null;
+        }
+        this.capVal = 0;
+    }
+
+    pub fn clear() => void {
+        int i = 0;
+        while i < this.countVal {
+            if this.roots[i] != null {
+                delete this.roots[i];
+                this.roots[i] = null;
+            }
+            i += 1;
+        }
+        this.countVal = 0;
+    }
+
+    pub fn count() => int => this.countVal;
+
+    pub fn rootAt(int idx) => *X509Cert {
+        if idx < 0 || idx >= this.countVal { return null; }
+        return this.roots[idx];
+    }
+
+    /// Adds a single DER-encoded CA certificate to the trust store.
+    pub fn addDerCert(*u8 der, int derLen) => Result<int, X509Error> {
+        *X509Cert c = new X509Cert();
+        if c == null { return Result::Err(X509Error::OutOfMemory); }
+        match x509ParseDer(der, derLen, c) {
+            Ok(_) => {},
+            Err(e) => { delete c; return Result::Err(e); },
+        }
+        if this.countVal >= this.capVal {
+            int ncap = if this.capVal <= 0 { 32 } else { this.capVal * 2 };
+            **X509Cert np = if this.roots == null {
+                alloc(ncap * 8) as **X509Cert
+            } else {
+                realloc_bytes(this.roots as *u8, ncap * 8) as **X509Cert
+            };
+            if np == null { delete c; return Result::Err(X509Error::OutOfMemory); }
+            this.roots = np;
+            this.capVal = ncap;
+        }
+        this.roots[this.countVal] = c;
+        this.countVal += 1;
+        return Result::Ok(this.countVal);
+    }
+
+    /// Loads all `CERTIFICATE` blocks from a PEM string into the store.
+    /// Skips individual unparseable legacy certificates while counting loaded roots.
+    pub fn addPemStr(str pem) => Result<int, X509Error> {
+        ByteBuf der = ByteBuf();
+        int pos = 0;
+        int added = 0;
+        while pos < pem.len {
+            int nextPos = pos;
+            if !pemDecodeNext(pem, pos, "CERTIFICATE", &der, &nextPos) {
+                break;
+            }
+            if nextPos <= pos { break; }
+            pos = nextPos;
+            match this.addDerCert(der.data, der.len) {
+                Ok(_) => { added += 1; },
+                Err(_) => {},
+            }
+        }
+        if added == 0 {
+            return Result::Err(X509Error::InvalidPem);
+        }
+        return Result::Ok(added);
+    }
+
+    /// Loads CA certificates from a PEM file path.
+    pub fn addPemFile(str path) => Result<int, X509Error> {
+        str data = read_file(path);
+        if data.len == 0 {
+            return Result::Err(X509Error::InvalidPem);
+        }
+        Result<int, X509Error> res = this.addPemStr(data);
+        str_free(data);
+        return res;
+    }
+
+    /// Loads the host operating system's default trusted root CA store.
+    pub fn loadSystemRoots() => Result<int, X509Error> {
+        str envFile = env_get("SSL_CERT_FILE");
+        if envFile.len > 0 && file_exists(envFile) {
+            match this.addPemFile(envFile) {
+                Ok(n) => { if n > 0 { return Result::Ok(n); } },
+                Err(_) => {},
+            }
+        }
+        int os = os_id();
+        if os == OS_WINDOWS {
+            return loadWin32RootStore(this);
+        }
+        if os == OS_MACOS {
+            if file_exists("/etc/ssl/cert.pem") {
+                return this.addPemFile("/etc/ssl/cert.pem");
+            }
+            return Result::Err(X509Error::UntrustedRoot);
+        }
+        if os == OS_LINUX {
+            if file_exists("/etc/ssl/certs/ca-certificates.crt") {
+                return this.addPemFile("/etc/ssl/certs/ca-certificates.crt");
+            }
+            if file_exists("/etc/pki/tls/certs/ca-bundle.crt") {
+                return this.addPemFile("/etc/pki/tls/certs/ca-bundle.crt");
+            }
+            if file_exists("/etc/ssl/ca-bundle.pem") {
+                return this.addPemFile("/etc/ssl/ca-bundle.pem");
+            }
+            if file_exists("/etc/ssl/cert.pem") {
+                return this.addPemFile("/etc/ssl/cert.pem");
+            }
+        }
+        return Result::Err(X509Error::UntrustedRoot);
+    }
+
+    /// Verifies a leaf certificate + optional intermediates against trusted roots,
+    /// validity time `nowUnixSec`, and expected `hostname` (if non-empty).
+    pub fn verifyServerChain(**X509Cert chain, int chainLen, str hostname, int nowUnixSec) => Result<int, X509Error> {
+        if chain == null || chainLen <= 0 || chain[0] == null || !chain[0].valid {
+            return Result::Err(X509Error::InvalidDer);
+        }
+        if chainLen > 10 {
+            return Result::Err(X509Error::ChainTooDeep);
+        }
+        *X509Cert leaf = chain[0];
+        if hostname.len > 0 && !x509VerifyHostname(leaf, hostname) {
+            return Result::Err(X509Error::HostnameMismatch);
+        }
+        int i = 0;
+        while i < chainLen {
+            if chain[i] == null || !chain[i].valid { return Result::Err(X509Error::InvalidDer); }
+            match x509CheckValidity(chain[i], nowUnixSec) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+            i += 1;
+        }
+        // Check intermediate links.
+        i = 0;
+        while i + 1 < chainLen {
+            *X509Cert issuer = chain[i + 1];
+            if !issuer.isCa { return Result::Err(X509Error::NotCa); }
+            if issuer.hasPathLen && i > issuer.pathLen { return Result::Err(X509Error::PathLenExceeded); }
+            if !x509VerifyIssuedBy(chain[i], issuer) { return Result::Err(X509Error::SignatureInvalid); }
+            i += 1;
+        }
+        // Match the top of the chain against a trusted root.
+        *X509Cert top = chain[chainLen - 1];
+        int r = 0;
+        while r < this.countVal {
+            *X509Cert root = this.roots[r];
+            if root != null && root.valid && x509VerifyIssuedBy(top, root) {
+                if !root.isCa && top != root {
+                    r += 1;
+                    continue;
+                }
+                match x509CheckValidity(root, nowUnixSec) {
+                    Ok(_) => { return Result::Ok(r); },
+                    Err(_) => {},
+                }
+            }
+            r += 1;
+        }
+        // Also support directly pinning a self-signed root/leaf cert in the trust store.
+        r = 0;
+        while r < this.countVal {
+            *X509Cert root = this.roots[r];
+            if root != null && root.valid && root.der.len == leaf.der.len
+                && zx_core::ctEqualRaw(root.der.data, leaf.der.data, leaf.der.len) {
+                return Result::Ok(r);
+            }
+            r += 1;
+        }
+        return Result::Err(X509Error::UntrustedRoot);
+    }
+}
+
+fn loadWin32RootStore(*TrustStore store) => Result<int, X509Error> {
+    *u8 crypt = dl_open("crypt32.dll");
+    if crypt == null { return Result::Err(X509Error::UntrustedRoot); }
+    *u8 fnOpen = dl_sym(crypt, "CertOpenSystemStoreW");
+    *u8 fnEnum = dl_sym(crypt, "CertEnumCertificatesInStore");
+    *u8 fnClose = dl_sym(crypt, "CertCloseStore");
+    if fnOpen == null || fnEnum == null || fnClose == null {
+        dl_close(crypt);
+        return Result::Err(X509Error::UntrustedRoot);
+    }
+    // UTF-16LE "ROOT\0"
+    *u8 rootName = allocZeroed<u8>(10);
+    if rootName == null { dl_close(crypt); return Result::Err(X509Error::OutOfMemory); }
+    rootName[0] = 82; rootName[2] = 79; rootName[4] = 79; rootName[6] = 84;
+    int hStore = ffiCall2(fnOpen, 0, rootName as int);
+    free(rootName);
+    if hStore == 0 {
+        dl_close(crypt);
+        return Result::Err(X509Error::UntrustedRoot);
+    }
+    int added = 0;
+    int prev = 0;
+    loop {
+        int ctx = ffiCall2(fnEnum, hStore, prev);
+        if ctx == 0 { break; }
+        prev = ctx;
+        // Win64 CERT_CONTEXT layout:
+        // offset 0: DWORD dwCertEncodingType (4B + 4B pad)
+        // offset 8: BYTE* pbCertEncoded (8B)
+        // offset 16: DWORD cbCertEncoded (4B)
+        *u8 pCtx = ctx as *u8;
+        int encType = zx_core::readU32Le(&pCtx[0]);
+        int pbPtr = *((&pCtx[8]) as *int);
+        int cbLen = zx_core::readU32Le(&pCtx[16]);
+        if (encType & 1) != 0 && pbPtr != 0 && cbLen > 32 && cbLen < 65536 {
+            match store.addDerCert(pbPtr as *u8, cbLen) {
+                Ok(_) => { added += 1; },
+                Err(_) => {},
+            }
+        }
+    }
+    ffiCall2(fnClose, hStore, 0);
+    dl_close(crypt);
+    return if added > 0 { Result::Ok(added) } else { Result::Err(X509Error::UntrustedRoot) };
+}

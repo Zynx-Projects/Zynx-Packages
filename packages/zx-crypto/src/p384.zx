@@ -1,0 +1,72 @@
+//! NIST P-384 (`secp384r1`, FIPS 186-5) ECDHE and deterministic RFC 6979 ECDSA-SHA384.
+
+import "std/core/mem";
+import "./ec_field";
+
+val int P384_LIMBS = 16;
+val int P384_P_N0INV = 0x000001;
+val int P384_N_N0INV = 0x8fdc45;
+
+fn p384LoadP(*int o) => void { o[0] = 0xffffff; o[1] = 0x0000ff; o[2] = 0x000000; o[3] = 0x000000; o[4] = 0xffffff; o[5] = 0xfffeff; o[6] = 0xffffff; o[7] = 0xffffff; o[8] = 0xffffff; o[9] = 0xffffff; o[10] = 0xffffff; o[11] = 0xffffff; o[12] = 0xffffff; o[13] = 0xffffff; o[14] = 0xffffff; o[15] = 0xffffff; }
+fn p384LoadPR2(*int o) => void { o[0] = 0x000001; o[1] = 0xfffe00; o[2] = 0x00ffff; o[3] = 0x000000; o[4] = 0x000002; o[5] = 0x000000; o[6] = 0xfe0000; o[7] = 0xffffff; o[8] = 0x000000; o[9] = 0x000200; o[10] = 0x010000; o[11] = 0x000000; o[12] = 0x000000; o[13] = 0x000000; o[14] = 0x000000; o[15] = 0x000000; }
+fn p384LoadN(*int o) => void { o[0] = 0xc52973; o[1] = 0x196acc; o[2] = 0x7aecec; o[3] = 0x48b0a7; o[4] = 0x1a0db2; o[5] = 0x2ddf58; o[6] = 0x81f437; o[7] = 0xc7634d; o[8] = 0xffffff; o[9] = 0xffffff; o[10] = 0xffffff; o[11] = 0xffffff; o[12] = 0xffffff; o[13] = 0xffffff; o[14] = 0xffffff; o[15] = 0xffffff; }
+fn p384LoadNR2(*int o) => void { o[0] = 0xb409a9; o[1] = 0x9b2419; o[2] = 0x192d31; o[3] = 0xdf1aa4; o[4] = 0x3d81e5; o[5] = 0x2947ff; o[6] = 0x3afcb8; o[7] = 0xbc3e48; o[8] = 0xab1cc5; o[9] = 0x49174a; o[10] = 0x95d40d; o[11] = 0x282668; o[12] = 0xb05b7a; o[13] = 0xbf213f; o[14] = 0x012b39; o[15] = 0x0c84ee; }
+fn p384LoadB(*int o) => void { o[0] = 0xec2aef; o[1] = 0xc8edd3; o[2] = 0x9d2a85; o[3] = 0x8a2ed1; o[4] = 0x56398d; o[5] = 0x875ac6; o[6] = 0x8f5013; o[7] = 0x031408; o[8] = 0x814112; o[9] = 0x9c6efe; o[10] = 0x19181d; o[11] = 0xe3f82d; o[12] = 0x8e056b; o[13] = 0xe7e498; o[14] = 0xa7e23e; o[15] = 0xb3312f; }
+fn p384LoadGx(*int o) => void { o[0] = 0x760ab7; o[1] = 0x5e3872; o[2] = 0x6c3a54; o[3] = 0xbf5529; o[4] = 0x02f25d; o[5] = 0x2a3855; o[6] = 0xe08254; o[7] = 0x59f741; o[8] = 0xa79b98; o[9] = 0x3b628b; o[10] = 0x746e1d; o[11] = 0xf320ad; o[12] = 0xb1c71e; o[13] = 0x05378e; o[14] = 0x22be8b; o[15] = 0xaa87ca; }
+fn p384LoadGy(*int o) => void { o[0] = 0xea0e5f; o[1] = 0x1d7c90; o[2] = 0x9d7a43; o[3] = 0x1d7e81; o[4] = 0x60b1ce; o[5] = 0xb8c00a; o[6] = 0x13b5f0; o[7] = 0xe9da31; o[8] = 0x9a147c; o[9] = 0x1dbd28; o[10] = 0x29f8f4; o[11] = 0x9292dc; o[12] = 0x9e98bf; o[13] = 0x2c6f5d; o[14] = 0x4a9626; o[15] = 0x3617de; }
+
+fn p384Ctx(*int buf, *EcFieldParams fp, *EcFieldParams np, *int bMont, *int gx, *int gy) => void {
+    *int p = &buf[0]; *int pr2 = &buf[16]; *int n = &buf[32]; *int nr2 = &buf[48]; *int b = &buf[64];
+    p384LoadP(p); p384LoadPR2(pr2); p384LoadN(n); p384LoadNR2(nr2); p384LoadB(b); p384LoadGx(gx); p384LoadGy(gy);
+    *fp = EcFieldParams { n: P384_LIMBS, byteLen: 48, n0inv: P384_P_N0INV, mod: p, r2: pr2 };
+    *np = EcFieldParams { n: P384_LIMBS, byteLen: 48, n0inv: P384_N_N0INV, mod: n, r2: nr2 };
+    ecfToMont(bMont, b, *fp);
+}
+
+pub fn p384PublicFromPrivImpl(*u8 priv48, *u8 outPub97) => bool {
+    *int buf = allocZeroed<int>(16 * 8);
+    if buf == null { return false; }
+    *int bMont = &buf[80]; *int gx = &buf[96]; *int gy = &buf[112];
+    EcFieldParams fp = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    EcFieldParams np = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    p384Ctx(buf, &fp, &np, bMont, gx, gy);
+    bool ok = ecPublicFromPrivImpl(priv48, outPub97, fp, np, gx, gy);
+    free(buf as *u8);
+    return ok;
+}
+
+pub fn p384EcdhImpl(*u8 priv48, *u8 peerPub97, *u8 outShared48) => bool {
+    *int buf = allocZeroed<int>(16 * 8);
+    if buf == null { return false; }
+    *int bMont = &buf[80]; *int gx = &buf[96]; *int gy = &buf[112];
+    EcFieldParams fp = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    EcFieldParams np = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    p384Ctx(buf, &fp, &np, bMont, gx, gy);
+    bool ok = ecEcdhImpl(priv48, peerPub97, outShared48, fp, np, bMont);
+    free(buf as *u8);
+    return ok;
+}
+
+pub fn p384VerifyImpl(*u8 pub97, *u8 hash48, *u8 sig96) => bool {
+    *int buf = allocZeroed<int>(16 * 8);
+    if buf == null { return false; }
+    *int bMont = &buf[80]; *int gx = &buf[96]; *int gy = &buf[112];
+    EcFieldParams fp = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    EcFieldParams np = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    p384Ctx(buf, &fp, &np, bMont, gx, gy);
+    bool ok = ecVerifyImpl(pub97, hash48, 48, sig96, fp, np, bMont, gx, gy);
+    free(buf as *u8);
+    return ok;
+}
+
+pub fn p384SignImpl(*u8 priv48, *u8 hash48, *u8 outSig96, fn(*u8, int, *u8, int, *u8) => bool hmac384Fn) => bool {
+    *int buf = allocZeroed<int>(16 * 8);
+    if buf == null { return false; }
+    *int bMont = &buf[80]; *int gx = &buf[96]; *int gy = &buf[112];
+    EcFieldParams fp = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    EcFieldParams np = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    p384Ctx(buf, &fp, &np, bMont, gx, gy);
+    bool ok = ecSignDeterministicImpl(priv48, hash48, outSig96, fp, np, gx, gy, hmac384Fn);
+    free(buf as *u8);
+    return ok;
+}

@@ -1,0 +1,65 @@
+//! Official Zynx ASN.1 DER, PEM, RSA, and X.509 v3 Certificate Library (`zx-x509` 0.1.0).
+//!
+//! Security notice: pure-Zynx implementation; not independently audited.
+//!
+//! Quickstart:
+//! ```zynx
+//! import "zx-core" as zx_core;
+//! import "zx-x509" as zx_x509;
+//!
+//! TrustStore roots = TrustStore();
+//! roots.loadSystemRoots();
+//! ```
+
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+import "zx-bigint" as zx_bigint;
+import "zx-crypto" as zx_crypto;
+import "./asn1";
+import "./pem";
+import "./rsa";
+import "./hostname";
+import "./x509";
+import "./trust";
+
+/// Returns a static human-readable message for an `X509Error`.
+pub fn errorMessage(X509Error e) => str => x509ErrorMessage(e);
+
+/// Parses a DER-encoded X.509 certificate into `out`.
+pub fn parseDer(*u8 der, int derLen, *X509Cert out) => Result<int, X509Error> {
+    return x509ParseDer(der, derLen, out);
+}
+
+/// Verifies `hostname` against a parsed certificate's SAN entries (RFC 6125).
+pub fn verifyHostname(*X509Cert cert, str hostname) => bool => x509VerifyHostname(cert, hostname);
+
+/// Verifies a raw signature over `msg` using `signer`'s public key and `sigAlg`.
+pub fn verifySig(*X509Cert signer, int sigAlg, *u8 msg, int msgLen, *u8 sig, int sigLen) => bool {
+    return x509VerifySignatureWithAlg(signer, sigAlg, msg, msgLen, sig, sigLen);
+}
+
+/// Decodes the first PEM block matching `label` into `outDer`.
+pub fn decodePemFirst(str pem, str label, *ByteBuf outDer) => bool {
+    return pemDecodeFirst(pem, label, outDer);
+}
+
+/// Verifies an `RSASSA-PSS` signature (used by TLS 1.3 `CertificateVerify`).
+pub fn verifyRsaPss(*u8 nBytes, int nLen, *u8 eBytes, int eLen, int hashAlg, *u8 digest, int digestLen, *u8 sig, int sigLen, int expectedSaltLen) => bool {
+    return rsaVerifyPss(nBytes, nLen, eBytes, eLen, hashAlg, digest, digestLen, sig, sigLen, expectedSaltLen);
+}
+
+/// Signs a digest with `RSASSA-PSS` (used by TLS 1.3 server `CertificateVerify`).
+pub fn signRsaPss(*u8 nBytes, int nLen, *u8 dBytes, int dLen, int hashAlg, *u8 digest, int digestLen, *u8 outSig, int outCap) => Result<int, str> {
+    return rsaSignPss(nBytes, nLen, dBytes, dLen, hashAlg, digest, digestLen, outSig, outCap);
+}
+
+/// Converts a DER ECDSA signature to raw `r || s` bytes.
+pub fn derSigToRaw(*u8 der, int derLen, *u8 outRaw, int coordLen) => bool {
+    return ecdsaDerSigToRaw(der, derLen, outRaw, coordLen);
+}
+
+/// Converts raw `r || s` ECDSA signature bytes to DER `SEQUENCE { r, s }`.
+pub fn rawSigToDer(*u8 rawSig, int coordLen, *ByteBuf out) => bool {
+    return ecdsaRawSigToDer(rawSig, coordLen, out);
+}

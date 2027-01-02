@@ -1,0 +1,88 @@
+//! Strict PEM decoder supporting multi-block bundles (e.g. OS CA root bundles).
+
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+import "zx-crypto" as zx_crypto;
+
+fn pemFindLine(str s, int start, str needle) => int {
+    int limit = s.len - needle.len;
+    int i = start;
+    while i <= limit {
+        bool atLineStart = i == 0 || s[i - 1] == 10 || s[i - 1] == 13;
+        if atLineStart {
+            bool ok = true;
+            int j = 0;
+            while j < needle.len {
+                if s[i + j] != needle[j] { ok = false; break; }
+                j += 1;
+            }
+            if ok {
+                int after = i + needle.len;
+                if after == s.len || s[after] == 10 || s[after] == 13 {
+                    return i;
+                }
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Decodes the next PEM block matching `label` (e.g. `"CERTIFICATE"`, `"PRIVATE KEY"`)
+/// starting at `startPos`. Writes decoded DER bytes to `outDer` and advances `*nextPosOut`.
+pub fn pemDecodeNext(str pem, int startPos, str label, *ByteBuf outDer, *int nextPosOut) => bool {
+    if outDer == null || label.len == 0 || startPos < 0 || startPos >= pem.len {
+        return false;
+    }
+    ByteBuf beginMark = ByteBuf();
+    ByteBuf endMark = ByteBuf();
+    beginMark.pushStr("-----BEGIN ");
+    beginMark.pushStr(label);
+    beginMark.pushStr("-----");
+    endMark.pushStr("-----END ");
+    endMark.pushStr(label);
+    endMark.pushStr("-----");
+    str beginStr = str_from_parts(beginMark.data, beginMark.len);
+    str endStr = str_from_parts(endMark.data, endMark.len);
+
+    int bPos = pemFindLine(pem, startPos, beginStr);
+    if bPos < 0 { return false; }
+    int bodyStart = bPos + beginStr.len;
+    while bodyStart < pem.len && (pem[bodyStart] == 13 || pem[bodyStart] == 10 || pem[bodyStart] == 32 || pem[bodyStart] == 9) {
+        bodyStart += 1;
+    }
+    int ePos = pemFindLine(pem, bodyStart, endStr);
+    if ePos < 0 { return false; }
+
+    ByteBuf cleanB64 = ByteBuf();
+    int i = bodyStart;
+    while i < ePos {
+        u8 ch = pem[i];
+        if ch != 13 && ch != 10 && ch != 32 && ch != 9 {
+            match cleanB64.pushByte(ch) { Ok(_) => {}, Err(_) => { return false; }, }
+        }
+        i += 1;
+    }
+    if cleanB64.len == 0 { return false; }
+    outDer.clear();
+    int maxDec = ((cleanB64.len + 3) / 4) * 3 + 4;
+    match outDer.reserve(maxDec) { Ok(_) => {}, Err(_) => { return false; }, }
+    int decLen = match zx_crypto::base64Decode(str_from_parts(cleanB64.data, cleanB64.len), sliceFromParts<u8>(outDer.data, maxDec)) {
+        Ok(n) => n,
+        Err(_) => { return false; },
+    };
+    outDer.len = decLen;
+    if nextPosOut != null {
+        int np = ePos + endStr.len;
+        while np < pem.len && (pem[np] == 13 || pem[np] == 10) { np += 1; }
+        *nextPosOut = np;
+    }
+    return true;
+}
+
+/// Decodes the first PEM block matching `label`.
+pub fn pemDecodeFirst(str pem, str label, *ByteBuf outDer) => bool {
+    int np = 0;
+    return pemDecodeNext(pem, 0, label, outDer, &np);
+}

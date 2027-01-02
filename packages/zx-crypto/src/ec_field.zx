@@ -1,0 +1,716 @@
+//! Shared radix-2^24 CIOS Montgomery prime-field and Jacobian (`a = -3`) elliptic curve engine
+//! supporting both NIST P-256 (`N = 11`) and NIST P-384 (`N = 16`) without signed 64-bit overflow.
+
+import "std/core/mem";
+import "zx-core" as zx_core;
+
+pub val int ECF_MAX_LIMBS = 16;
+
+/// Montgomery prime field parameters in radix 2^24.
+pub struct EcFieldParams {
+    int n;        // limb count (11 for P-256, 16 for P-384)
+    int byteLen;  // 32 for P-256, 48 for P-384
+    int n0inv;    // -mod^-1 mod 2^24
+    *int mod;     // modulus (length n)
+    *int r2;      // R^2 mod mod (length n)
+}
+
+pub fn ecfZero(*int o, int n) => void {
+    int i = 0;
+    while i < n { o[i] = 0; i += 1; }
+}
+
+pub fn ecfCopy(*int o, *int a, int n) => void {
+    int i = 0;
+    while i < n { o[i] = a[i]; i += 1; }
+}
+
+pub fn ecfIsZero(*int a, int n) => bool {
+    int d = 0;
+    int i = 0;
+    while i < n { d = d | a[i]; i += 1; }
+    return d == 0;
+}
+
+pub fn ecfEq(*int a, *int b, int n) => bool {
+    int d = 0;
+    int i = 0;
+    while i < n { d = d | (a[i] ^ b[i]); i += 1; }
+    return d == 0;
+}
+
+/// Returns `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+pub fn ecfCmp(*int a, *int b, int n) => int {
+    int i = n - 1;
+    while i >= 0 {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+        i -= 1;
+    }
+    return 0;
+}
+
+pub fn ecfCSwap(*int a, *int b, int n, int cond) => void {
+    int mask = 0 - (cond & 1);
+    int i = 0;
+    while i < n {
+        int t = mask & (a[i] ^ b[i]);
+        a[i] = a[i] ^ t;
+        b[i] = b[i] ^ t;
+        i += 1;
+    }
+}
+
+pub fn ecfFromBeBytes(*int o, int n, *u8 src, int byteLen) => void {
+    ecfZero(o, n);
+    int bitPos = 0;
+    int i = byteLen - 1;
+    while i >= 0 {
+        int b = src[i] as int;
+        int limb = bitPos / 24;
+        int shift = bitPos % 24;
+        if limb < n {
+            o[limb] = (o[limb] | (b << shift)) & 0xFFFFFF;
+        }
+        if shift > 16 && limb + 1 < n {
+            o[limb + 1] = (o[limb + 1] | (b >> (24 - shift))) & 0xFFFFFF;
+        }
+        bitPos += 8;
+        i -= 1;
+    }
+}
+
+pub fn ecfToBeBytes(*u8 dst, int byteLen, *int a, int n) => void {
+    int i = 0;
+    while i < byteLen {
+        int bitPos = (byteLen - 1 - i) * 8;
+        int limb = bitPos / 24;
+        int shift = bitPos % 24;
+        int valOut = if limb < n { a[limb] >> shift } else { 0 };
+        if shift > 16 && limb + 1 < n {
+            valOut = valOut | (a[limb + 1] << (24 - shift));
+        }
+        dst[i] = (valOut & 0xFF) as u8;
+        i += 1;
+    }
+}
+
+fn ecfAddRaw(*int o, *int a, *int b, int n) => int {
+    int carry = 0;
+    int i = 0;
+    while i < n {
+        int s = a[i] + b[i] + carry;
+        o[i] = s & 0xFFFFFF;
+        carry = s >> 24;
+        i += 1;
+    }
+    return carry;
+}
+
+fn ecfSubRaw(*int o, *int a, *int b, int n) => int {
+    int borrow = 0;
+    int i = 0;
+    while i < n {
+        int d = a[i] - b[i] - borrow;
+        o[i] = d & 0xFFFFFF;
+        borrow = (d >> 24) & 1;
+        i += 1;
+    }
+    return borrow;
+}
+
+fn ecfCondSubMod(*int o, *int mod, int n, int carry) => void {
+    *int tmp = allocZeroed<int>(ECF_MAX_LIMBS);
+    if tmp == null { return; }
+    int borrow = ecfSubRaw(tmp, o, mod, n);
+    // Keep tmp if carry == 1 || borrow == 0.
+    int take = if carry != 0 || borrow == 0 { 1 } else { 0 };
+    ecfCSwap(o, tmp, n, take);
+    free(tmp as *u8);
+}
+
+pub fn ecfAddMod(*int o, *int a, *int b, *int mod, int n) => void {
+    int c = ecfAddRaw(o, a, b, n);
+    ecfCondSubMod(o, mod, n, c);
+}
+
+pub fn ecfSubMod(*int o, *int a, *int b, *int mod, int n) => void {
+    int borrow = ecfSubRaw(o, a, b, n);
+    if borrow != 0 {
+        ecfAddRaw(o, o, mod, n);
+    }
+}
+
+/// CIOS Montgomery multiplication in radix 2^24: `o = a * b * R^-1 mod mod`.
+pub fn ecfMontMul(*int o, *int a, *int b, EcFieldParams fp) => void {
+    int n = fp.n;
+    *int t = allocZeroed<int>(ECF_MAX_LIMBS + 2);
+    if t == null { return; }
+    int i = 0;
+    while i < n {
+        int ai = a[i];
+        int c = 0;
+        int j = 0;
+        while j < n {
+            int s = t[j] + ai * b[j] + c;
+            t[j] = s & 0xFFFFFF;
+            c = s >> 24;
+            j += 1;
+        }
+        int sTop = t[n] + c;
+        t[n] = sTop & 0xFFFFFF;
+        t[n + 1] = sTop >> 24;
+
+        int m = (t[0] * fp.n0inv) & 0xFFFFFF;
+        int s0 = t[0] + m * fp.mod[0];
+        c = s0 >> 24;
+        j = 1;
+        while j < n {
+            int sj = t[j] + m * fp.mod[j] + c;
+            t[j - 1] = sj & 0xFFFFFF;
+            c = sj >> 24;
+            j += 1;
+        }
+        int sn = t[n] + c;
+        t[n - 1] = sn & 0xFFFFFF;
+        t[n] = t[n + 1] + (sn >> 24);
+        t[n + 1] = 0;
+        i += 1;
+    }
+    int k = 0;
+    while k < n { o[k] = t[k]; k += 1; }
+    int carry = t[n];
+    free(t as *u8);
+    ecfCondSubMod(o, fp.mod, n, carry);
+}
+
+pub fn ecfMontSq(*int o, *int a, EcFieldParams fp) => void {
+    ecfMontMul(o, a, a, fp);
+}
+
+pub fn ecfToMont(*int o, *int a, EcFieldParams fp) => void {
+    ecfMontMul(o, a, fp.r2, fp);
+}
+
+pub fn ecfFromMont(*int o, *int a, EcFieldParams fp) => void {
+    *int one = allocZeroed<int>(ECF_MAX_LIMBS);
+    if one == null { return; }
+    one[0] = 1;
+    ecfMontMul(o, a, one, fp);
+    free(one as *u8);
+}
+
+/// Computes `o = a^(mod - 2) mod mod` in Montgomery form (Fermat inverse, prime `mod`).
+pub fn ecfMontInv(*int o, *int aMont, EcFieldParams fp) => void {
+    int n = fp.n;
+    *int exp = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int two = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int res = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int one = allocZeroed<int>(ECF_MAX_LIMBS);
+    if exp == null || two == null || res == null || one == null {
+        if exp != null { free(exp as *u8); } if two != null { free(two as *u8); }
+        if res != null { free(res as *u8); } if one != null { free(one as *u8); }
+        return;
+    }
+    two[0] = 2;
+    ecfSubRaw(exp, fp.mod, two, n);
+    one[0] = 1;
+    ecfToMont(res, one, fp);
+    int totalBits = n * 24;
+    int i = totalBits - 1;
+    while i >= 0 {
+        ecfMontSq(res, res, fp);
+        int bit = (exp[i / 24] >> (i % 24)) & 1;
+        if bit != 0 {
+            ecfMontMul(res, res, aMont, fp);
+        }
+        i -= 1;
+    }
+    ecfCopy(o, res, n);
+    free(exp as *u8); free(two as *u8); free(res as *u8); free(one as *u8);
+}
+
+// =========================================================================
+// Jacobian short Weierstrass curve y^2 = x^3 - 3x + b (coordinates in Mont)
+// Point layout: 3 * ECF_MAX_LIMBS ints (X, Y, Z). Infinity <=> Z == 0.
+// =========================================================================
+
+pub fn ecJacIsInf(*int pt, int n) => bool => ecfIsZero(&pt[ECF_MAX_LIMBS * 2], n);
+
+pub fn ecJacSetInf(*int pt, int n) => void {
+    ecfZero(&pt[0], n);
+    ecfZero(&pt[ECF_MAX_LIMBS], n);
+    ecfZero(&pt[ECF_MAX_LIMBS * 2], n);
+}
+
+pub fn ecJacCopy(*int dst, *int src, int n) => void {
+    ecfCopy(&dst[0], &src[0], n);
+    ecfCopy(&dst[ECF_MAX_LIMBS], &src[ECF_MAX_LIMBS], n);
+    ecfCopy(&dst[ECF_MAX_LIMBS * 2], &src[ECF_MAX_LIMBS * 2], n);
+}
+
+pub fn ecJacDouble(*int r, *int p, EcFieldParams fp) => void {
+    int n = fp.n;
+    if ecJacIsInf(p, n) || ecfIsZero(&p[ECF_MAX_LIMBS], n) {
+        ecJacSetInf(r, n);
+        return;
+    }
+    *int buf = allocZeroed<int>(ECF_MAX_LIMBS * 8);
+    if buf == null { return; }
+    *int x = &p[0]; *int y = &p[ECF_MAX_LIMBS]; *int z = &p[ECF_MAX_LIMBS * 2];
+    *int delta = &buf[0]; *int gamma = &buf[ECF_MAX_LIMBS]; *int beta = &buf[ECF_MAX_LIMBS * 2];
+    *int alpha = &buf[ECF_MAX_LIMBS * 3]; *int t1 = &buf[ECF_MAX_LIMBS * 4]; *int t2 = &buf[ECF_MAX_LIMBS * 5];
+    *int rx = &buf[ECF_MAX_LIMBS * 6]; *int ry = &buf[ECF_MAX_LIMBS * 7];
+
+    // Standard a = -3 Jacobian doubling (dbl-2001-b):
+    ecfMontSq(delta, z, fp);           // delta = Z^2
+    ecfMontSq(gamma, y, fp);           // gamma = Y^2
+    ecfMontMul(beta, x, gamma, fp);    // beta = X * Y^2
+    ecfSubMod(t1, x, delta, fp.mod, n);
+    ecfAddMod(t2, x, delta, fp.mod, n);
+    ecfMontMul(alpha, t1, t2, fp);
+    ecfAddMod(t1, alpha, alpha, fp.mod, n);
+    ecfAddMod(alpha, t1, alpha, fp.mod, n); // alpha = 3*(X - Z^2)*(X + Z^2)
+
+    ecfAddMod(t1, beta, beta, fp.mod, n);
+    ecfAddMod(t1, t1, t1, fp.mod, n);       // 4*beta
+    ecfAddMod(t2, t1, t1, fp.mod, n);       // 8*beta
+    ecfMontSq(rx, alpha, fp);
+    ecfSubMod(rx, rx, t2, fp.mod, n);       // X3 = alpha^2 - 8*beta
+
+    ecfSubMod(t2, t1, rx, fp.mod, n);       // 4*beta - X3
+    ecfMontMul(ry, alpha, t2, fp);
+    ecfMontSq(t1, gamma, fp);               // Y^4
+    ecfAddMod(t1, t1, t1, fp.mod, n);
+    ecfAddMod(t1, t1, t1, fp.mod, n);
+    ecfAddMod(t1, t1, t1, fp.mod, n);       // 8*Y^4
+    ecfSubMod(ry, ry, t1, fp.mod, n);       // Y3 = alpha*(4*beta - X3) - 8*Y^4
+
+    ecfAddMod(t1, y, z, fp.mod, n);
+    ecfMontSq(t1, t1, fp);
+    ecfSubMod(t1, t1, gamma, fp.mod, n);
+    ecfSubMod(&r[ECF_MAX_LIMBS * 2], t1, delta, fp.mod, n); // Z3 = (Y+Z)^2 - Y^2 - Z^2
+
+    ecfCopy(&r[0], rx, n);
+    ecfCopy(&r[ECF_MAX_LIMBS], ry, n);
+    free(buf as *u8);
+}
+
+pub fn ecJacAdd(*int r, *int p, *int q, EcFieldParams fp) => void {
+    int n = fp.n;
+    if ecJacIsInf(p, n) { ecJacCopy(r, q, n); return; }
+    if ecJacIsInf(q, n) { ecJacCopy(r, p, n); return; }
+    *int buf = allocZeroed<int>(ECF_MAX_LIMBS * 11);
+    if buf == null { return; }
+    *int z1z1 = &buf[0]; *int z2z2 = &buf[ECF_MAX_LIMBS];
+    *int u1 = &buf[ECF_MAX_LIMBS * 2]; *int u2 = &buf[ECF_MAX_LIMBS * 3];
+    *int s1 = &buf[ECF_MAX_LIMBS * 4]; *int s2 = &buf[ECF_MAX_LIMBS * 5];
+    *int h = &buf[ECF_MAX_LIMBS * 6]; *int hh = &buf[ECF_MAX_LIMBS * 7];
+    *int hhh = &buf[ECF_MAX_LIMBS * 8]; *int rr = &buf[ECF_MAX_LIMBS * 9];
+    *int tmp = &buf[ECF_MAX_LIMBS * 10];
+
+    ecfMontSq(z1z1, &p[ECF_MAX_LIMBS * 2], fp);
+    ecfMontSq(z2z2, &q[ECF_MAX_LIMBS * 2], fp);
+    ecfMontMul(u1, &p[0], z2z2, fp);
+    ecfMontMul(u2, &q[0], z1z1, fp);
+    ecfMontMul(tmp, &q[ECF_MAX_LIMBS * 2], z2z2, fp);
+    ecfMontMul(s1, &p[ECF_MAX_LIMBS], tmp, fp);
+    ecfMontMul(tmp, &p[ECF_MAX_LIMBS * 2], z1z1, fp);
+    ecfMontMul(s2, &q[ECF_MAX_LIMBS], tmp, fp);
+
+    if ecfEq(u1, u2, n) {
+        free(buf as *u8);
+        if ecfEq(s1, s2, n) {
+            ecJacDouble(r, p, fp);
+        } else {
+            ecJacSetInf(r, n);
+        }
+        return;
+    }
+    ecfSubMod(h, u2, u1, fp.mod, n);
+    ecfSubMod(rr, s2, s1, fp.mod, n);
+    ecfMontSq(hh, h, fp);
+    ecfMontMul(hhh, h, hh, fp);
+    ecfMontMul(u1, u1, hh, fp); // V = U1 * H^2
+
+    ecfMontSq(&r[0], rr, fp);
+    ecfSubMod(&r[0], &r[0], hhh, fp.mod, n);
+    ecfAddMod(tmp, u1, u1, fp.mod, n);
+    ecfSubMod(&r[0], &r[0], tmp, fp.mod, n); // X3 = R^2 - H^3 - 2V
+
+    ecfSubMod(tmp, u1, &r[0], fp.mod, n);
+    ecfMontMul(&r[ECF_MAX_LIMBS], rr, tmp, fp);
+    ecfMontMul(tmp, s1, hhh, fp);
+    ecfSubMod(&r[ECF_MAX_LIMBS], &r[ECF_MAX_LIMBS], tmp, fp.mod, n); // Y3 = R*(V - X3) - S1*H^3
+
+    ecfMontMul(tmp, &p[ECF_MAX_LIMBS * 2], &q[ECF_MAX_LIMBS * 2], fp);
+    ecfMontMul(&r[ECF_MAX_LIMBS * 2], tmp, h, fp); // Z3 = Z1*Z2*H
+    free(buf as *u8);
+}
+
+/// Checks whether affine `(x, y)` (raw limbs, not Mont) lies on `y^2 = x^3 - 3x + b (mod p)`.
+pub fn ecPointOnCurve(*int x, *int y, *int bMont, EcFieldParams fp) => bool {
+    int n = fp.n;
+    if ecfCmp(x, fp.mod, n) >= 0 || ecfCmp(y, fp.mod, n) >= 0 {
+        return false;
+    }
+    *int buf = allocZeroed<int>(ECF_MAX_LIMBS * 6);
+    if buf == null { return false; }
+    *int xm = &buf[0]; *int ym = &buf[ECF_MAX_LIMBS];
+    *int lhs = &buf[ECF_MAX_LIMBS * 2]; *int rhs = &buf[ECF_MAX_LIMBS * 3];
+    *int threeX = &buf[ECF_MAX_LIMBS * 4]; *int tmp = &buf[ECF_MAX_LIMBS * 5];
+    ecfToMont(xm, x, fp);
+    ecfToMont(ym, y, fp);
+    ecfMontSq(lhs, ym, fp);
+    ecfMontSq(rhs, xm, fp);
+    ecfMontMul(rhs, rhs, xm, fp); // x^3
+    ecfAddMod(tmp, xm, xm, fp.mod, n);
+    ecfAddMod(threeX, tmp, xm, fp.mod, n); // 3x
+    ecfSubMod(rhs, rhs, threeX, fp.mod, n);
+    ecfAddMod(rhs, rhs, bMont, fp.mod, n);
+    bool ok = ecfEq(lhs, rhs, n);
+    free(buf as *u8);
+    return ok;
+}
+
+/// Scalar multiplication `outJac = k * baseJac` (Montgomery-style double-and-add).
+pub fn ecScalarMult(*int outJac, *int baseJac, *int kLimbs, EcFieldParams fp) => void {
+    int n = fp.n;
+    *int r0 = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    *int r1 = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    if r0 == null || r1 == null {
+        if r0 != null { free(r0 as *u8); }
+        if r1 != null { free(r1 as *u8); }
+        return;
+    }
+    ecJacSetInf(r0, n);
+    ecJacCopy(r1, baseJac, n);
+    int totalBits = fp.byteLen * 8;
+    int i = totalBits - 1;
+    while i >= 0 {
+        int bit = (kLimbs[i / 24] >> (i % 24)) & 1;
+        if bit == 0 {
+            ecJacAdd(r1, r0, r1, fp);
+            ecJacDouble(r0, r0, fp);
+        } else {
+            ecJacAdd(r0, r0, r1, fp);
+            ecJacDouble(r1, r1, fp);
+        }
+        i -= 1;
+    }
+    ecJacCopy(outJac, r0, n);
+    zx_core::ctZeroRaw(r0 as *u8, ECF_MAX_LIMBS * 3 * 8);
+    zx_core::ctZeroRaw(r1 as *u8, ECF_MAX_LIMBS * 3 * 8);
+    free(r0 as *u8);
+    free(r1 as *u8);
+}
+
+/// Converts Jacobian point to affine `(outX, outY)` in non-Montgomery limbs.
+pub fn ecJacToAffine(*int outX, *int outY, *int pt, EcFieldParams fp) => bool {
+    int n = fp.n;
+    if ecJacIsInf(pt, n) { return false; }
+    *int zi = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int z2 = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int z3 = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int xm = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int ym = allocZeroed<int>(ECF_MAX_LIMBS);
+    if zi == null || z2 == null || z3 == null || xm == null || ym == null {
+        if zi != null { free(zi as *u8); } if z2 != null { free(z2 as *u8); }
+        if z3 != null { free(z3 as *u8); } if xm != null { free(xm as *u8); }
+        if ym != null { free(ym as *u8); }
+        return false;
+    }
+    ecfMontInv(zi, &pt[ECF_MAX_LIMBS * 2], fp);
+    ecfMontSq(z2, zi, fp);
+    ecfMontMul(z3, z2, zi, fp);
+    ecfMontMul(xm, &pt[0], z2, fp);
+    ecfMontMul(ym, &pt[ECF_MAX_LIMBS], z3, fp);
+    ecfFromMont(outX, xm, fp);
+    ecfFromMont(outY, ym, fp);
+    free(zi as *u8); free(z2 as *u8); free(z3 as *u8); free(xm as *u8); free(ym as *u8);
+    return true;
+}
+
+/// Generic SEC1 uncompressed-point ECDHE (`0x04 || x || y`).
+pub fn ecEcdhImpl(
+    *u8 privBe, *u8 peerUncomp, *u8 outSharedBe,
+    EcFieldParams fp, EcFieldParams np, *int bMont
+) => bool {
+    int n = fp.n;
+    int bl = fp.byteLen;
+    if privBe == null || peerUncomp == null || outSharedBe == null || (peerUncomp[0] as int) != 4 {
+        return false;
+    }
+    *int k = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int px = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int py = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int one = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int qJac = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    *int resJac = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    if k == null || px == null || py == null || one == null || qJac == null || resJac == null {
+        if k != null { free(k as *u8); } if px != null { free(px as *u8); }
+        if py != null { free(py as *u8); } if one != null { free(one as *u8); }
+        if qJac != null { free(qJac as *u8); } if resJac != null { free(resJac as *u8); }
+        return false;
+    }
+    ecfFromBeBytes(k, n, privBe, bl);
+    if ecfIsZero(k, n) || ecfCmp(k, np.mod, n) >= 0 {
+        zx_core::ctZeroRaw(k as *u8, ECF_MAX_LIMBS * 8);
+        free(k as *u8); free(px as *u8); free(py as *u8); free(one as *u8);
+        free(qJac as *u8); free(resJac as *u8);
+        return false;
+    }
+    ecfFromBeBytes(px, n, &peerUncomp[1], bl);
+    ecfFromBeBytes(py, n, &peerUncomp[1 + bl], bl);
+    bool ok = false;
+    if ecPointOnCurve(px, py, bMont, fp) {
+        one[0] = 1;
+        ecfToMont(&qJac[0], px, fp);
+        ecfToMont(&qJac[ECF_MAX_LIMBS], py, fp);
+        ecfToMont(&qJac[ECF_MAX_LIMBS * 2], one, fp);
+        ecScalarMult(resJac, qJac, k, fp);
+        if ecJacToAffine(px, py, resJac, fp) {
+            ecfToBeBytes(outSharedBe, bl, px, n);
+            ok = true;
+        }
+    }
+    zx_core::ctZeroRaw(k as *u8, ECF_MAX_LIMBS * 8);
+    free(k as *u8); free(px as *u8); free(py as *u8); free(one as *u8);
+    free(qJac as *u8); free(resJac as *u8);
+    return ok;
+}
+
+/// Generic ECDSA verification (`sigRaw` = `r || s`, each `byteLen` big-endian bytes).
+pub fn ecVerifyImpl(
+    *u8 pubUncomp, *u8 hashBytes, int hashLen, *u8 sigRaw,
+    EcFieldParams fp, EcFieldParams np, *int bMont, *int gx, *int gy
+) => bool {
+    int n = fp.n;
+    int bl = fp.byteLen;
+    if pubUncomp == null || hashBytes == null || sigRaw == null || (pubUncomp[0] as int) != 4 || hashLen < bl {
+        return false;
+    }
+    *int r = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int s = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int z = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int qx = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int qy = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int one = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int gJac = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    *int qJac = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    *int p1 = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    *int p2 = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    *int sMont = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int wMont = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int zMont = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int rMont = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int u1 = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int u2 = allocZeroed<int>(ECF_MAX_LIMBS);
+    if r == null || s == null || z == null || qx == null || qy == null || one == null
+        || gJac == null || qJac == null || p1 == null || p2 == null
+        || sMont == null || wMont == null || zMont == null || rMont == null || u1 == null || u2 == null {
+        if r != null { free(r as *u8); } if s != null { free(s as *u8); } if z != null { free(z as *u8); }
+        if qx != null { free(qx as *u8); } if qy != null { free(qy as *u8); } if one != null { free(one as *u8); }
+        if gJac != null { free(gJac as *u8); } if qJac != null { free(qJac as *u8); }
+        if p1 != null { free(p1 as *u8); } if p2 != null { free(p2 as *u8); }
+        if sMont != null { free(sMont as *u8); } if wMont != null { free(wMont as *u8); }
+        if zMont != null { free(zMont as *u8); } if rMont != null { free(rMont as *u8); }
+        if u1 != null { free(u1 as *u8); } if u2 != null { free(u2 as *u8); }
+        return false;
+    }
+    ecfFromBeBytes(r, n, &sigRaw[0], bl);
+    ecfFromBeBytes(s, n, &sigRaw[bl], bl);
+    bool ok = false;
+    if !ecfIsZero(r, n) && !ecfIsZero(s, n) && ecfCmp(r, np.mod, n) < 0 && ecfCmp(s, np.mod, n) < 0 {
+        ecfFromBeBytes(qx, n, &pubUncomp[1], bl);
+        ecfFromBeBytes(qy, n, &pubUncomp[1 + bl], bl);
+        if ecPointOnCurve(qx, qy, bMont, fp) {
+            ecfFromBeBytes(z, n, hashBytes, bl);
+            if ecfCmp(z, np.mod, n) >= 0 { ecfSubRaw(z, z, np.mod, n); }
+            ecfToMont(sMont, s, np);
+            ecfMontInv(wMont, sMont, np);
+            ecfToMont(zMont, z, np);
+            ecfToMont(rMont, r, np);
+            ecfMontMul(u1, zMont, wMont, np);
+            ecfFromMont(u1, u1, np);
+            ecfMontMul(u2, rMont, wMont, np);
+            ecfFromMont(u2, u2, np);
+
+            one[0] = 1;
+            ecfToMont(&gJac[0], gx, fp);
+            ecfToMont(&gJac[ECF_MAX_LIMBS], gy, fp);
+            ecfToMont(&gJac[ECF_MAX_LIMBS * 2], one, fp);
+            ecfToMont(&qJac[0], qx, fp);
+            ecfToMont(&qJac[ECF_MAX_LIMBS], qy, fp);
+            ecfToMont(&qJac[ECF_MAX_LIMBS * 2], one, fp);
+
+            ecScalarMult(p1, gJac, u1, fp);
+            ecScalarMult(p2, qJac, u2, fp);
+            ecJacAdd(p1, p1, p2, fp);
+            if ecJacToAffine(qx, qy, p1, fp) {
+                if ecfCmp(qx, np.mod, n) >= 0 {
+                    ecfSubRaw(qx, qx, np.mod, n);
+                }
+                ok = ecfEq(qx, r, n);
+            }
+        }
+    }
+    free(r as *u8); free(s as *u8); free(z as *u8); free(qx as *u8); free(qy as *u8); free(one as *u8);
+    free(gJac as *u8); free(qJac as *u8); free(p1 as *u8); free(p2 as *u8);
+    free(sMont as *u8); free(wMont as *u8); free(zMont as *u8); free(rMont as *u8); free(u1 as *u8); free(u2 as *u8);
+    return ok;
+}
+
+/// Generates an ECDSA public key (`0x04 || x || y`) from private scalar `privBe`.
+pub fn ecPublicFromPrivImpl(
+    *u8 privBe, *u8 outPubUncomp,
+    EcFieldParams fp, EcFieldParams np, *int gx, *int gy
+) => bool {
+    int n = fp.n;
+    int bl = fp.byteLen;
+    if privBe == null || outPubUncomp == null { return false; }
+    *int k = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int one = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int gJac = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    *int rJac = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    *int rx = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int ry = allocZeroed<int>(ECF_MAX_LIMBS);
+    if k == null || one == null || gJac == null || rJac == null || rx == null || ry == null {
+        if k != null { free(k as *u8); } if one != null { free(one as *u8); }
+        if gJac != null { free(gJac as *u8); } if rJac != null { free(rJac as *u8); }
+        if rx != null { free(rx as *u8); } if ry != null { free(ry as *u8); }
+        return false;
+    }
+    ecfFromBeBytes(k, n, privBe, bl);
+    bool ok = false;
+    if !ecfIsZero(k, n) && ecfCmp(k, np.mod, n) < 0 {
+        one[0] = 1;
+        ecfToMont(&gJac[0], gx, fp);
+        ecfToMont(&gJac[ECF_MAX_LIMBS], gy, fp);
+        ecfToMont(&gJac[ECF_MAX_LIMBS * 2], one, fp);
+        ecScalarMult(rJac, gJac, k, fp);
+        if ecJacToAffine(rx, ry, rJac, fp) {
+            outPubUncomp[0] = 4;
+            ecfToBeBytes(&outPubUncomp[1], bl, rx, n);
+            ecfToBeBytes(&outPubUncomp[1 + bl], bl, ry, n);
+            ok = true;
+        }
+    }
+    zx_core::ctZeroRaw(k as *u8, ECF_MAX_LIMBS * 8);
+    free(k as *u8); free(one as *u8); free(gJac as *u8); free(rJac as *u8); free(rx as *u8); free(ry as *u8);
+    return ok;
+}
+
+/// Deterministic RFC 6979 ECDSA signing (`sigOut` = `r || s`, `2 * byteLen` bytes).
+pub fn ecSignDeterministicImpl(
+    *u8 privBe, *u8 hashBytes, *u8 outSigRaw,
+    EcFieldParams fp, EcFieldParams np, *int gx, *int gy,
+    fn(*u8, int, *u8, int, *u8) => bool hmacFn
+) => bool {
+    int n = fp.n;
+    int bl = fp.byteLen;
+    if privBe == null || hashBytes == null || outSigRaw == null { return false; }
+
+    *int d = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int z = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int k = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int rx = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int ry = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int one = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int gJac = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    *int rJac = allocZeroed<int>(ECF_MAX_LIMBS * 3);
+    *int t1 = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int t2 = allocZeroed<int>(ECF_MAX_LIMBS);
+    *int t3 = allocZeroed<int>(ECF_MAX_LIMBS);
+    *u8 h1 = allocZeroed<u8>(bl);
+    *u8 kMac = allocZeroed<u8>(bl);
+    *u8 vMac = allocZeroed<u8>(bl);
+    *u8 msgBuf = allocZeroed<u8>(bl * 3 + 1);
+    if d == null || z == null || k == null || rx == null || ry == null || one == null
+        || gJac == null || rJac == null || t1 == null || t2 == null || t3 == null
+        || h1 == null || kMac == null || vMac == null || msgBuf == null {
+        if d != null { free(d as *u8); } if z != null { free(z as *u8); } if k != null { free(k as *u8); }
+        if rx != null { free(rx as *u8); } if ry != null { free(ry as *u8); } if one != null { free(one as *u8); }
+        if gJac != null { free(gJac as *u8); } if rJac != null { free(rJac as *u8); }
+        if t1 != null { free(t1 as *u8); } if t2 != null { free(t2 as *u8); } if t3 != null { free(t3 as *u8); }
+        if h1 != null { free(h1); } if kMac != null { free(kMac); } if vMac != null { free(vMac); }
+        if msgBuf != null { free(msgBuf); }
+        return false;
+    }
+    ecfFromBeBytes(d, n, privBe, bl);
+    if ecfIsZero(d, n) || ecfCmp(d, np.mod, n) >= 0 {
+        zx_core::ctZeroRaw(d as *u8, ECF_MAX_LIMBS * 8);
+        free(d as *u8); free(z as *u8); free(k as *u8); free(rx as *u8); free(ry as *u8); free(one as *u8);
+        free(gJac as *u8); free(rJac as *u8); free(t1 as *u8); free(t2 as *u8); free(t3 as *u8);
+        free(h1); free(kMac); free(vMac); free(msgBuf);
+        return false;
+    }
+    ecfFromBeBytes(z, n, hashBytes, bl);
+    if ecfCmp(z, np.mod, n) >= 0 { ecfSubRaw(z, z, np.mod, n); }
+    ecfToBeBytes(h1, bl, z, n);
+
+    // RFC 6979 §3.2 steps b..g
+    int i = 0;
+    while i < bl { vMac[i] = 0x01; kMac[i] = 0x00; i += 1; }
+    copy_bytes(&msgBuf[0], vMac, bl);
+    msgBuf[bl] = 0x00;
+    copy_bytes(&msgBuf[bl + 1], privBe, bl);
+    copy_bytes(&msgBuf[bl * 2 + 1], h1, bl);
+    hmacFn(kMac, bl, msgBuf, bl * 3 + 1, kMac);
+    hmacFn(kMac, bl, vMac, bl, vMac);
+    copy_bytes(&msgBuf[0], vMac, bl);
+    msgBuf[bl] = 0x01;
+    hmacFn(kMac, bl, msgBuf, bl * 3 + 1, kMac);
+    hmacFn(kMac, bl, vMac, bl, vMac);
+
+    one[0] = 1;
+    ecfToMont(&gJac[0], gx, fp);
+    ecfToMont(&gJac[ECF_MAX_LIMBS], gy, fp);
+    ecfToMont(&gJac[ECF_MAX_LIMBS * 2], one, fp);
+
+    bool ok = false;
+    int tries = 0;
+    while tries < 32 {
+        hmacFn(kMac, bl, vMac, bl, vMac);
+        ecfFromBeBytes(k, n, vMac, bl);
+        if !ecfIsZero(k, n) && ecfCmp(k, np.mod, n) < 0 {
+            ecScalarMult(rJac, gJac, k, fp);
+            if ecJacToAffine(rx, ry, rJac, fp) {
+                if ecfCmp(rx, np.mod, n) >= 0 { ecfSubRaw(rx, rx, np.mod, n); }
+                if !ecfIsZero(rx, n) {
+                    // s = k^-1 * (z + r * d) mod n
+                    ecfToMont(t1, rx, np);
+                    ecfToMont(t2, d, np);
+                    ecfMontMul(t3, t1, t2, np);
+                    ecfFromMont(t3, t3, np);
+                    ecfAddMod(t3, z, t3, np.mod, n);
+                    ecfToMont(t3, t3, np);
+                    ecfToMont(t1, k, np);
+                    ecfMontInv(t2, t1, np);
+                    ecfMontMul(t3, t2, t3, np);
+                    ecfFromMont(t3, t3, np);
+                    if !ecfIsZero(t3, n) {
+                        ecfToBeBytes(&outSigRaw[0], bl, rx, n);
+                        ecfToBeBytes(&outSigRaw[bl], bl, t3, n);
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+        }
+        copy_bytes(&msgBuf[0], vMac, bl);
+        msgBuf[bl] = 0x00;
+        hmacFn(kMac, bl, msgBuf, bl + 1, kMac);
+        hmacFn(kMac, bl, vMac, bl, vMac);
+        tries += 1;
+    }
+    zx_core::ctZeroRaw(d as *u8, ECF_MAX_LIMBS * 8);
+    zx_core::ctZeroRaw(k as *u8, ECF_MAX_LIMBS * 8);
+    zx_core::ctZeroRaw(kMac, bl);
+    zx_core::ctZeroRaw(vMac, bl);
+    zx_core::ctZeroRaw(msgBuf, bl * 3 + 1);
+    free(d as *u8); free(z as *u8); free(k as *u8); free(rx as *u8); free(ry as *u8); free(one as *u8);
+    free(gJac as *u8); free(rJac as *u8); free(t1 as *u8); free(t2 as *u8); free(t3 as *u8);
+    free(h1); free(kMac); free(vMac); free(msgBuf);
+    return ok;
+}

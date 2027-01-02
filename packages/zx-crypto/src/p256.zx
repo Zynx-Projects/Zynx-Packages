@@ -1,0 +1,72 @@
+//! NIST P-256 (`secp256r1`, FIPS 186-5) ECDHE and deterministic RFC 6979 ECDSA-SHA256.
+
+import "std/core/mem";
+import "./ec_field";
+
+val int P256_LIMBS = 11;
+val int P256_P_N0INV = 0x000001;
+val int P256_N_N0INV = 0x00bc4f;
+
+fn p256LoadP(*int o) => void { o[0] = 0xffffff; o[1] = 0xffffff; o[2] = 0xffffff; o[3] = 0xffffff; o[4] = 0x000000; o[5] = 0x000000; o[6] = 0x000000; o[7] = 0x000000; o[8] = 0x000001; o[9] = 0xffff00; o[10] = 0x00ffff; }
+fn p256LoadPR2(*int o) => void { o[0] = 0x030000; o[1] = 0x000000; o[2] = 0x000000; o[3] = 0xffff00; o[4] = 0xfbffff; o[5] = 0xffffff; o[6] = 0xfffffe; o[7] = 0xffffff; o[8] = 0xfdffff; o[9] = 0xffffff; o[10] = 0x000004; }
+fn p256LoadN(*int o) => void { o[0] = 0x632551; o[1] = 0xcac2fc; o[2] = 0x84f3b9; o[3] = 0xa7179e; o[4] = 0xe6faad; o[5] = 0xffffbc; o[6] = 0xffffff; o[7] = 0xffffff; o[8] = 0x000000; o[9] = 0xffff00; o[10] = 0x00ffff; }
+fn p256LoadNR2(*int o) => void { o[0] = 0x9fedcf; o[1] = 0xd88a9a; o[2] = 0x2e0f80; o[3] = 0x2abb37; o[4] = 0xb8c68a; o[5] = 0x61906a; o[6] = 0x6bec59; o[7] = 0xb2392b; o[8] = 0x1fc164; o[9] = 0x5aba56; o[10] = 0x002d95; }
+fn p256LoadB(*int o) => void { o[0] = 0xd2604b; o[1] = 0x3c3e27; o[2] = 0xf63bce; o[3] = 0xcc53b0; o[4] = 0x1d06b0; o[5] = 0x86bc65; o[6] = 0x557698; o[7] = 0xb3ebbd; o[8] = 0x3a93e7; o[9] = 0x35d8aa; o[10] = 0x005ac6; }
+fn p256LoadGx(*int o) => void { o[0] = 0x98c296; o[1] = 0x3945d8; o[2] = 0xa0f4a1; o[3] = 0x2deb33; o[4] = 0x037d81; o[5] = 0x40f277; o[6] = 0xe563a4; o[7] = 0xf8bce6; o[8] = 0x2c4247; o[9] = 0xd1f2e1; o[10] = 0x006b17; }
+fn p256LoadGy(*int o) => void { o[0] = 0xbf51f5; o[1] = 0x406837; o[2] = 0xcecbb6; o[3] = 0x6b315e; o[4] = 0xce3357; o[5] = 0x9e162b; o[6] = 0x4a7c0f; o[7] = 0x8ee7eb; o[8] = 0x1a7f9b; o[9] = 0x42e2fe; o[10] = 0x004fe3; }
+
+fn p256Ctx(*int buf, *EcFieldParams fp, *EcFieldParams np, *int bMont, *int gx, *int gy) => void {
+    *int p = &buf[0]; *int pr2 = &buf[16]; *int n = &buf[32]; *int nr2 = &buf[48]; *int b = &buf[64];
+    p256LoadP(p); p256LoadPR2(pr2); p256LoadN(n); p256LoadNR2(nr2); p256LoadB(b); p256LoadGx(gx); p256LoadGy(gy);
+    *fp = EcFieldParams { n: P256_LIMBS, byteLen: 32, n0inv: P256_P_N0INV, mod: p, r2: pr2 };
+    *np = EcFieldParams { n: P256_LIMBS, byteLen: 32, n0inv: P256_N_N0INV, mod: n, r2: nr2 };
+    ecfToMont(bMont, b, *fp);
+}
+
+pub fn p256PublicFromPrivImpl(*u8 priv32, *u8 outPub65) => bool {
+    *int buf = allocZeroed<int>(16 * 8);
+    if buf == null { return false; }
+    *int bMont = &buf[80]; *int gx = &buf[96]; *int gy = &buf[112];
+    EcFieldParams fp = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    EcFieldParams np = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    p256Ctx(buf, &fp, &np, bMont, gx, gy);
+    bool ok = ecPublicFromPrivImpl(priv32, outPub65, fp, np, gx, gy);
+    free(buf as *u8);
+    return ok;
+}
+
+pub fn p256EcdhImpl(*u8 priv32, *u8 peerPub65, *u8 outShared32) => bool {
+    *int buf = allocZeroed<int>(16 * 8);
+    if buf == null { return false; }
+    *int bMont = &buf[80]; *int gx = &buf[96]; *int gy = &buf[112];
+    EcFieldParams fp = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    EcFieldParams np = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    p256Ctx(buf, &fp, &np, bMont, gx, gy);
+    bool ok = ecEcdhImpl(priv32, peerPub65, outShared32, fp, np, bMont);
+    free(buf as *u8);
+    return ok;
+}
+
+pub fn p256VerifyImpl(*u8 pub65, *u8 hash32, *u8 sig64) => bool {
+    *int buf = allocZeroed<int>(16 * 8);
+    if buf == null { return false; }
+    *int bMont = &buf[80]; *int gx = &buf[96]; *int gy = &buf[112];
+    EcFieldParams fp = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    EcFieldParams np = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    p256Ctx(buf, &fp, &np, bMont, gx, gy);
+    bool ok = ecVerifyImpl(pub65, hash32, 32, sig64, fp, np, bMont, gx, gy);
+    free(buf as *u8);
+    return ok;
+}
+
+pub fn p256SignImpl(*u8 priv32, *u8 hash32, *u8 outSig64, fn(*u8, int, *u8, int, *u8) => bool hmac256Fn) => bool {
+    *int buf = allocZeroed<int>(16 * 8);
+    if buf == null { return false; }
+    *int bMont = &buf[80]; *int gx = &buf[96]; *int gy = &buf[112];
+    EcFieldParams fp = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    EcFieldParams np = EcFieldParams { n: 0, byteLen: 0, n0inv: 0, mod: null, r2: null };
+    p256Ctx(buf, &fp, &np, bMont, gx, gy);
+    bool ok = ecSignDeterministicImpl(priv32, hash32, outSig64, fp, np, gx, gy, hmac256Fn);
+    free(buf as *u8);
+    return ok;
+}

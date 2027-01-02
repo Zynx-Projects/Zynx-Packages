@@ -1,0 +1,368 @@
+//! Constant-time-intent (table-free) FIPS 197 AES-128/256 and SP 800-38D AES-GCM.
+//!
+//! Uses branchless GF(2^8) algebraic inversion (x^254) for the AES S-box and
+//! branchless bitwise GF(2^128) multiplication for GHASH to eliminate secret-indexed
+//! lookup tables and cache-timing channels at source level.
+
+import "std/core/mem";
+import "zx-core" as zx_core;
+
+fn aesRotl8(int x, int n) => int {
+    int v = x & 0xFF;
+    return ((v << n) | (v >> (8 - n))) & 0xFF;
+}
+
+fn aesGf256Mul(int aIn, int bIn) => int {
+    int a = aIn & 0xFF;
+    int b = bIn & 0xFF;
+    int p = 0;
+    int i = 0;
+    while i < 8 {
+        int mask = 0 - (b & 1);
+        p = p ^ (a & mask);
+        int hi = 0 - ((a >> 7) & 1);
+        a = ((a << 1) ^ (0x1B & hi)) & 0xFF;
+        b = b >> 1;
+        i += 1;
+    }
+    return p;
+}
+
+/// Branchless algebraic AES S-box (x -> x^254 in GF(2^8), then FIPS 197 affine map).
+fn aesSbox(int xIn) => u8 {
+    int x = xIn & 0xFF;
+    int x2 = aesGf256Mul(x, x);
+    int x3 = aesGf256Mul(x2, x);
+    int x6 = aesGf256Mul(x3, x3);
+    int x12 = aesGf256Mul(x6, x6);
+    int x14 = aesGf256Mul(x12, x2);
+    int x15 = aesGf256Mul(x14, x);
+    int x30 = aesGf256Mul(x15, x15);
+    int x60 = aesGf256Mul(x30, x30);
+    int x120 = aesGf256Mul(x60, x60);
+    int x240 = aesGf256Mul(x120, x120);
+    int inv = aesGf256Mul(x240, x14);
+    int s = inv ^ aesRotl8(inv, 1) ^ aesRotl8(inv, 2) ^ aesRotl8(inv, 3) ^ aesRotl8(inv, 4) ^ 0x63;
+    return (s & 0xFF) as u8;
+}
+
+fn aesSubWord(int w) => int {
+    int b0 = aesSbox((w >> 24) & 0xFF) as int;
+    int b1 = aesSbox((w >> 16) & 0xFF) as int;
+    int b2 = aesSbox((w >> 8) & 0xFF) as int;
+    int b3 = aesSbox(w & 0xFF) as int;
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+fn aesRotWord(int w) => int => zx_core::rotl32(w, 8);
+
+fn aesXtime(int a) => int {
+    int v = a & 0xFF;
+    int hi = 0 - ((v >> 7) & 1);
+    return ((v << 1) ^ (0x1B & hi)) & 0xFF;
+}
+
+fn aesExpandKey(*u8 key, int keyLen, *int rk, *int nrOut) => bool {
+    int nk = 0;
+    if keyLen == 16 { nk = 4; }
+    else if keyLen == 32 { nk = 8; }
+    else { return false; }
+    int nr = nk + 6;
+    *nrOut = nr;
+    int totalWords = 4 * (nr + 1);
+    int i = 0;
+    while i < nk {
+        rk[i] = zx_core::readU32Be(&key[i * 4]);
+        i += 1;
+    }
+    int rcon = 1;
+    while i < totalWords {
+        int temp = rk[i - 1];
+        if (i % nk) == 0 {
+            temp = aesSubWord(aesRotWord(temp)) ^ ((rcon & 0xFF) << 24);
+            rcon = aesXtime(rcon);
+        } else if nk == 8 && (i % 8) == 4 {
+            temp = aesSubWord(temp);
+        }
+        rk[i] = (rk[i - nk] ^ temp) & 0xFFFFFFFF;
+        i += 1;
+    }
+    return true;
+}
+
+fn aesAddRoundKey(*u8 st, *int rk, int round) => void {
+    int off = round * 4;
+    int c = 0;
+    while c < 4 {
+        int w = rk[off + c];
+        st[c * 4 + 0] = ((st[c * 4 + 0] as int) ^ ((w >> 24) & 0xFF)) as u8;
+        st[c * 4 + 1] = ((st[c * 4 + 1] as int) ^ ((w >> 16) & 0xFF)) as u8;
+        st[c * 4 + 2] = ((st[c * 4 + 2] as int) ^ ((w >> 8) & 0xFF)) as u8;
+        st[c * 4 + 3] = ((st[c * 4 + 3] as int) ^ (w & 0xFF)) as u8;
+        c += 1;
+    }
+}
+
+fn aesEncryptBlock(*int rk, int nr, *u8 in16, *u8 out16) => void {
+    u8 s0 = in16[0]; u8 s1 = in16[1]; u8 s2 = in16[2]; u8 s3 = in16[3];
+    u8 s4 = in16[4]; u8 s5 = in16[5]; u8 s6 = in16[6]; u8 s7 = in16[7];
+    u8 s8 = in16[8]; u8 s9 = in16[9]; u8 s10 = in16[10]; u8 s11 = in16[11];
+    u8 s12 = in16[12]; u8 s13 = in16[13]; u8 s14 = in16[14]; u8 s15 = in16[15];
+    *u8 st = allocZeroed<u8>(16);
+    if st == null { return; }
+    st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
+    st[4] = s4; st[5] = s5; st[6] = s6; st[7] = s7;
+    st[8] = s8; st[9] = s9; st[10] = s10; st[11] = s11;
+    st[12] = s12; st[13] = s13; st[14] = s14; st[15] = s15;
+
+    aesAddRoundKey(st, rk, 0);
+    int r = 1;
+    while r <= nr {
+        // SubBytes
+        int i = 0;
+        while i < 16 { st[i] = aesSbox(st[i] as int); i += 1; }
+        // ShiftRows (column-major layout)
+        u8 t = st[1]; st[1] = st[5]; st[5] = st[9]; st[9] = st[13]; st[13] = t;
+        t = st[2]; st[2] = st[10]; st[10] = t;
+        t = st[6]; st[6] = st[14]; st[14] = t;
+        t = st[15]; st[15] = st[11]; st[11] = st[7]; st[7] = st[3]; st[3] = t;
+        // MixColumns (skip on final round)
+        if r < nr {
+            int c = 0;
+            while c < 4 {
+                int o = c * 4;
+                int a0 = st[o] as int; int a1 = st[o + 1] as int;
+                int a2 = st[o + 2] as int; int a3 = st[o + 3] as int;
+                int xr = a0 ^ a1 ^ a2 ^ a3;
+                st[o + 0] = (a0 ^ xr ^ aesXtime(a0 ^ a1)) as u8;
+                st[o + 1] = (a1 ^ xr ^ aesXtime(a1 ^ a2)) as u8;
+                st[o + 2] = (a2 ^ xr ^ aesXtime(a2 ^ a3)) as u8;
+                st[o + 3] = (a3 ^ xr ^ aesXtime(a3 ^ a0)) as u8;
+                c += 1;
+            }
+        }
+        aesAddRoundKey(st, rk, r);
+        r += 1;
+    }
+    copy_bytes(out16, st, 16);
+    zx_core::ctZeroRaw(st, 16);
+    free(st);
+}
+
+/// Branchless GF(2^128) multiplication for GHASH (polynomial x^128 + x^7 + x^2 + x + 1).
+fn ghashMul(int xHi, int xLo, int yHi, int yLo, *int outHi, *int outLo) => void {
+    int zHi = 0;
+    int zLo = 0;
+    int vHi = yHi;
+    int vLo = yLo;
+    int i = 0;
+    while i < 128 {
+        int bit = if i < 64 {
+            zx_core::lshr64(xHi, 63 - i) & 1
+        } else {
+            zx_core::lshr64(xLo, 127 - i) & 1
+        };
+        int mask = 0 - bit;
+        zHi = zHi ^ (vHi & mask);
+        zLo = zLo ^ (vLo & mask);
+
+        int lsb = vLo & 1;
+        int rMask = 0 - lsb;
+        vLo = zx_core::lshr64(vLo, 1) | ((vHi & 1) << 63);
+        vHi = zx_core::lshr64(vHi, 1) ^ (0xE100000000000000 & rMask);
+        i += 1;
+    }
+    *outHi = zHi;
+    *outLo = zLo;
+}
+
+fn ghashUpdate(int hHi, int hLo, *int yHi, *int yLo, *u8 data, int len) => void {
+    int pos = 0;
+    while pos < len {
+        int bHi = 0;
+        int bLo = 0;
+        int rem = len - pos;
+        if rem >= 16 {
+            bHi = zx_core::readU64Be(&data[pos]);
+            bLo = zx_core::readU64Be(&data[pos + 8]);
+        } else {
+            int i = 0;
+            while i < rem {
+                int byteVal = data[pos + i] as int;
+                if i < 8 {
+                    bHi = bHi | (byteVal << (56 - i * 8));
+                } else {
+                    bLo = bLo | (byteVal << (120 - i * 8));
+                }
+                i += 1;
+            }
+        }
+        int xHi = (*yHi) ^ bHi;
+        int xLo = (*yLo) ^ bLo;
+        int nHi = 0; int nLo = 0;
+        ghashMul(xHi, xLo, hHi, hLo, &nHi, &nLo);
+        *yHi = nHi;
+        *yLo = nLo;
+        pos += 16;
+    }
+}
+
+fn gcmInc32(*u8 ctr16) => void {
+    int v = (zx_core::readU32Be(&ctr16[12]) + 1) & 0xFFFFFFFF;
+    zx_core::writeU32Be(&ctr16[12], v);
+}
+
+fn aesGcmComputeTag(*int rk, int nr, *u8 j0, *u8 aad, int aadLen, *u8 ct, int ctLen, *u8 outTag16) => bool {
+    *u8 hBlk = allocZeroed<u8>(16);
+    *u8 sBlk = allocZeroed<u8>(16);
+    *u8 lenBlk = allocZeroed<u8>(16);
+    if hBlk == null || sBlk == null || lenBlk == null {
+        if hBlk != null { free(hBlk); }
+        if sBlk != null { free(sBlk); }
+        if lenBlk != null { free(lenBlk); }
+        return false;
+    }
+    aesEncryptBlock(rk, nr, hBlk, hBlk); // H = E_K(0^128)
+    int hHi = zx_core::readU64Be(&hBlk[0]);
+    int hLo = zx_core::readU64Be(&hBlk[8]);
+    int yHi = 0;
+    int yLo = 0;
+    if aadLen > 0 { ghashUpdate(hHi, hLo, &yHi, &yLo, aad, aadLen); }
+    if ctLen > 0 { ghashUpdate(hHi, hLo, &yHi, &yLo, ct, ctLen); }
+    zx_core::writeU64Be(&lenBlk[0], aadLen << 3);
+    zx_core::writeU64Be(&lenBlk[8], ctLen << 3);
+    ghashUpdate(hHi, hLo, &yHi, &yLo, lenBlk, 16);
+
+    aesEncryptBlock(rk, nr, j0, sBlk);
+    int tHi = yHi ^ zx_core::readU64Be(&sBlk[0]);
+    int tLo = yLo ^ zx_core::readU64Be(&sBlk[8]);
+    zx_core::writeU64Be(&outTag16[0], tHi);
+    zx_core::writeU64Be(&outTag16[8], tLo);
+    zx_core::ctZeroRaw(hBlk, 16);
+    zx_core::ctZeroRaw(sBlk, 16);
+    free(hBlk); free(sBlk); free(lenBlk);
+    return true;
+}
+
+/// AES-128-GCM or AES-256-GCM Seal (12-byte nonce, 16-byte tag; allows `outCt == pt`).
+pub fn aesGcmSealImplRaw(
+    *u8 key, int keyLen, *u8 nonce12,
+    *u8 aad, int aadLen, *u8 pt, int ptLen,
+    *u8 outCt, *u8 outTag16
+) => bool {
+    if key == null || (keyLen != 16 && keyLen != 32) || nonce12 == null || outTag16 == null {
+        return false;
+    }
+    if aadLen < 0 || ptLen < 0 || (aadLen > 0 && aad == null) || (ptLen > 0 && (pt == null || outCt == null)) {
+        return false;
+    }
+    if ptLen > 0 && outCt != pt && zx_core::rangesOverlap(outCt, ptLen, pt, ptLen) {
+        return false;
+    }
+    *int rk = allocZeroed<int>(60);
+    *u8 j0 = allocZeroed<u8>(16);
+    *u8 ctr = allocZeroed<u8>(16);
+    *u8 ks = allocZeroed<u8>(16);
+    if rk == null || j0 == null || ctr == null || ks == null {
+        if rk != null { free(rk as *u8); }
+        if j0 != null { free(j0); }
+        if ctr != null { free(ctr); }
+        if ks != null { free(ks); }
+        return false;
+    }
+    int nr = 0;
+    if !aesExpandKey(key, keyLen, rk, &nr) {
+        free(rk as *u8); free(j0); free(ctr); free(ks);
+        return false;
+    }
+    copy_bytes(j0, nonce12, 12);
+    j0[15] = 1;
+    copy_bytes(ctr, j0, 16);
+    int pos = 0;
+    while pos < ptLen {
+        gcmInc32(ctr);
+        aesEncryptBlock(rk, nr, ctr, ks);
+        int take = ptLen - pos;
+        if take > 16 { take = 16; }
+        int i = 0;
+        while i < take {
+            outCt[pos + i] = pt[pos + i] ^ ks[i];
+            i += 1;
+        }
+        pos += take;
+    }
+    bool ok = aesGcmComputeTag(rk, nr, j0, aad, aadLen, outCt, ptLen, outTag16);
+    zx_core::ctZeroRaw(rk as *u8, 60 * 8);
+    zx_core::ctZeroRaw(j0, 16);
+    zx_core::ctZeroRaw(ctr, 16);
+    zx_core::ctZeroRaw(ks, 16);
+    free(rk as *u8); free(j0); free(ctr); free(ks);
+    return ok;
+}
+
+/// AES-128-GCM or AES-256-GCM Open (verifies tag in CT before decrypting; allows `outPt == ct`).
+pub fn aesGcmOpenImplRaw(
+    *u8 key, int keyLen, *u8 nonce12,
+    *u8 aad, int aadLen, *u8 ct, int ctLen,
+    *u8 tag16, *u8 outPt
+) => bool {
+    if key == null || (keyLen != 16 && keyLen != 32) || nonce12 == null || tag16 == null {
+        return false;
+    }
+    if aadLen < 0 || ctLen < 0 || (aadLen > 0 && aad == null) || (ctLen > 0 && (ct == null || outPt == null)) {
+        return false;
+    }
+    if ctLen > 0 && outPt != ct && zx_core::rangesOverlap(outPt, ctLen, ct, ctLen) {
+        return false;
+    }
+    *int rk = allocZeroed<int>(60);
+    *u8 j0 = allocZeroed<u8>(16);
+    *u8 ctr = allocZeroed<u8>(16);
+    *u8 ks = allocZeroed<u8>(16);
+    *u8 expTag = allocZeroed<u8>(16);
+    if rk == null || j0 == null || ctr == null || ks == null || expTag == null {
+        if rk != null { free(rk as *u8); }
+        if j0 != null { free(j0); }
+        if ctr != null { free(ctr); }
+        if ks != null { free(ks); }
+        if expTag != null { free(expTag); }
+        return false;
+    }
+    int nr = 0;
+    if !aesExpandKey(key, keyLen, rk, &nr) {
+        free(rk as *u8); free(j0); free(ctr); free(ks); free(expTag);
+        return false;
+    }
+    copy_bytes(j0, nonce12, 12);
+    j0[15] = 1;
+    bool tagOk = aesGcmComputeTag(rk, nr, j0, aad, aadLen, ct, ctLen, expTag)
+        && zx_core::ctEqualRaw(expTag, tag16, 16);
+    if !tagOk {
+        zx_core::ctZeroRaw(rk as *u8, 60 * 8);
+        zx_core::ctZeroRaw(j0, 16);
+        zx_core::ctZeroRaw(expTag, 16);
+        free(rk as *u8); free(j0); free(ctr); free(ks); free(expTag);
+        return false;
+    }
+    copy_bytes(ctr, j0, 16);
+    int pos = 0;
+    while pos < ctLen {
+        gcmInc32(ctr);
+        aesEncryptBlock(rk, nr, ctr, ks);
+        int take = ctLen - pos;
+        if take > 16 { take = 16; }
+        int i = 0;
+        while i < take {
+            outPt[pos + i] = ct[pos + i] ^ ks[i];
+            i += 1;
+        }
+        pos += take;
+    }
+    zx_core::ctZeroRaw(rk as *u8, 60 * 8);
+    zx_core::ctZeroRaw(j0, 16);
+    zx_core::ctZeroRaw(ctr, 16);
+    zx_core::ctZeroRaw(ks, 16);
+    zx_core::ctZeroRaw(expTag, 16);
+    free(rk as *u8); free(j0); free(ctr); free(ks); free(expTag);
+    return true;
+}

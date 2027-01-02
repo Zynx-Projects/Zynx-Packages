@@ -1,0 +1,88 @@
+import "std/console";
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+import "zx-crypto" as zx_crypto;
+import "zx-x509" as zx_x509;
+
+fn xHexToBuf(str hex, *ByteBuf out) => bool {
+    out.clear();
+    if (hex.len & 1) != 0 { return false; }
+    int sz = hex.len >> 1;
+    match out.reserve(sz) { Ok(_) => {}, Err(_) => { return false; }, }
+    match zx_crypto::hexDecode(hex, sliceFromParts<u8>(out.data, sz)) {
+        Ok(n) => { out.len = n; return n == sz; },
+        Err(_) => { return false; },
+    }
+}
+
+fn main() => int {
+    // 1. Strict DER negative checks (indefinite length, non-minimal length, bad bool).
+    Asn1Tlv tlv = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+    *u8 badDer = allocZeroed<u8>(8);
+    badDer[0] = 0x30; badDer[1] = 0x80; // indefinite length
+    if derReadNext(badDer, 0, 8, &tlv) { free(badDer); return 1; }
+    badDer[0] = 0x30; badDer[1] = 0x81; badDer[2] = 0x05; // non-minimal long form for length 5
+    if derReadNext(badDer, 0, 8, &tlv) { free(badDer); return 2; }
+    badDer[0] = 0x01; badDer[1] = 0x01; badDer[2] = 0x01; // DER bool must be 0x00 or 0xFF
+    bool bv = false;
+    if !derReadNext(badDer, 0, 3, &tlv) || derReadBool(badDer, tlv, &bv) { free(badDer); return 3; }
+    free(badDer);
+
+    // 2. Hostname wildcard rules (RFC 6125).
+    if !x509MatchDnsPattern("*.sub.zynx.test", "a.sub.zynx.test") { return 4; }
+    if x509MatchDnsPattern("*.sub.zynx.test", "a.b.sub.zynx.test") { return 5; }
+    if x509MatchDnsPattern("*.sub.zynx.test", "sub.zynx.test") { return 6; }
+    if x509MatchDnsPattern("*.com", "foo.com") { return 7; }
+    if x509MatchDnsPattern("f*.example.com", "foo.example.com") { return 8; }
+    if x509MatchDnsPattern("a.*.example.com", "a.b.example.com") { return 9; }
+
+    // 3. Parse OpenSSL-generated X.509 certificates (Ed25519 CA, P-256 leaf, expired, P-384, RSA-2048).
+    ByteBuf caDer = ByteBuf(); ByteBuf leafDer = ByteBuf(); ByteBuf expDer = ByteBuf();
+    ByteBuf p384Der = ByteBuf(); ByteBuf rsaDer = ByteBuf();
+    if !xHexToBuf("3081f23081a5a003020102020101300506032b657030173115301306035504030c0c5a796e782054657374204341301e170d3236303630313030303030305a170d3335303630313030303030305a30173115301306035504030c0c5a796e782054657374204341302a300506032b65700321000679e04af1509358a71230d5334c2146f0c79dcf54d27e71717f4ff2334c4ceda316301430120603551d130101ff040830060101ff020101300506032b6570034100a0e4a5f94e6cf8de5144dfab21967b3a455b1ee2ac1ec5417e60aa0c32e73fc0e4a3f2ee3b226fee9489cc30a2eb17bf77ab3a38061c1a3cb84d0b3506947407", &caDer) { return 10; }
+    if !xHexToBuf("3082014e30820100a003020102020102300506032b657030173115301306035504030c0c5a796e782054657374204341301e170d3236303630313030303030305a170d3335303630313030303030305a30183116301406035504030c0d77726f6e672e6578616d706c653059301306072a8648ce3d020106082a8648ce3d030107034200045b7def9bb6b9ef9d4f80f4e52fe2389d2381bf8bbb9f6a49c48e9e182c1fc39ad355494dc2ca038c472bc4e4dd0df368509d0ab80fe9fd3f949c731f18ff598fa341303f300c0603551d130101ff04023000302f0603551d1104283026820d6170692e7a796e782e74657374820f2a2e7375622e7a796e782e7465737487047f000001300506032b6570034100d1ec1683a1a39a53437cf9a5cfa3c7c3eda8041fdeb5d8323d98f6f98fc19721be1c8a9f490d13d51eea57568318445b98e89111fe73ab0a98fd8fb6566d0d06", &leafDer) { return 11; }
+    if !xHexToBuf("308201283081dba003020102020103300506032b657030173115301306035504030c0c5a796e782054657374204341301e170d3230303130313030303030305a170d3232303130313030303030305a30183116301406035504030c0d6f6c642e7a796e782e746573743059301306072a8648ce3d020106082a8648ce3d030107034200045b7def9bb6b9ef9d4f80f4e52fe2389d2381bf8bbb9f6a49c48e9e182c1fc39ad355494dc2ca038c472bc4e4dd0df368509d0ab80fe9fd3f949c731f18ff598fa31c301a30180603551d110411300f820d6f6c642e7a796e782e74657374300506032b6570034100ffc9619f7329140c7e42ee8b77baf04b5bfc9b01a3230f5ad468f50852d4a8fde56b90ea7dd1f86d9d4b78ddac0d60fe385a392be910682ad08f0ce4019fd60d", &expDer) { return 12; }
+    if !xHexToBuf("3082018230820108a003020102020104300a06082a8648ce3d04030330143112301006035504030c09503338342054657374301e170d3236303630313030303030305a170d3335303630313030303030305a30143112301006035504030c095033383420546573743076301006072a8648ce3d020106052b8104002203620004e95886a8111e52ce15fd746333159f9e627e5049c59575af29044df16f623f7f9cc319752aea85560e6ca2dfc28935110f24efec448bc51de792f9bec678b1bac0e4c6c30431527cf4a9b91c745573e4cbd7dfe53a83119e12473277720f3717a32e302c300f0603551d130101ff040530030101ff30190603551d1104123010820e703338342e7a796e782e74657374300a06082a8648ce3d0403030368003065023100896cd50362ac90aa2f7561d3c96f03fe4da15a7262558e0763b9e6ed42a35db18dace8ed6f5394d7123bfcaaa1d6303d02304b8c4375baa50dc837cabdbb3688e8fe8d3f17b6f7abfefa7f9afd372e279e0d338e4fa834bdeb12088026cdf0165b2b", &p384Der) { return 13; }
+    if !xHexToBuf("308202ce308201b6a003020102020105300d06092a864886f70d01010b050030133111300f06035504030c085253412054657374301e170d3236303630313030303030305a170d3335303630313030303030305a30133111300f06035504030c08525341205465737430820122300d06092a864886f70d01010105000382010f003082010a0282010100d997f78a7e656fdc0e0c93919c4338820d8e6467384b1a6fd831c357f9ed1cf8c724fcfe138bbbca136305d0e81c8348f8464b94f04d7e8d3d1eb9c3d234bc76933691ed6ddb95413c5ec8bdd842bc9a76a48d02ce6e9f1d14d61adffceb84679dc768aa46b2f2711da1b3796965d9e9e2c29b815b817f62fe0b915c68a2a33dcfff30d3c87bf24ae7d86a7fa82e552094dcafebdf14f1fd6842c427cbff53a9a88eec8ffc7c7f7dfe642150feb240dbcf1cbd83369cda744eabaefe26f7a504bf7205c0a430fe933f972f650f3cff9c52bcafdbbf1deda9ac92a28671290b1cc2701c8017807784237ef2e4e757a0571f2565c4271d8d8a43971c5d1e06f23b0203010001a32d302b300f0603551d130101ff040530030101ff30180603551d110411300f820d7273612e7a796e782e74657374300d06092a864886f70d01010b05000382010100745e6e9586ff7313294329b204a03982d62a586b3a7622805a6eb966e655643dcb729f8d30775331830ab0de381b49731994c274cc38ad316c26482935bf06ea40498f39a66182e58a8e6c36f8a3b416d923344e13f3fd1d918e318a374b1b06c0bfecf627a951028e880ab5422b7a533b5d189cd36d405491b1d86498c748ea1740805573e36976eb5196c49654164fabf05a062ab880d6b21cced3ef5f3659a5b05bb7c06bb8d9dcf553b649010ba17e52c5c3560dad693523d346fad2579a4fbabad891e80b7d6b3608f5ddce09eb3307def707b7b4e9f42be9fd3053f84224f2cd2211be9280ed9dbbba9174f2d172060597708b2112045319e4593f7812", &rsaDer) { return 14; }
+
+    X509Cert leaf = X509Cert(); X509Cert exp = X509Cert(); X509Cert p384 = X509Cert(); X509Cert rsaC = X509Cert();
+    match zx_x509::parseDer(leafDer.data, leafDer.len, &leaf) { Ok(_) => {}, Err(e) => { println(zx_x509::errorMessage(e)); return 15; }, }
+    match zx_x509::parseDer(expDer.data, expDer.len, &exp) { Ok(_) => {}, Err(_) => { return 16; }, }
+    match zx_x509::parseDer(p384Der.data, p384Der.len, &p384) { Ok(_) => {}, Err(_) => { return 17; }, }
+    match zx_x509::parseDer(rsaDer.data, rsaDer.len, &rsaC) { Ok(_) => {}, Err(_) => { return 18; }, }
+
+    TrustStore roots = TrustStore();
+    match roots.addDerCert(caDer.data, caDer.len) { Ok(_) => {}, Err(_) => { return 19; }, }
+
+    int nowSec = 1798761600; // 2027-01-01T00:00:00Z
+    *X509Cert chain1 = &leaf;
+    match roots.verifyServerChain(&chain1, 1, "api.zynx.test", nowSec) { Ok(_) => {}, Err(e) => { println(zx_x509::errorMessage(e)); return 20; }, }
+    match roots.verifyServerChain(&chain1, 1, "x.sub.zynx.test", nowSec) { Ok(_) => {}, Err(_) => { return 21; }, }
+    match roots.verifyServerChain(&chain1, 1, "127.0.0.1", nowSec) { Ok(_) => {}, Err(_) => { return 22; }, }
+    // CN ("wrong.example") must NOT match when SAN is present!
+    match roots.verifyServerChain(&chain1, 1, "wrong.example", nowSec) { Ok(_) => { return 23; }, Err(_) => {}, }
+
+    // Expired cert must fail.
+    *X509Cert chainExp = &exp;
+    match roots.verifyServerChain(&chainExp, 1, "old.zynx.test", nowSec) { Ok(_) => { return 24; }, Err(_) => {}, }
+
+    // Untrusted root must fail.
+    TrustStore empty = TrustStore();
+    match empty.verifyServerChain(&chain1, 1, "api.zynx.test", nowSec) { Ok(_) => { return 25; }, Err(_) => {}, }
+
+    // P-384 self-signed verification.
+    if !x509VerifyIssuedBy(&p384, &p384) { println("FAIL p384 self-signed"); return 26; }
+    // RSA-2048 self-signed verification (PKCS#1 v1.5 SHA-256).
+    if !x509VerifyIssuedBy(&rsaC, &rsaC) { println("FAIL rsa2048 self-signed"); return 27; }
+
+    // System root store smoke check (Windows / Linux / macOS with installed roots).
+    TrustStore sysRoots = TrustStore();
+    match sysRoots.loadSystemRoots() {
+        Ok(cnt) => { if cnt <= 0 { return 28; } },
+        Err(e) => { println(zx_x509::errorMessage(e)); return 29; },
+    }
+
+    println("zx-x509: OK");
+    return 0;
+}

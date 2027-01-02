@@ -1,0 +1,289 @@
+//! RFC 8017 RSA verification and signing (`RSASSA-PKCS1-v1_5` and `RSASSA-PSS`)
+//! backed by `zx-bigint` (`MontCtx`, `os2ip`, `i2osp`).
+
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+import "zx-bigint" as zx_bigint;
+import "zx-crypto" as zx_crypto;
+
+pub val int RSA_HASH_SHA256 = 1;
+pub val int RSA_HASH_SHA384 = 2;
+pub val int RSA_HASH_SHA512 = 3;
+
+pub val int RSA_MIN_MODULUS_BITS = 2048;
+
+fn rsaHashLen(int alg) => int {
+    if alg == RSA_HASH_SHA256 { return 32; }
+    if alg == RSA_HASH_SHA384 { return 48; }
+    if alg == RSA_HASH_SHA512 { return 64; }
+    return 0;
+}
+
+fn rsaHashRaw(int alg, *u8 data, int len, *u8 out) => bool {
+    if alg == RSA_HASH_SHA256 {
+        return match zx_crypto::sha256Raw(data, len, out) { Ok(_) => true, Err(_) => false };
+    }
+    if alg == RSA_HASH_SHA384 {
+        return match zx_crypto::sha384Raw(data, len, out) { Ok(_) => true, Err(_) => false };
+    }
+    if alg == RSA_HASH_SHA512 {
+        return match zx_crypto::sha512Raw(data, len, out) { Ok(_) => true, Err(_) => false };
+    }
+    return false;
+}
+
+fn rsaMgf1(int alg, *u8 seed, int seedLen, *u8 outMask, int maskLen) => bool {
+    int hLen = rsaHashLen(alg);
+    if hLen <= 0 || maskLen < 0 { return false; }
+    *u8 buf = allocZeroed<u8>(seedLen + 4);
+    *u8 dig = allocZeroed<u8>(64);
+    if buf == null || dig == null {
+        if buf != null { free(buf); }
+        if dig != null { free(dig); }
+        return false;
+    }
+    if seedLen > 0 { copy_bytes(buf, seed, seedLen); }
+    int pos = 0;
+    int ctr = 0;
+    while pos < maskLen {
+        zx_core::writeU32Be(&buf[seedLen], ctr);
+        if !rsaHashRaw(alg, buf, seedLen + 4, dig) {
+            free(buf); free(dig);
+            return false;
+        }
+        int take = maskLen - pos;
+        if take > hLen { take = hLen; }
+        copy_bytes(&outMask[pos], dig, take);
+        pos += take;
+        ctr += 1;
+    }
+    free(buf); free(dig);
+    return true;
+}
+
+fn rsaPkcs1DigestInfoPrefix(int alg, *u8 out, *int lenOut) => bool {
+    // RFC 8017 §9.2 DigestInfo DER prefixes.
+    if alg == RSA_HASH_SHA256 {
+        // 30 31 30 0d 06 09 60 86 48 01 65 03 04 02 01 05 00 04 20
+        out[0] = 0x30; out[1] = 0x31; out[2] = 0x30; out[3] = 0x0d; out[4] = 0x06; out[5] = 0x09;
+        out[6] = 0x60; out[7] = 0x86; out[8] = 0x48; out[9] = 0x01; out[10] = 0x65; out[11] = 0x03;
+        out[12] = 0x04; out[13] = 0x02; out[14] = 0x01; out[15] = 0x05; out[16] = 0x00; out[17] = 0x04;
+        out[18] = 0x20;
+        *lenOut = 19;
+        return true;
+    }
+    if alg == RSA_HASH_SHA384 {
+        out[0] = 0x30; out[1] = 0x41; out[2] = 0x30; out[3] = 0x0d; out[4] = 0x06; out[5] = 0x09;
+        out[6] = 0x60; out[7] = 0x86; out[8] = 0x48; out[9] = 0x01; out[10] = 0x65; out[11] = 0x03;
+        out[12] = 0x04; out[13] = 0x02; out[14] = 0x02; out[15] = 0x05; out[16] = 0x00; out[17] = 0x04;
+        out[18] = 0x30;
+        *lenOut = 19;
+        return true;
+    }
+    if alg == RSA_HASH_SHA512 {
+        out[0] = 0x30; out[1] = 0x51; out[2] = 0x30; out[3] = 0x0d; out[4] = 0x06; out[5] = 0x09;
+        out[6] = 0x60; out[7] = 0x86; out[8] = 0x48; out[9] = 0x01; out[10] = 0x65; out[11] = 0x03;
+        out[12] = 0x04; out[13] = 0x02; out[14] = 0x03; out[15] = 0x05; out[16] = 0x00; out[17] = 0x04;
+        out[18] = 0x40;
+        *lenOut = 19;
+        return true;
+    }
+    return false;
+}
+
+fn rsaPublicOp(*u8 nBytes, int nLen, *u8 eBytes, int eLen, *u8 sig, int sigLen, *u8 outEm, int minBits) => int {
+    if nBytes == null || eBytes == null || sig == null || outEm == null || nLen <= 0 || eLen <= 0 {
+        return -1;
+    }
+    BigInt n = BigInt();
+    BigInt e = BigInt();
+    BigInt s = BigInt();
+    BigInt m = BigInt();
+    if match zx_bigint::os2ip(nBytes, nLen, &n) { Ok(_) => false, Err(_) => true } { return -1; }
+    if match zx_bigint::os2ip(eBytes, eLen, &e) { Ok(_) => false, Err(_) => true } { return -1; }
+    if match zx_bigint::os2ip(sig, sigLen, &s) { Ok(_) => false, Err(_) => true } { return -1; }
+
+    int nBits = n.bitLen();
+    if nBits < minBits || n.isEven() || e.isEven() || e.isZero() || e.isOne() {
+        return -1;
+    }
+    int k = (nBits + 7) / 8;
+    if sigLen != k || s.cmp(&n) >= 0 {
+        return -1;
+    }
+    MontCtx ctx = MontCtx();
+    if match ctx.init(&n) { Ok(_) => false, Err(_) => true } { return -1; }
+    if match zx_bigint::montPowModPublicInto(&ctx, &s, &e, &m) { Ok(_) => false, Err(_) => true } { return -1; }
+    if match zx_bigint::i2osp(&m, outEm, k) { Ok(_) => false, Err(_) => true } { return -1; }
+    return k;
+}
+
+/// Verifies an `RSASSA-PKCS1-v1_5` signature (rejects moduli `< RSA_MIN_MODULUS_BITS` by default).
+pub fn rsaVerifyPkcs1v15(
+    *u8 nBytes, int nLen, *u8 eBytes, int eLen,
+    int hashAlg, *u8 digest, int digestLen, *u8 sig, int sigLen
+) => bool {
+    int hLen = rsaHashLen(hashAlg);
+    if hLen <= 0 || digestLen != hLen { return false; }
+    *u8 em = allocZeroed<u8>(1024);
+    *u8 expected = allocZeroed<u8>(1024);
+    *u8 prefix = allocZeroed<u8>(24);
+    if em == null || expected == null || prefix == null {
+        if em != null { free(em); } if expected != null { free(expected); } if prefix != null { free(prefix); }
+        return false;
+    }
+    if nLen > 1024 || sigLen > 1024 {
+        free(em); free(expected); free(prefix);
+        return false;
+    }
+    int k = rsaPublicOp(nBytes, nLen, eBytes, eLen, sig, sigLen, em, RSA_MIN_MODULUS_BITS);
+    int pLen = 0;
+    bool ok = false;
+    if k >= 11 && rsaPkcs1DigestInfoPrefix(hashAlg, prefix, &pLen) {
+        int tLen = pLen + hLen;
+        if k >= tLen + 11 {
+            expected[0] = 0x00;
+            expected[1] = 0x01;
+            int psLen = k - tLen - 3;
+            int i = 0;
+            while i < psLen { expected[2 + i] = 0xFF; i += 1; }
+            expected[2 + psLen] = 0x00;
+            copy_bytes(&expected[3 + psLen], prefix, pLen);
+            copy_bytes(&expected[3 + psLen + pLen], digest, hLen);
+            ok = zx_core::ctEqualRaw(em, expected, k);
+        }
+    }
+    free(em); free(expected); free(prefix);
+    return ok;
+}
+
+/// Verifies an `RSASSA-PSS` signature (MGF1 with same hash; validates exact `0xBC` trailer and salt length).
+/// When `expectedSaltLen >= 0`, requires exact salt length match (e.g. `hLen` per RFC 8446 §4.2.3).
+pub fn rsaVerifyPss(
+    *u8 nBytes, int nLen, *u8 eBytes, int eLen,
+    int hashAlg, *u8 digest, int digestLen, *u8 sig, int sigLen, int expectedSaltLen
+) => bool {
+    int hLen = rsaHashLen(hashAlg);
+    if hLen <= 0 || digestLen != hLen || nLen > 1024 || sigLen > 1024 { return false; }
+    BigInt n = BigInt();
+    if match zx_bigint::os2ip(nBytes, nLen, &n) { Ok(_) => false, Err(_) => true } { return false; }
+    int modBits = n.bitLen();
+    int emBits = modBits - 1;
+    int emLen = (emBits + 7) / 8;
+
+    *u8 em = allocZeroed<u8>(1024);
+    *u8 dbMask = allocZeroed<u8>(1024);
+    *u8 db = allocZeroed<u8>(1024);
+    *u8 mPrime = allocZeroed<u8>(8 + 64 + 1024);
+    *u8 hCheck = allocZeroed<u8>(64);
+    if em == null || dbMask == null || db == null || mPrime == null || hCheck == null {
+        if em != null { free(em); } if dbMask != null { free(dbMask); } if db != null { free(db); }
+        if mPrime != null { free(mPrime); } if hCheck != null { free(hCheck); }
+        return false;
+    }
+    int k = rsaPublicOp(nBytes, nLen, eBytes, eLen, sig, sigLen, em, RSA_MIN_MODULUS_BITS);
+    bool ok = false;
+    if k == emLen && emLen >= hLen + 2 && (em[emLen - 1] as int) == 0xBC {
+        int topPadBits = 8 * emLen - emBits;
+        int topMask = (0xFF << (8 - topPadBits)) & 0xFF;
+        if topPadBits == 0 || ((em[0] as int) & topMask) == 0 {
+            int dbLen = emLen - hLen - 1;
+            *u8 hPtr = &em[dbLen];
+            if rsaMgf1(hashAlg, hPtr, hLen, dbMask, dbLen) {
+                int i = 0;
+                while i < dbLen { db[i] = em[i] ^ dbMask[i]; i += 1; }
+                if topPadBits > 0 {
+                    db[0] = ((db[0] as int) & ((~topMask) & 0xFF)) as u8;
+                }
+                int sep = -1;
+                i = 0;
+                while i < dbLen {
+                    int b = db[i] as int;
+                    if b == 0x01 { sep = i; break; }
+                    if b != 0x00 { sep = -2; break; }
+                    i += 1;
+                }
+                if sep >= 0 {
+                    int saltLen = dbLen - sep - 1;
+                    bool saltOk = expectedSaltLen < 0 || saltLen == expectedSaltLen;
+                    if saltOk && saltLen >= 0 && saltLen <= 1024 {
+                        zeroBytes(mPrime, 8);
+                        copy_bytes(&mPrime[8], digest, hLen);
+                        if saltLen > 0 { copy_bytes(&mPrime[8 + hLen], &db[sep + 1], saltLen); }
+                        if rsaHashRaw(hashAlg, mPrime, 8 + hLen + saltLen, hCheck) {
+                            ok = zx_core::ctEqualRaw(hCheck, hPtr, hLen);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(em); free(dbMask); free(db); free(mPrime); free(hCheck);
+    return ok;
+}
+
+/// Signs a digest using `RSASSA-PSS` (`saltLen = hLen`) with private exponent `(n, d)` (for TLS 1.3 server).
+pub fn rsaSignPss(
+    *u8 nBytes, int nLen, *u8 dBytes, int dLen,
+    int hashAlg, *u8 digest, int digestLen, *u8 outSig, int outCap
+) => Result<int, str> {
+    int hLen = rsaHashLen(hashAlg);
+    if hLen <= 0 || digestLen != hLen { return Result::Err("rsa: invalid hash"); }
+    BigInt n = BigInt();
+    BigInt d = BigInt();
+    if match zx_bigint::os2ip(nBytes, nLen, &n) { Ok(_) => false, Err(_) => true } { return Result::Err("rsa: bad n"); }
+    if match zx_bigint::os2ip(dBytes, dLen, &d) { Ok(_) => false, Err(_) => true } { return Result::Err("rsa: bad d"); }
+    int modBits = n.bitLen();
+    int emBits = modBits - 1;
+    int emLen = (emBits + 7) / 8;
+    if emLen < 2 * hLen + 2 || outCap < emLen { return Result::Err("rsa: buffer too small"); }
+    int dbLen = emLen - hLen - 1;
+
+    *u8 salt = allocZeroed<u8>(64);
+    *u8 mPrime = allocZeroed<u8>(8 + 128);
+    *u8 hBuf = allocZeroed<u8>(64);
+    *u8 db = allocZeroed<u8>(1024);
+    *u8 dbMask = allocZeroed<u8>(1024);
+    *u8 em = allocZeroed<u8>(1024);
+    if salt == null || mPrime == null || hBuf == null || db == null || dbMask == null || em == null {
+        if salt != null { free(salt); } if mPrime != null { free(mPrime); } if hBuf != null { free(hBuf); }
+        if db != null { free(db); } if dbMask != null { free(dbMask); } if em != null { free(em); }
+        return Result::Err("rsa: out of memory");
+    }
+    if match zx_crypto::randomBytesRaw(salt, hLen) { Ok(_) => false, Err(_) => true } {
+        free(salt); free(mPrime); free(hBuf); free(db); free(dbMask); free(em);
+        return Result::Err("rsa: rng failed");
+    }
+    copy_bytes(&mPrime[8], digest, hLen);
+    copy_bytes(&mPrime[8 + hLen], salt, hLen);
+    rsaHashRaw(hashAlg, mPrime, 8 + 2 * hLen, hBuf);
+
+    int psLen = dbLen - hLen - 1;
+    db[psLen] = 0x01;
+    copy_bytes(&db[psLen + 1], salt, hLen);
+    rsaMgf1(hashAlg, hBuf, hLen, dbMask, dbLen);
+    int i = 0;
+    while i < dbLen { em[i] = db[i] ^ dbMask[i]; i += 1; }
+    int topPadBits = 8 * emLen - emBits;
+    if topPadBits > 0 {
+        int clearMask = (~((0xFF << (8 - topPadBits)) & 0xFF)) & 0xFF;
+        em[0] = ((em[0] as int) & clearMask) as u8;
+    }
+    copy_bytes(&em[dbLen], hBuf, hLen);
+    em[emLen - 1] = 0xBC;
+
+    BigInt mInt = BigInt();
+    BigInt sInt = BigInt();
+    MontCtx ctx = MontCtx();
+    bool ok = match zx_bigint::os2ip(em, emLen, &mInt) { Ok(_) => true, Err(_) => false }
+        && match ctx.init(&n) { Ok(_) => true, Err(_) => false }
+        && match zx_bigint::montPowModCtInto(&ctx, &mInt, &d, d.bitLen(), &sInt) { Ok(_) => true, Err(_) => false }
+        && match zx_bigint::i2osp(&sInt, outSig, emLen) { Ok(_) => true, Err(_) => false };
+
+    zx_core::ctZeroRaw(salt, 64);
+    zx_core::ctZeroRaw(em, 1024);
+    free(salt); free(mPrime); free(hBuf); free(db); free(dbMask); free(em);
+    if !ok { return Result::Err("rsa: sign failed"); }
+    return Result::Ok(emLen);
+}

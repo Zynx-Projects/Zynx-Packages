@@ -645,6 +645,130 @@ fn testCsprng() => bool {
     return true;
 }
 
+fn crHexEq(*u8 raw, int len, str hexExp) => bool {
+    if hexExp.len != len * 2 { return false; }
+    *u8 tmp = allocZeroed<u8>(len);
+    if tmp == null { return false; }
+    bool decOk = match hexDecode(hexExp, sliceFromParts<u8>(tmp, len)) { Ok(n) => n == len, Err(_) => false };
+    bool eq = decOk && zx_crypto::ctEqualRaw(raw, tmp, len);
+    free(tmp);
+    return eq;
+}
+
+fn crFromHex(str hexStr, *u8 out, int cap) => int {
+    return match hexDecode(hexStr, sliceFromParts<u8>(out, cap)) { Ok(n) => n, Err(_) => -1 };
+}
+
+fn testTier2Crypto() => bool {
+    // 1. SHA-384, HMAC-SHA384, HKDF-SHA384
+    *u8 d48 = allocZeroed<u8>(48);
+    *u8 d48b = allocZeroed<u8>(48);
+    defer free(d48); defer free(d48b);
+    match sha384Raw("".ptr, 0, d48) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(d48, 48, "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b") { printf("FAIL sha384 empty\n"); return false; }
+    match sha384Raw("abc".ptr, 3, d48) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(d48, 48, "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7") { printf("FAIL sha384 abc\n"); return false; }
+    match hmacSha384Raw("Jefe".ptr, 4, "what do ya want for nothing?".ptr, 28, d48) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(d48, 48, "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649") { printf("FAIL hmac384\n"); return false; }
+    match hkdfSha384ExtractRaw("salt".ptr, 4, "ikm-secret".ptr, 10, d48) { Ok(_) => {}, Err(_) => { return false; }, }
+    match hkdfSha384ExpandRaw(d48, "info".ptr, 4, d48b, 42) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(d48b, 42, "572a821dcc413cf1098091bfd6258cf8e0c9bfcfd04e26d570763040951c0d5981a69ea51726a3eb833b") { printf("FAIL hkdf384\n"); return false; }
+
+    // 2. AES-128-GCM & AES-256-GCM (NIST SP 800-38D TC4 / TC16)
+    *u8 k16 = allocZeroed<u8>(16); *u8 k32 = allocZeroed<u8>(32);
+    *u8 iv = allocZeroed<u8>(12); *u8 aad = allocZeroed<u8>(20);
+    *u8 pt = allocZeroed<u8>(60); *u8 ct = allocZeroed<u8>(60); *u8 pt2 = allocZeroed<u8>(60);
+    *u8 tag = allocZeroed<u8>(16);
+    defer free(k16); defer free(k32); defer free(iv); defer free(aad);
+    defer free(pt); defer free(ct); defer free(pt2); defer free(tag);
+    crFromHex("feffe9928665731c6d6a8f9467308308", k16, 16);
+    crFromHex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", k32, 32);
+    crFromHex("cafebabefacedbaddecaf888", iv, 12);
+    crFromHex("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad, 20);
+    crFromHex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", pt, 60);
+    match aesGcmSealRaw(k16, 16, iv, aad, 20, pt, 60, ct, tag) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(ct, 60, "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091") { printf("FAIL gcm128 ct\n"); return false; }
+    if !crHexEq(tag, 16, "5bc94fbc3221a5db94fae95ae7121a47") { printf("FAIL gcm128 tag\n"); return false; }
+    match aesGcmOpenRaw(k16, 16, iv, aad, 20, ct, 60, tag, pt2) { Ok(_) => {}, Err(_) => { printf("FAIL gcm128 open\n"); return false; }, }
+    if !zx_crypto::ctEqualRaw(pt, pt2, 60) { return false; }
+    tag[0] = tag[0] ^ 1;
+    match aesGcmOpenRaw(k16, 16, iv, aad, 20, ct, 60, tag, pt2) { Ok(_) => { printf("FAIL gcm128 bad tag\n"); return false; }, Err(_) => {}, }
+
+    match aesGcmSealRaw(k32, 32, iv, aad, 20, pt, 60, ct, tag) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(ct, 60, "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662") { printf("FAIL gcm256 ct\n"); return false; }
+    if !crHexEq(tag, 16, "76fc6ece0f4e1768cddf8853bb2d551b") { printf("FAIL gcm256 tag\n"); return false; }
+
+    // 3. X25519 (RFC 7748)
+    *u8 xPrivA = allocZeroed<u8>(32); *u8 xPrivB = allocZeroed<u8>(32);
+    *u8 xPubA = allocZeroed<u8>(32); *u8 xPubB = allocZeroed<u8>(32); *u8 xSh = allocZeroed<u8>(32);
+    defer free(xPrivA); defer free(xPrivB); defer free(xPubA); defer free(xPubB); defer free(xSh);
+    crFromHex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", xPrivA, 32);
+    crFromHex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb", xPrivB, 32);
+    match x25519Base(xPubA, xPrivA) { Ok(_) => {}, Err(_) => { return false; }, }
+    match x25519Base(xPubB, xPrivB) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(xPubA, 32, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a") { printf("FAIL x25519 pubA\n"); return false; }
+    if !crHexEq(xPubB, 32, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f") { printf("FAIL x25519 pubB\n"); return false; }
+    match x25519(xSh, xPrivA, xPubB) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(xSh, 32, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742") { printf("FAIL x25519 shared\n"); return false; }
+
+    // 4. Ed25519 (RFC 8032 + tamper rejection)
+    *u8 edSeed = allocZeroed<u8>(32); *u8 edPub = allocZeroed<u8>(32); *u8 edSig = allocZeroed<u8>(64);
+    defer free(edSeed); defer free(edPub); defer free(edSig);
+    crFromHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", edSeed, 32);
+    match ed25519PublicKey(edSeed, edPub) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(edPub, 32, "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a") { printf("FAIL ed25519 pub\n"); return false; }
+    match ed25519Sign(edSeed, edPub, "".ptr, 0, edSig) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(edSig, 64, "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b") { printf("FAIL ed25519 sig empty\n"); return false; }
+    if !ed25519Verify(edPub, "".ptr, 0, edSig) { printf("FAIL ed25519 verify empty\n"); return false; }
+    match ed25519Sign(edSeed, edPub, "abc".ptr, 3, edSig) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(edSig, 64, "80d724b01e7ca260f4cc7f8de7c95f73cfac615bab1f762b6435b6ec26c8cf6d2c758dae2f87399a8eeda1cbcd2835ac5ba66d6ecaa3aba5e567a751053dc207") { printf("FAIL ed25519 sig abc\n"); return false; }
+    if !ed25519Verify(edPub, "abc".ptr, 3, edSig) { printf("FAIL ed25519 verify abc\n"); return false; }
+    edSig[0] = edSig[0] ^ 1;
+    if ed25519Verify(edPub, "abc".ptr, 3, edSig) { printf("FAIL ed25519 bad sig\n"); return false; }
+
+    // 5. NIST P-256 (pubkey, ECDHE, RFC 6979 sign/verify, tamper reject)
+    *u8 p2Priv1 = allocZeroed<u8>(32); *u8 p2Priv2 = allocZeroed<u8>(32);
+    *u8 p2Pub1 = allocZeroed<u8>(65); *u8 p2Pub2 = allocZeroed<u8>(65);
+    *u8 p2Sh = allocZeroed<u8>(32); *u8 p2Sig = allocZeroed<u8>(64); *u8 h32 = allocZeroed<u8>(32);
+    defer free(p2Priv1); defer free(p2Priv2); defer free(p2Pub1); defer free(p2Pub2);
+    defer free(p2Sh); defer free(p2Sig); defer free(h32);
+    crFromHex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721", p2Priv1, 32);
+    crFromHex("1111111122222222333333334444444455555555666666667777777788888888", p2Priv2, 32);
+    match p256PublicFromPriv(p2Priv1, p2Pub1) { Ok(_) => {}, Err(_) => { return false; }, }
+    match p256PublicFromPriv(p2Priv2, p2Pub2) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(p2Pub1, 65, "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299") { printf("FAIL p256 pub1\n"); return false; }
+    if !crHexEq(p2Pub2, 65, "0494267928183d2f99767ab569f66d9e1107a97f14e7b857e77a6a14636ac9060069d891070432ef16849e58fe7e3059f92429a25fd4d92676c369854e657c616a") { printf("FAIL p256 pub2\n"); return false; }
+    match p256Ecdh(p2Priv1, p2Pub2, p2Sh) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(p2Sh, 32, "deb9dcf09a24348d1d213cca371043a981dbc3d5240b1a08b53ab462c9916605") { printf("FAIL p256 ecdh\n"); return false; }
+    sha256Raw("sample".ptr, 6, h32);
+    match p256Sign(p2Priv1, h32, p2Sig) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !p256Verify(p2Pub1, h32, p2Sig) { printf("FAIL p256 verify\n"); return false; }
+    p2Sig[63] = p2Sig[63] ^ 1;
+    if p256Verify(p2Pub1, h32, p2Sig) { printf("FAIL p256 bad sig\n"); return false; }
+
+    // 6. NIST P-384 (pubkey, ECDHE, RFC 6979 sign/verify, tamper reject)
+    *u8 p3Priv1 = allocZeroed<u8>(48); *u8 p3Priv2 = allocZeroed<u8>(48);
+    *u8 p3Pub1 = allocZeroed<u8>(97); *u8 p3Pub2 = allocZeroed<u8>(97);
+    *u8 p3Sh = allocZeroed<u8>(48); *u8 p3Sig = allocZeroed<u8>(96); *u8 h48 = allocZeroed<u8>(48);
+    defer free(p3Priv1); defer free(p3Priv2); defer free(p3Pub1); defer free(p3Pub2);
+    defer free(p3Sh); defer free(p3Sig); defer free(h48);
+    crFromHex("099f3c7034d4a2c699884d73a375a67f7624ef7c6b3c0f160647b67414dce655e35b538041e649ee3faef896783ab194", p3Priv1, 48);
+    crFromHex("2222222233333333444444445555555566666666777777778888888899999999aaaaaaaabbbbbbbbccccccccdddddddd", p3Priv2, 48);
+    match p384PublicFromPriv(p3Priv1, p3Pub1) { Ok(_) => {}, Err(_) => { return false; }, }
+    match p384PublicFromPriv(p3Priv2, p3Pub2) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(p3Pub1, 97, "04667842d7d180ac2cde6f74f37551f55755c7645c20ef73e31634fe72b4c55ee6de3ac808acb4bdb4c88732aee95f41aa9482ed1fc0eeb9cafc4984625ccfc23f65032149e0e144ada024181535a0f38eeb9fcff3c2c947dae69b4c634573a81c") { printf("FAIL p384 pub1\n"); return false; }
+    if !crHexEq(p3Pub2, 97, "042f0d7207cb2c424d44f9ac6515f01dbc5738e0c74ef1e3125ac890412c46e3c97ec05b26fd9456a2dbdc517a4abddf99fb41872fb28b0fc0d4a7d7fcce3631bb79f13ab193ea9cfee3e7bd85fb1d66169e00b1a0ba080528799a1bad07160c07") { printf("FAIL p384 pub2\n"); return false; }
+    match p384Ecdh(p3Priv1, p3Pub2, p3Sh) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !crHexEq(p3Sh, 48, "af501e55b51f1865272b683bf08f1aac9e07c1d85803a415d4d230c9494918490700558a8ec7874ae5b2d529d01e33c7") { printf("FAIL p384 ecdh\n"); return false; }
+    sha384Raw("sample".ptr, 6, h48);
+    match p384Sign(p3Priv1, h48, p3Sig) { Ok(_) => {}, Err(_) => { return false; }, }
+    if !p384Verify(p3Pub1, h48, p3Sig) { printf("FAIL p384 verify\n"); return false; }
+    p3Sig[95] = p3Sig[95] ^ 1;
+    if p384Verify(p3Pub1, h48, p3Sig) { printf("FAIL p384 bad sig\n"); return false; }
+
+    return cryptoErrorMessage(CryptoError::AuthFailed).len > 0;
+}
+
 fn main() => int {
     if !testExportedPrimitives() { return 1; }
     if !testSha() { return 2; }
@@ -653,6 +777,7 @@ fn main() => int {
     if !testAead() { return 5; }
     if !testEncodingsAndUtils() { return 6; }
     if !testCsprng() { return 7; }
+    if !testTier2Crypto() { return 8; }
     printf("crypto: OK\n");
     return 0;
 }
