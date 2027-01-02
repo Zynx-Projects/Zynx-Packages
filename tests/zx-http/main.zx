@@ -243,6 +243,56 @@ fn srvWorker(*u8 raw) => void {
     a.srv.serve(a.router, a.maxConns, 5000);
 }
 
+val int HTTP_LINUX_SYS_FORK = 57;
+val int HTTP_LINUX_SYS_WAIT4 = 61;
+val int HTTP_LINUX_SYS_KILL = 62;
+val int HTTP_LINUX_SIGKILL = 9;
+val int HTTP_LINUX_EINTR = -4;
+
+fn httpWaitChildOk(int pid) => bool {
+    if pid <= 0 { return false; }
+    int status = 0;
+    int rc = linux_syscall6(HTTP_LINUX_SYS_WAIT4, pid, (&status) as int, 0, 0, 0, 0);
+    while rc == HTTP_LINUX_EINTR {
+        rc = linux_syscall6(HTTP_LINUX_SYS_WAIT4, pid, (&status) as int, 0, 0, 0, 0);
+    }
+    return rc == pid && (status & 0xFFFFFFFF) == 0;
+}
+
+fn httpKillAndWait(int pid) => void {
+    if pid <= 0 { return; }
+    linux_syscall6(HTTP_LINUX_SYS_KILL, pid, HTTP_LINUX_SIGKILL, 0, 0, 0, 0);
+    httpWaitChildOk(pid);
+}
+
+fn httpSpawnSrv(*HttpServer srv, *HttpRouter router, int maxConns) => int {
+    int pid = linux_syscall6(HTTP_LINUX_SYS_FORK, 0, 0, 0, 0, 0, 0);
+    if pid == 0 {
+        srv.serve(router, maxConns, 5000);
+        srv.close();
+        exit_proc(0);
+    }
+    return pid;
+}
+
+fn httpJoinServers(bool forkMode, int pidA, int pidB, int pidS, Thread thA, Thread thB, Thread thS, bool killMode) => void {
+    if forkMode {
+        if killMode {
+            httpKillAndWait(pidA);
+            httpKillAndWait(pidB);
+            httpKillAndWait(pidS);
+        } else {
+            httpWaitChildOk(pidA);
+            httpWaitChildOk(pidB);
+            httpWaitChildOk(pidS);
+        }
+    } else {
+        join_thread(thA);
+        join_thread(thB);
+        join_thread(thS);
+    }
+}
+
 fn testHttp030Features() => bool {
     // 1. Setup Origin A (HTTP) & Origin B (HTTP) & HTTPS server using ephemeral ports (:0).
     HttpServer srvA = HttpServer();
@@ -280,9 +330,30 @@ fn testHttp030Features() => bool {
     SrvArgs argB = SrvArgs { srv: &srvB, router: &routerB, maxConns: 1 };
     SrvArgs argS = SrvArgs { srv: &srvS, router: &routerS, maxConns: 2 };
 
-    Thread thA = spawn_thread(srvWorker, (&argA) as *u8);
-    Thread thB = spawn_thread(srvWorker, (&argB) as *u8);
-    Thread thS = spawn_thread(srvWorker, (&argS) as *u8);
+    // On Linux x64, isolate concurrent HTTP/HTTPS servers in forked child processes to
+    // avoid non-thread-safe bump-slab `alloc` races in Zynx's Linux x64 runtime.
+    bool forkMode = os_id() == OS_LINUX && arch_id() == ARCH_X64;
+    int pidA = -1; int pidB = -1; int pidS = -1;
+    Thread thA = Thread { handle: 0 };
+    Thread thB = Thread { handle: 0 };
+    Thread thS = Thread { handle: 0 };
+    if forkMode {
+        pidA = httpSpawnSrv(&srvA, &routerA, 11);
+        pidB = httpSpawnSrv(&srvB, &routerB, 1);
+        pidS = httpSpawnSrv(&srvS, &routerS, 2);
+        if pidA < 0 || pidB < 0 || pidS < 0 {
+            httpJoinServers(true, pidA, pidB, pidS, thA, thB, thS, true);
+            println("FAIL fork servers");
+            return false;
+        }
+        srvA.close();
+        srvB.close();
+        srvS.close();
+    } else {
+        thA = spawn_thread(srvWorker, (&argA) as *u8);
+        thB = spawn_thread(srvWorker, (&argB) as *u8);
+        thS = spawn_thread(srvWorker, (&argS) as *u8);
+    }
 
     ByteBuf out = ByteBuf();
 
@@ -392,9 +463,7 @@ fn testHttp030Features() => bool {
     if !downBlocked { println("FAIL https->http downgrade block"); return false; }
     str_free(uDown);
 
-    join_thread(thA);
-    join_thread(thB);
-    join_thread(thS);
+    httpJoinServers(forkMode, pidA, pidB, pidS, thA, thB, thS, false);
     return true;
 }
 

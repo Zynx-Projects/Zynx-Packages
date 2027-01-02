@@ -2,3 +2,5 @@ dist/
 .work/
 .toolchain/
 *.check.zp
+__pycache__/
+*.pyc

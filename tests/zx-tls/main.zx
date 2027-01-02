@@ -1,8 +1,31 @@
 import "std/io/console";
 import "std/core/mem";
 import "std/core/result";
+import "std/sys/os";
 import "std/sync/thread";
 import "std/time/time";
+
+val int TLS_LINUX_SYS_FORK = 57;
+val int TLS_LINUX_SYS_WAIT4 = 61;
+val int TLS_LINUX_SYS_KILL = 62;
+val int TLS_LINUX_SIGKILL = 9;
+val int TLS_LINUX_EINTR = -4;
+
+fn tlsWaitChildOk(int pid) => bool {
+    if pid <= 0 { return false; }
+    int status = 0;
+    int rc = linux_syscall6(TLS_LINUX_SYS_WAIT4, pid, (&status) as int, 0, 0, 0, 0);
+    while rc == TLS_LINUX_EINTR {
+        rc = linux_syscall6(TLS_LINUX_SYS_WAIT4, pid, (&status) as int, 0, 0, 0, 0);
+    }
+    return rc == pid && (status & 0xFFFFFFFF) == 0;
+}
+
+fn tlsKillAndWait(int pid) => void {
+    if pid <= 0 { return; }
+    linux_syscall6(TLS_LINUX_SYS_KILL, pid, TLS_LINUX_SIGKILL, 0, 0, 0, 0);
+    tlsWaitChildOk(pid);
+}
 import "zx-core" as zx_core;
 import "zx-crypto" as zx_crypto;
 import "zx-net" as zx_net;
@@ -143,6 +166,92 @@ fn runCase(
     cc.addAlpn("http/1.1");
     cc.setPreferredGroup(clientGroup);
     cc.setTimeoutMs(10000);
+
+    // On Linux x64, isolate server in a forked child over loopback TCP to avoid
+    // non-thread-safe bump-slab `alloc` races in Zynx's Linux x64 runtime.
+    bool forkMode = os_id() == OS_LINUX && arch_id() == ARCH_X64;
+    if forkMode {
+        NetListener ln = NetListener();
+        match ln.bind("127.0.0.1:0") { Ok(_) => {}, Err(_) => { return 2; }, }
+        int port = ln.localPort();
+        if port <= 0 { return 2; }
+        int pid = linux_syscall6(TLS_LINUX_SYS_FORK, 0, 0, 0, 0, 0, 0);
+        if pid < 0 { return 2; }
+        if pid == 0 {
+            NetStream srvNet = NetStream();
+            match ln.acceptInto(&srvNet, 10000) {
+                Ok(_) => {},
+                Err(_) => { ln.close(); exit_proc(1); },
+            }
+            ln.close();
+            PipeWrap wSrv = PipeWrap { inner: srvNet.asTransport(), tamperApp: false, tamperedOnce: false };
+            ServerJob sJob = ServerJob {
+                tr: wrapTransport(&wSrv), cfg: &sc, echoBytes: payloadLen,
+                keyUpdate: doKeyUpdate, tamperAfterHs: tamper, dropWithoutCloseNotify: dropNoAlert,
+                ok: false, negotiatedCipher: 0, pw: &wSrv,
+            };
+            serverWorker((&sJob) as *u8);
+            srvNet.close();
+            exit_proc(if sJob.ok { 0 } else { 1 });
+        }
+        ln.close();
+
+        ByteBuf epStr = ByteBuf();
+        epStr.pushStr("127.0.0.1:");
+        epStr.pushInt(port);
+        NetStream cliNet = NetStream();
+        match cliNet.connect(str_from_parts(epStr.data, epStr.len), 10000) {
+            Ok(_) => {},
+            Err(_) => { tlsKillAndWait(pid); return 2; },
+        }
+        PipeWrap wCli = PipeWrap { inner: cliNet.asTransport(), tamperApp: false, tamperedOnce: false };
+        TlsStream cli = TlsStream();
+        bool cliOk = match cli.wrapClient(wrapTransport(&wCli), host, &cc) { Ok(_) => true, Err(_) => false };
+        if !cliOk {
+            cliNet.close();
+            tlsWaitChildOk(pid);
+            return if expectFail { 0 } else { 3 };
+        }
+        if cli.negotiatedAlpn() != "http/1.1" {
+            cli.close(); cliNet.close(); tlsKillAndWait(pid); return 4;
+        }
+        if forceCipher != 0 && cli.negotiatedCipher() != forceCipher {
+            cli.close(); cliNet.close(); tlsKillAndWait(pid); return 5;
+        }
+        if payloadLen > 0 {
+            *u8 tx = allocZeroed<u8>(payloadLen);
+            *u8 rx = allocZeroed<u8>(payloadLen);
+            int i = 0;
+            while i < payloadLen { tx[i] = ((i * 37 + 11) & 0xFF) as u8; i += 1; }
+            bool sendOk = match cli.sendAllRaw(tx, payloadLen) { Ok(_) => true, Err(_) => false };
+            bool recvOk = sendOk && match cli.recvExact(rx, payloadLen) { Ok(_) => true, Err(_) => false };
+            if tamper {
+                free(tx); free(rx); cli.close(); cliNet.close(); tlsWaitChildOk(pid);
+                return if !recvOk { 0 } else { 6 };
+            }
+            if !recvOk || !zx_core::ctEqualRaw(tx, rx, payloadLen) {
+                free(tx); free(rx); cli.close(); cliNet.close(); tlsKillAndWait(pid); return 7;
+            }
+            free(tx); free(rx);
+        }
+        if dropNoAlert {
+            *u8 extra = allocZeroed<u8>(16);
+            bool gotTruncErr = match cli.recvSomeRaw(extra, 16) {
+                Ok(_) => false,
+                Err(e) => match e { UnexpectedEof => true, _ => false },
+            };
+            free(extra);
+            cliNet.close();
+            tlsWaitChildOk(pid);
+            return if gotTruncErr { 0 } else { 8 };
+        }
+        cli.close();
+        cliNet.close();
+        bool srvOk = tlsWaitChildOk(pid);
+        if expectFail { return 9; }
+        if !srvOk { return 10; }
+        return 0;
+    }
 
     MemPipe pipe = MemPipe();
     PipeWrap wa = PipeWrap { inner: pipe.endA(), tamperApp: false, tamperedOnce: false };
