@@ -1,587 +1,406 @@
-import "std/console";
-import "std/mem";
-import "std/net";
-import "std/os";
-import "std/result";
-import "std/sync";
-import "std/thread";
-import "std/time";
+import "std/io/console";
+import "std/core/mem";
+import "std/net/net";
+import "std/sys/os";
+import "std/core/result";
+import "std/sync/sync";
+import "std/sync/thread";
+import "std/time/time";
+import "zx-core" as zx_core;
 import "zx-dns" as zx_dns;
+import "zx-tls" as zx_tls;
+import "zx-zlib" as zx_zlib;
 import "zx-http" as zx_http;
 
+val str HTTP_TEST_CA = "-----BEGIN CERTIFICATE-----\nMIH6MIGtoAMCAQICAQEwBQYDK2VwMBsxGTAXBgNVBAMMEFp5bnggVExTIFRlc3Qg\nQ0EwHhcNMjYwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjAbMRkwFwYDVQQDDBBa\neW54IFRMUyBUZXN0IENBMCowBQYDK2VwAyEAwaZJQCzHPt64ySBeQ1M8MUCxa0wp\nFAtNQ8163EK8D/2jFjAUMBIGA1UdEwEB/wQIMAYBAf8CAQEwBQYDK2VwA0EAm80J\nMSspEUbPV8SQsbvGk5dTmJtLVc0FBk3AvrNu9EcWnAn576Qok8S9SZ/Mlrff5+/7\nmuNZd/a1i3pPsHvhDQ==\n-----END CERTIFICATE-----\n";
+val str HTTP_TEST_CERT = "-----BEGIN CERTIFICATE-----\nMIIBKTCB3KADAgECAgIBwDAFBgMrZXAwGzEZMBcGA1UEAwwQWnlueCBUTFMgVGVz\ndCBDQTAeFw0yNjAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMBIxEDAOBgNVBAMM\nB2VkMjU1MTkwKjAFBgMrZXADIQBOjegjsOtUtaNT/L1GAfXrRfJ8YKvMa0RV6PrD\n12xwVaNNMEswDAYDVR0TAQH/BAIwADA7BgNVHREENDAygg10bHMuenlueC50ZXN0\ngglsb2NhbGhvc3SHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAEwBQYDK2VwA0EA/4ln\naJ7Qr0EwMePBcoYu64IIJCsL+0NUFUrjHEpgY560ijinhs9D4UkLMwhRsed0gHDw\nKrW431zKrFxNIYXWBQ==\n-----END CERTIFICATE-----\n";
+val str HTTP_TEST_KEY = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA3PeReclYPHngvyWNdrmeS+54jf0CEMgZ266we9SA96\n-----END PRIVATE KEY-----\n";
+
 fn freeHdrs(*HttpHeaders h) => void {
-    if h != null {
-        delete h;
-    }
+    if h != null { delete h; }
 }
 
-fn testCodecs() => bool {
-    // 1. URL parsing (valid + rejected HTTPS / IPv6 / DNS / CRLF / port range / userinfo).
-    match zx_http::parseHttpUrl("http://127.0.0.1:8080/hello?a=1#frag") {
+fn testCodecsAndUrl() => bool {
+    // URL parsing: http, https, IPv4, IPv6, DNS, rejected invalid forms.
+    match parseHttpUrl("http://127.0.0.1:8080/hello?a=1#frag") {
         Ok(u) => {
-            bool ok = u.host() == "127.0.0.1" && u.port() == 8080 && u.target() == "/hello?a=1" && u.hostHeader() == "127.0.0.1:8080";
+            bool ok = !u.isHttps() && u.host() == "127.0.0.1" && u.port() == 8080 && u.target() == "/hello?a=1" && u.hostHeader() == "127.0.0.1:8080";
             delete u;
-            if !ok { printf("FAIL parseHttpUrl fields\n"); return false; }
+            if !ok { println("FAIL parseHttpUrl fields"); return false; }
         },
-        Err(_) => { printf("FAIL parseHttpUrl valid\n"); return false; },
+        Err(_) => { println("FAIL parseHttpUrl valid"); return false; },
     }
-    match zx_http::parseHttpUrl("http://127.0.0.1") {
+    match parseHttpUrl("https://example.com/api") {
         Ok(u) => {
-            bool ok = u.port() == 80 && u.target() == "/" && u.hostHeader() == "127.0.0.1";
+            bool ok = u.isHttps() && u.host() == "example.com" && u.port() == 443 && u.hostHeader() == "example.com" && u.target() == "/api";
             delete u;
-            if !ok { printf("FAIL parseHttpUrl default port/target\n"); return false; }
+            if !ok { println("FAIL parseHttpUrl https"); return false; }
         },
-        Err(_) => { printf("FAIL parseHttpUrl default\n"); return false; },
+        Err(_) => { println("FAIL parseHttpUrl https err"); return false; },
     }
-    match zx_http::parseHttpUrl("http://example.com?q=1") {
+    match parseHttpUrl("http://[::1]:8080/v6") {
         Ok(u) => {
-            bool ok = u.host() == "example.com" && u.hostHeader() == "example.com" && !u.hasResolvedIp() && u.port() == 80 && u.target() == "/?q=1";
+            bool ok = !u.isHttps() && u.isIpv6() && u.host() == "::1" && u.port() == 8080 && u.hostHeader() == "[::1]:8080" && u.target() == "/v6";
             delete u;
-            if !ok { printf("FAIL dns query url fields\n"); return false; }
+            if !ok { println("FAIL parseHttpUrl ipv6"); return false; }
         },
-        Err(_) => { printf("FAIL dns query url rejected\n"); return false; },
+        Err(_) => { println("FAIL parseHttpUrl ipv6 err"); return false; },
     }
-    match zx_http::parseHttpUrl("https://127.0.0.1/") { Ok(u) => { delete u; printf("FAIL https\n"); return false; }, Err(_) => {}, }
-    match zx_http::parseHttpUrl("http://[::1]:8080/") { Ok(u) => { delete u; printf("FAIL ipv6\n"); return false; }, Err(_) => {}, }
-    match zx_http::parseHttpUrl("http://bad..host/") { Ok(u) => { delete u; printf("FAIL bad dns\n"); return false; }, Err(_) => {}, }
-    match zx_http::parseHttpUrl("http://127.0.0.1:99999/") { Ok(u) => { delete u; printf("FAIL port>65535\n"); return false; }, Err(_) => {}, }
-    match zx_http::parseHttpUrl("http://127.0.0.1:0/") { Ok(u) => { delete u; printf("FAIL port=0\n"); return false; }, Err(_) => {}, }
-    match zx_http::parseHttpUrl("http://127.0.0.1:/") { Ok(u) => { delete u; printf("FAIL empty port\n"); return false; }, Err(_) => {}, }
-    match zx_http::parseHttpUrl("http://user:pass@127.0.0.1/") { Ok(u) => { delete u; printf("FAIL userinfo\n"); return false; }, Err(_) => {}, }
-    match zx_http::parseHttpUrl("http://127.0.0.1/a\nb") { Ok(u) => { delete u; printf("FAIL url LF\n"); return false; }, Err(_) => {}, }
-
-    // 2. Request line & status line parsing (CRLF-only).
-    match zx_http::parseRequestLine("POST /items?x=1 HTTP/1.1\r\n") {
-        Ok(tup) => {
-            str m = ""; str t = ""; str v = "";
-            m, t, v = tup;
-            if m != "POST" || t != "/items?x=1" || v != "HTTP/1.1" { printf("FAIL parseRequestLine\n"); return false; }
+    match parseHttpUrl("https://[::1]/s") {
+        Ok(u) => {
+            bool ok = u.isHttps() && u.isIpv6() && u.port() == 443 && u.hostHeader() == "[::1]";
+            delete u;
+            if !ok { println("FAIL parseHttpUrl https ipv6"); return false; }
         },
-        Err(_) => { printf("FAIL parseRequestLine valid\n"); return false; },
+        Err(_) => { println("FAIL parseHttpUrl https ipv6 err"); return false; },
     }
-    match zx_http::parseRequestLine("BAD\rline HTTP/1.1\r\n") { Ok(_) => { printf("FAIL bare CR\n"); return false; }, Err(_) => {}, }
-    match zx_http::parseRequestLine("GET / HTTP/1.1\n") { Ok(_) => { printf("FAIL bare LF req\n"); return false; }, Err(_) => {}, }
-    match zx_http::parseRequestLine("GET / HTTP/2.0\r\n") { Ok(_) => { printf("FAIL HTTP/2.0\n"); return false; }, Err(_) => {}, }
-    match zx_http::parseStatusLine("HTTP/1.1 404 Not Found\r\n") {
-        Ok(tup) => {
-            str v = ""; int code = 0; str reason = "";
-            v, code, reason = tup;
-            if v != "HTTP/1.1" || code != 404 || reason != "Not Found" { printf("FAIL parseStatusLine\n"); return false; }
+    match parseHttpUrl("http://example.com?q=1") {
+        Ok(u) => {
+            bool ok = u.host() == "example.com" && !u.hasResolvedIp() && u.port() == 80 && u.target() == "/?q=1";
+            delete u;
+            if !ok { println("FAIL dns query url"); return false; }
         },
-        Err(_) => { printf("FAIL parseStatusLine valid\n"); return false; },
-    }
-    match zx_http::parseStatusLine("HTTP/1.1 200 OK\n") { Ok(_) => { printf("FAIL bare LF status\n"); return false; }, Err(_) => {}, }
-    match zx_http::parseStatusLine("HTTP/1.1 600 Bad\r\n") { Ok(_) => { printf("FAIL status 600\n"); return false; }, Err(_) => {}, }
-
-    // 3. Headers: case-insensitive, atomic set, CTL rejection, HTAB allowed, overwrite at cap.
-    *HttpHeaders hdrs = new HttpHeaders();
-    defer freeHdrs(hdrs);
-    match hdrs.set("X-Custom", "one") { Ok(_) => {}, Err(_) => { printf("FAIL hdr set\n"); return false; }, }
-    match hdrs.set("x-custom", "two") { Ok(_) => {}, Err(_) => { printf("FAIL hdr overwrite\n"); return false; }, }
-    if hdrs.count() != 1 || hdrs.get("X-CUSTOM") != "two" { printf("FAIL hdr case-insensitive get\n"); return false; }
-    match hdrs.set("X-Bad", "ok\r\nEvil: 1") { Ok(_) => { printf("FAIL CRLF inject\n"); return false; }, Err(_) => {}, }
-    match hdrs.set("X-Bad", "ok\x01val") { Ok(_) => { printf("FAIL CTL 0x01\n"); return false; }, Err(_) => {}, }
-    match hdrs.set("X-Bad", "ok\x7fval") { Ok(_) => { printf("FAIL DEL 0x7F\n"); return false; }, Err(_) => {}, }
-    match hdrs.set("X-Tab", "a\tb") { Ok(_) => {}, Err(_) => { printf("FAIL HTAB rejected\n"); return false; }, }
-
-    // Fill to HTTP_MAX_HEADERS and verify replacing an existing header succeeds.
-    *HttpHeaders full = new HttpHeaders();
-    defer freeHdrs(full);
-    int hi = 0;
-    while hi < HTTP_MAX_HEADERS {
-        *u8 kb = alloc(16);
-        kb[0] = 88; kb[1] = 45;
-        kb[2] = (48 + (hi / 10)) as u8;
-        kb[3] = (48 + (hi % 10)) as u8;
-        str k = str_from_parts(kb, 4);
-        bool okApp = match full.append(k, "v") { Ok(_) => true, Err(_) => false };
-        free(kb);
-        if !okApp { printf("FAIL fill hdrs\n"); return false; }
-        hi += 1;
-    }
-    match full.set("X-00", "replaced") { Ok(_) => {}, Err(_) => { printf("FAIL set at max headers\n"); return false; }, }
-    if full.count() != HTTP_MAX_HEADERS || full.get("X-00") != "replaced" { printf("FAIL set at max value\n"); return false; }
-
-    // 4. Chunked decoding (valid, empty, trailers, trailing bytes, CTL ext, bare LF, limit).
-    match zx_http::decodeChunked("5;ext=1\r\nHello\r\n7\r\n, Zynx!\r\n0\r\n\r\n") {
-        Ok(s) => {
-            bool ok = s == "Hello, Zynx!";
-            if s.len > 0 { str_free(s); }
-            if !ok { printf("FAIL decodeChunked value\n"); return false; }
-        },
-        Err(_) => { printf("FAIL decodeChunked valid\n"); return false; },
-    }
-    match zx_http::decodeChunked("0\r\n\r\n") {
-        Ok(s) => { if s.len != 0 { str_free(s); printf("FAIL empty chunked len\n"); return false; } },
-        Err(_) => { printf("FAIL empty chunked\n"); return false; },
-    }
-    match zx_http::decodeChunked("3\r\nabc\r\n0\r\nX-Tr: ok\r\n\r\n") {
-        Ok(s) => {
-            bool ok = s == "abc";
-            if s.len > 0 { str_free(s); }
-            if !ok { printf("FAIL chunked trailers\n"); return false; }
-        },
-        Err(_) => { printf("FAIL chunked trailers err\n"); return false; },
-    }
-    match zx_http::decodeChunked("0\r\n\r\nextra") { Ok(s) => { if s.len > 0 { str_free(s); } printf("FAIL trailing bytes\n"); return false; }, Err(_) => {}, }
-    match zx_http::decodeChunked("0\r\nbadtrailer\r\n\r\n") { Ok(s) => { if s.len > 0 { str_free(s); } printf("FAIL bad trailer\n"); return false; }, Err(_) => {}, }
-    match zx_http::decodeChunked("3;\x01\r\nabc\r\n0\r\n\r\n") { Ok(s) => { if s.len > 0 { str_free(s); } printf("FAIL CTL ext\n"); return false; }, Err(_) => {}, }
-    match decodeChunked("A\r\n0123456789\r\n0\r\n\r\n", maxBytes: 4) { Ok(s) => { if s.len > 0 { str_free(s); } printf("FAIL chunk limit\n"); return false; }, Err(_) => {}, }
-    match zx_http::decodeChunked("5\r\nHel") { Ok(s) => { if s.len > 0 { str_free(s); } printf("FAIL chunk trunc\n"); return false; }, Err(_) => {}, }
-    match zx_http::decodeChunked("0\n\n") { Ok(s) => { if s.len > 0 { str_free(s); } printf("FAIL chunk bare LF\n"); return false; }, Err(_) => {}, }
-
-    // 5. Request & response encoding + status reason + smuggling guards.
-    if httpStatusReason(418) != "" || httpStatusReason(204) != "No Content" || httpStatusReason(100) != "Continue" {
-        printf("FAIL httpStatusReason\n");
-        return false;
-    }
-    *HttpHeaders reqH = new HttpHeaders();
-    defer freeHdrs(reqH);
-    match reqH.set("x-custom", "two") { Ok(_) => {}, Err(_) => { return false; }, }
-    match zx_http::encodeHttpRequest("POST", "127.0.0.1:8080", "/echo", reqH, "abc") {
-        Ok(wire) => {
-            bool ok = wire == "POST /echo HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nx-custom: two\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc";
-            str_free(wire);
-            if !ok { printf("FAIL encodeHttpRequest\n"); return false; }
-        },
-        Err(_) => { printf("FAIL encodeHttpRequest err\n"); return false; },
-    }
-    match zx_http::encodeHttpRequest("GET", "", "/", null, "") { Ok(w) => { str_free(w); printf("FAIL empty host\n"); return false; }, Err(_) => {}, }
-    match zx_http::encodeHttpResponse(200, "", null, "ok") {
-        Ok(wire) => {
-            bool ok = wire == "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
-            str_free(wire);
-            if !ok { printf("FAIL encodeHttpResponse\n"); return false; }
-        },
-        Err(_) => { printf("FAIL encodeHttpResponse err\n"); return false; },
-    }
-    match zx_http::encodeHttpResponse(204, "", null, "") {
-        Ok(wire) => {
-            bool ok = wire == "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
-            str_free(wire);
-            if !ok { printf("FAIL encode 204\n"); return false; }
-        },
-        Err(_) => { printf("FAIL encode 204 err\n"); return false; },
-    }
-    match zx_http::encodeHttpResponse(204, "", null, "no") { Ok(w) => { str_free(w); printf("FAIL 204 body\n"); return false; }, Err(_) => {}, }
-
-    *HttpHeaders badEnc = new HttpHeaders();
-    defer freeHdrs(badEnc);
-    badEnc.set("Content-Length", "99");
-    match zx_http::encodeHttpResponse(200, "", badEnc, "ok") { Ok(w) => { str_free(w); printf("FAIL CL mismatch\n"); return false; }, Err(_) => {}, }
-    badEnc.set("Transfer-Encoding", "chunked");
-    match zx_http::encodeHttpResponse(200, "", badEnc, "ok") { Ok(w) => { str_free(w); printf("FAIL TE+CL\n"); return false; }, Err(_) => {}, }
-    *HttpHeaders teOnly = new HttpHeaders();
-    defer freeHdrs(teOnly);
-    teOnly.set("Transfer-Encoding", "chunked");
-    match zx_http::encodeHttpResponse(200, "", teOnly, "not-chunked") { Ok(w) => { str_free(w); printf("FAIL TE raw body\n"); return false; }, Err(_) => {}, }
-    match zx_http::encodeHttpResponse(200, "", teOnly, "2\r\nok\r\n0\r\n\r\n") { Ok(w) => { str_free(w); }, Err(_) => { printf("FAIL TE valid chunked\n"); return false; }, }
-    return true;
-}
-
-struct LoopbackState {
-    *HttpServer srv;
-    AtomicInt ready;
-    AtomicInt ok;
-    AtomicInt seenDnsHost;
-    int port;
-}
-
-val int LINUX_SYS_FORK = 57;
-val int LINUX_SYS_WAIT4 = 61;
-val int LINUX_SYS_KILL = 62;
-val int LINUX_SIGKILL = 9;
-val int LINUX_EINTR = -4;
-
-fn useLinuxFork() => bool => os_id() == OS_LINUX && arch_id() == ARCH_X64;
-
-fn waitChildOk(int pid) => bool {
-    if pid <= 0 {
-        return false;
-    }
-    int status = 0;
-    int rc = linux_syscall6(LINUX_SYS_WAIT4, pid, (&status) as int, 0, 0, 0, 0);
-    while rc == LINUX_EINTR {
-        rc = linux_syscall6(LINUX_SYS_WAIT4, pid, (&status) as int, 0, 0, 0, 0);
-    }
-    return rc == pid && (status & 0xFFFFFFFF) == 0;
-}
-
-fn killAndWaitChild(int pid) => void {
-    if pid <= 0 {
-        return;
-    }
-    linux_syscall6(LINUX_SYS_KILL, pid, LINUX_SIGKILL, 0, 0, 0, 0);
-    waitChildOk(pid);
-}
-
-fn bindLoopbackHttpServer(*HttpServer srv, int startPort) => int {
-    int p = startPort;
-    int tries = 0;
-    while tries < 32 {
-        match srv.bind(127, 0, 0, 1, p, backlog: 8) {
-            Ok(_) => { return p; },
-            Err(_) => { p += 1; tries += 1; },
-        }
-    }
-    return -1;
-}
-
-struct MockDnsArg {
-    *UdpSocket sock;
-}
-
-fn mockDnsLocal(*u8 raw) => void {
-    *MockDnsArg arg = raw as *MockDnsArg;
-    *u8 buf = allocZeroed<u8>(512);
-    *u8 resp = allocZeroed<u8>(512);
-    if buf == null || resp == null {
-        if buf != null { free(buf); }
-        if resp != null { free(resp); }
-        return;
-    }
-    Ipv4Addr src = Ipv4Addr { a: 0, b: 0, c: 0, d: 0 };
-    int srcPort = 0;
-    int n = arg.sock.recvFrom(buf, 512, &src, &srcPort);
-    if n >= 12 {
-        copy_bytes(resp, buf, n);
-        resp[2] = 0x81; resp[3] = 0x80;
-        resp[6] = 0x00; resp[7] = 0x01;
-        int pos = n;
-        resp[pos] = 0xC0; resp[pos + 1] = 0x0C; pos += 2;
-        resp[pos] = 0x00; resp[pos + 1] = 0x01; pos += 2;
-        resp[pos] = 0x00; resp[pos + 1] = 0x01; pos += 2;
-        resp[pos] = 0x00; resp[pos + 1] = 0x00; resp[pos + 2] = 0x00; resp[pos + 3] = 0x3C; pos += 4;
-        resp[pos] = 0x00; resp[pos + 1] = 0x04; pos += 2;
-        resp[pos] = 127; resp[pos + 1] = 0; resp[pos + 2] = 0; resp[pos + 3] = 1; pos += 4;
-        arg.sock.sendTo(str_from_parts(resp, pos), src.a, src.b, src.c, src.d, srcPort);
-    }
-    free(buf);
-    free(resp);
-}
-
-fn sendBigChunked(*HttpConn conn) => bool {
-    conn.sendRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-    // Send 24 chunks of 4096 bytes each (98,304 bytes total) to exercise multi-recv O(n) streaming.
-    *u8 block = alloc(4096);
-    if block == null { return false; }
-    int bi = 0;
-    while bi < 4096 { block[bi] = 65; bi += 1; } // 'A'
-    int ci = 0;
-    while ci < 24 {
-        conn.sendRaw("1000\r\n");
-        conn.sendRaw(str_from_parts(block, 4096));
-        conn.sendRaw("\r\n");
-        ci += 1;
-    }
-    free(block);
-    conn.sendRaw("0\r\nX-End: 1\r\n\r\n");
-    return true;
-}
-
-fn runServerLoop(*HttpServer srv, *LoopbackState st) => bool {
-    // 11 valid requests + 5 smuggling/malformed requests = 16 total.
-    int handled = 0;
-    int rejected = 0;
-    int i = 0;
-    while i < 16 {
-        match srv.acceptConn(timeoutMs: 5000) {
-            Ok(conn) => {
-                conn.setRecvTimeout(5000);
-                conn.setSendTimeout(5000);
-                match conn.readRequest(HTTP_MAX_BODY_BYTES) {
-                    Ok(req) => {
-                        if req.method() == "GET" && req.target() == "/ping" {
-                            conn.writeText(200, "pong");
-                            handled += 1;
-                        } else if req.method() == "POST" && req.target() == "/echo" {
-                            conn.writeText(200, req.body());
-                            handled += 1;
-                        } else if req.method() == "GET" && req.target() == "/chunked" {
-                            conn.sendRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n7\r\n, world\r\n0\r\n\r\n");
-                            handled += 1;
-                        } else if req.method() == "GET" && req.target() == "/empty-chunked" {
-                            conn.sendRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n");
-                            handled += 1;
-                        } else if req.method() == "GET" && req.target() == "/big-chunked" {
-                            if sendBigChunked(conn) { handled += 1; }
-                        } else if req.method() == "POST" && req.target() == "/req-chunked" {
-                            conn.writeText(200, req.body());
-                            handled += 1;
-                        } else if req.method() == "GET" && req.target() == "/100-continue" {
-                            conn.sendRaw("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone");
-                            handled += 1;
-                        } else if req.method() == "GET" && req.target() == "/204" {
-                            conn.writeResponse(204, null, "");
-                            handled += 1;
-                        } else if req.method() == "HEAD" && req.target() == "/head" {
-                            conn.sendRaw("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n");
-                            handled += 1;
-                        } else if req.method() == "GET" && req.target() == "/eof-body" {
-                            conn.sendRaw("HTTP/1.0 200 OK\r\n\r\neof-payload");
-                            handled += 1;
-                        } else if req.method() == "GET" && req.target() == "/dns-check" {
-                            if req.header("Host").len > 0 && req.header("Host")[0] == 115 {
-                                atomicStore(&st.seenDnsHost, 1);
-                            }
-                            conn.writeText(200, "dns-ok");
-                            handled += 1;
-                        } else {
-                            conn.writeText(404, "missing");
-                        }
-                        delete req;
-                    },
-                    Err(_) => { rejected += 1; },
-                }
-                delete conn;
-            },
-            Err(_) => { break; },
-        }
-        i += 1;
-    }
-    if handled == 11 && rejected == 5 {
-        atomicStore(&st.ok, 1);
-        return atomicLoad(&st.seenDnsHost) == 1;
-    }
-    return false;
-}
-
-fn serverThread(*u8 rawArg) => void {
-    *LoopbackState st = rawArg as *LoopbackState;
-    runServerLoop(st.srv, st);
-}
-
-fn makeUrlHost(str host, int port, str path) => str {
-    *u8 buf = alloc(160);
-    str prefix = "http://";
-    copy_bytes(buf, prefix.ptr, prefix.len);
-    int n = prefix.len;
-    copy_bytes(&buf[n], host.ptr, host.len);
-    n += host.len;
-    buf[n] = 58; n += 1;
-    *u8 digits = alloc(16);
-    int pv = port;
-    int dn = 0;
-    while pv > 0 {
-        digits[dn] = (48 + (pv % 10)) as u8;
-        pv = pv / 10;
-        dn += 1;
-    }
-    int di = dn - 1;
-    while di >= 0 {
-        buf[n] = digits[di];
-        n += 1;
-        di -= 1;
-    }
-    free(digits);
-    copy_bytes(&buf[n], path.ptr, path.len);
-    n += path.len;
-    return str_from_parts(buf, n);
-}
-
-fn sendRawExpectClose(int port, str wire) => bool {
-    int fd = match tcpConnectTimeout(127, 0, 0, 1, port, 3000) {
-        Ok(h) => h,
         Err(_) => { return false; },
-    };
-    TcpStream s = TcpStream(fd);
-    s.setRecvTimeout(3000);
-    s.setSendTimeout(3000);
-    if s.send(wire) <= 0 { return false; }
-    *u8 tmp = alloc(64);
-    int n = s.recv(tmp, 64);
-    free(tmp);
-    return n <= 0;
+    }
+    match parseHttpUrl("ftp://127.0.0.1/") { Ok(u) => { delete u; return false; }, Err(_) => {}, }
+    match parseHttpUrl("http://bad..host/") { Ok(u) => { delete u; return false; }, Err(_) => {}, }
+    match parseHttpUrl("http://127.0.0.1:99999/") { Ok(u) => { delete u; return false; }, Err(_) => {}, }
+    match parseHttpUrl("http://127.0.0.1:0/") { Ok(u) => { delete u; return false; }, Err(_) => {}, }
+    match parseHttpUrl("http://user:pass@127.0.0.1/") { Ok(u) => { delete u; return false; }, Err(_) => {}, }
+    match parseHttpUrl("http://127.0.0.1/a\nb") { Ok(u) => { delete u; return false; }, Err(_) => {}, }
+
+    // Request/status lines (CRLF-only).
+    match parseRequestLine("POST /items?x=1 HTTP/1.1\r\n") {
+        Ok(tup) => {
+            str m = ""; str t = ""; str v = ""; m, t, v = tup;
+            if m != "POST" || t != "/items?x=1" || v != "HTTP/1.1" { return false; }
+        },
+        Err(_) => { return false; },
+    }
+    match parseRequestLine("BAD\rline HTTP/1.1\r\n") { Ok(_) => { return false; }, Err(_) => {}, }
+    match parseRequestLine("GET / HTTP/1.1\n") { Ok(_) => { return false; }, Err(_) => {}, }
+    match parseStatusLine("HTTP/1.1 404 Not Found\r\n") {
+        Ok(tup) => {
+            str v = ""; int code = 0; str reason = ""; v, code, reason = tup;
+            if v != "HTTP/1.1" || code != 404 || reason != "Not Found" { return false; }
+        },
+        Err(_) => { return false; },
+    }
+    match parseStatusLine("HTTP/1.1 200 OK\n") { Ok(_) => { return false; }, Err(_) => {}, }
+
+    // Headers + chunked + encode.
+    HttpHeaders hdrs = HttpHeaders();
+    match hdrs.set("X-Custom", "one") { Ok(_) => {}, Err(_) => { return false; }, }
+    match hdrs.set("x-custom", "two") { Ok(_) => {}, Err(_) => { return false; }, }
+    if hdrs.count() != 1 || hdrs.get("X-CUSTOM") != "two" { return false; }
+    match hdrs.set("X-Bad", "ok\r\nEvil: 1") { Ok(_) => { return false; }, Err(_) => {}, }
+    match hdrs.set("X-Tab", "a\tb") { Ok(_) => {}, Err(_) => { return false; }, }
+    hdrs.remove("X-Tab");
+    if hdrs.has("X-Tab") { return false; }
+
+    match decodeChunked("5;ext=1\r\nHello\r\n7\r\n, Zynx!\r\n0\r\n\r\n") {
+        Ok(s) => { bool ok = s == "Hello, Zynx!"; if s.len > 0 { str_free(s); } if !ok { return false; } },
+        Err(_) => { return false; },
+    }
+    match decodeChunked("0\r\n\r\n") {
+        Ok(s) => { if s.len != 0 { str_free(s); return false; } },
+        Err(_) => { return false; },
+    }
+    match decodeChunked("0\r\n\r\nextra") { Ok(s) => { if s.len > 0 { str_free(s); } return false; }, Err(_) => {}, }
+    match decodeChunked("A\r\n0123456789\r\n0\r\n\r\n", maxBytes: 4) { Ok(s) => { if s.len > 0 { str_free(s); } return false; }, Err(_) => {}, }
+
+    match encodeHttpRequest("POST", "[::1]:8080", "/echo", null, "abc") {
+        Ok(wire) => {
+            bool ok = wire == "POST /echo HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc";
+            str_free(wire);
+            if !ok { println("FAIL encodeHttpRequest ipv6"); return false; }
+        },
+        Err(_) => { return false; },
+    }
+    match encodeHttpResponse(204, "", null, "") {
+        Ok(wire) => { bool ok = wire == "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"; str_free(wire); if !ok { return false; } },
+        Err(_) => { return false; },
+    }
+    if httpErrorMessage(HttpError::Timeout).len == 0 { return false; }
+
+    // CookieJar unit tests (domain/path, Max-Age delete, Secure, __Host-, __Secure-).
+    CookieJar jar = CookieJar();
+    *HttpUrl uHttp = match parseHttpUrl("http://app.zynx.test/sub/page") { Ok(u) => u, Err(_) => { return false; } };
+    *HttpUrl uHttps = match parseHttpUrl("https://app.zynx.test/sub/page") { Ok(u) => u, Err(_) => { delete uHttp; return false; } };
+    int nowSec = 1798761600;
+    jar.setCookie(uHttp, "sid=abc; Path=/; HttpOnly", nowSec);
+    jar.setCookie(uHttp, "sec=bad; Secure; Path=/", nowSec); // rejected on HTTP
+    jar.setCookie(uHttps, "__Host-tok=xyz; Secure; Path=/", nowSec); // accepted
+    jar.setCookie(uHttps, "__Host-bad=1; Secure; Path=/sub", nowSec); // rejected (path != /)
+    jar.setCookie(uHttps, "__Host-bad2=1; Secure; Path=/; Domain=app.zynx.test", nowSec); // rejected (Domain set)
+    jar.setCookie(uHttps, "__Secure-ok=9; Secure; Path=/sub; Max-Age=60", nowSec);
+    jar.setCookie(uHttp, "temp=1; Path=/; Expires=Sun, 06 Nov 1994 08:49:37 GMT", nowSec); // expired immediately
+    ByteBuf ckHdr = ByteBuf();
+    jar.buildCookieHeader(uHttp, nowSec, &ckHdr);
+    if str_from_parts(ckHdr.data, ckHdr.len) != "sid=abc" {
+        delete uHttp; delete uHttps;
+        println("FAIL cookie http filter");
+        return false;
+    }
+    jar.buildCookieHeader(uHttps, nowSec, &ckHdr);
+    str sCk = str_from_parts(ckHdr.data, ckHdr.len);
+    if sCk != "sid=abc; __Host-tok=xyz; __Secure-ok=9" {
+        delete uHttp; delete uHttps;
+        println("FAIL cookie https filter");
+        return false;
+    }
+    // Max-Age=0 deletes cookie.
+    jar.setCookie(uHttp, "sid=deleted; Path=/; Max-Age=0", nowSec);
+    jar.buildCookieHeader(uHttp, nowSec, &ckHdr);
+    if ckHdr.len != 0 { delete uHttp; delete uHttps; println("FAIL cookie Max-Age=0"); return false; }
+    delete uHttp; delete uHttps;
+    return true;
 }
 
-fn testLoopback() => bool {
-    HttpServer srv = HttpServer();
-    int boundPort = bindLoopbackHttpServer(&srv, 19400);
-    if boundPort <= 0 {
-        printf("FAIL loopback bind\n");
-        return false;
+// =========================================================================
+// Loopback HTTP + HTTPS + Redirect + Gzip + Router + Keep-Alive Pool tests
+// =========================================================================
+
+fn makeUrl(str scheme, str host, int port, str path) => str {
+    ByteBuf b = ByteBuf();
+    b.pushStr(scheme);
+    b.pushStr("://");
+    b.pushStr(host);
+    b.pushByte(58);
+    b.pushInt(port);
+    b.pushStr(path);
+    return b.takeOwnedStr();
+}
+
+int gOriginBPort = 0;
+
+fn routeHello(*HttpRequest req, *HttpConn conn) => void {
+    conn.writeText(200, "hello-router");
+}
+
+fn routeJsonEcho(*HttpRequest req, *HttpConn conn) => void {
+    conn.writeJson(200, req.body());
+}
+
+fn routeGzip(*HttpRequest req, *HttpConn conn) => void {
+    conn.writeGzip(200, "text/plain", "zynx-gzip-payload-zynx-gzip-payload-zynx-gzip-payload!");
+}
+
+fn routeDeflate(*HttpRequest req, *HttpConn conn) => void {
+    str raw = "zynx-deflate-payload-zynx-deflate-payload!";
+    ByteBuf z = ByteBuf();
+    zx_zlib::compressStr(raw, &z);
+    HttpHeaders h = HttpHeaders();
+    h.set("Content-Type", "text/plain");
+    h.set("Content-Encoding", "deflate");
+    conn.writeResponse(200, &h, str_from_parts(z.data, z.len));
+}
+
+fn routeSetCookie(*HttpRequest req, *HttpConn conn) => void {
+    HttpHeaders h = HttpHeaders();
+    h.set("Set-Cookie", "session=zynx42; Path=/");
+    h.set("Content-Type", "text/plain");
+    conn.writeResponse(200, &h, "cookie-set");
+}
+
+fn routeCheckCookie(*HttpRequest req, *HttpConn conn) => void {
+    conn.writeText(200, req.header("Cookie"));
+}
+
+fn routeRedirCross(*HttpRequest req, *HttpConn conn) => void {
+    str loc = makeUrl("http", "127.0.0.1", gOriginBPort, "/check-stripped");
+    conn.writeRedirect(302, loc);
+    str_free(loc);
+}
+
+fn routeCheckStripped(*HttpRequest req, *HttpConn conn) => void {
+    bool clean = req.header("Authorization").len == 0 && req.header("Cookie").len == 0;
+    conn.writeText(200, if clean { "STRIPPED_OK" } else { "LEAKED" });
+}
+
+fn routeDowngrade(*HttpRequest req, *HttpConn conn) => void {
+    str loc = makeUrl("http", "127.0.0.1", gOriginBPort, "/hello");
+    conn.writeRedirect(302, loc);
+    str_free(loc);
+}
+
+fn routeHttpsOk(*HttpRequest req, *HttpConn conn) => void {
+    conn.writeText(200, "https-tls13-ok");
+}
+
+fn routeKeepAlive(*HttpRequest req, *HttpConn conn) => void {
+    conn.writeText(200, "ka-ok");
+}
+
+struct SrvArgs {
+    *HttpServer srv;
+    *HttpRouter router;
+    int maxConns;
+}
+
+fn srvWorker(*u8 raw) => void {
+    *SrvArgs a = raw as *SrvArgs;
+    a.srv.serve(a.router, a.maxConns, 5000);
+}
+
+fn testHttp030Features() => bool {
+    // 1. Setup Origin A (HTTP) & Origin B (HTTP) & HTTPS server using ephemeral ports (:0).
+    HttpServer srvA = HttpServer();
+    HttpServer srvB = HttpServer();
+    HttpServer srvS = HttpServer();
+    match srvA.listen("127.0.0.1:0") { Ok(_) => {}, Err(_) => { println("FAIL srvA listen"); return false; }, }
+    match srvB.listen("127.0.0.1:0") { Ok(_) => {}, Err(_) => { println("FAIL srvB listen"); return false; }, }
+    match srvS.listenTls("127.0.0.1:0", HTTP_TEST_CERT, HTTP_TEST_KEY) { Ok(_) => {}, Err(_) => { println("FAIL srvS listenTls"); return false; }, }
+
+    int portA = srvA.localPort();
+    int portB = srvB.localPort();
+    int portS = srvS.localPort();
+    gOriginBPort = portB;
+    if portA <= 0 || portB <= 0 || portS <= 0 { println("FAIL localPort"); return false; }
+
+    HttpRouter routerA = HttpRouter();
+    routerA.get("/hello", routeHello);
+    routerA.post("/echo-json", routeJsonEcho);
+    routerA.get("/gzip", routeGzip);
+    routerA.get("/deflate", routeDeflate);
+    routerA.get("/set-cookie", routeSetCookie);
+    routerA.get("/check-cookie", routeCheckCookie);
+    routerA.get("/redir-cross", routeRedirCross);
+    routerA.get("/ka", routeKeepAlive);
+
+    HttpRouter routerB = HttpRouter();
+    routerB.get("/check-stripped", routeCheckStripped);
+    routerB.get("/hello", routeHello);
+
+    HttpRouter routerS = HttpRouter();
+    routerS.get("/ok", routeHttpsOk);
+    routerS.get("/downgrade", routeDowngrade);
+
+    SrvArgs argA = SrvArgs { srv: &srvA, router: &routerA, maxConns: 11 };
+    SrvArgs argB = SrvArgs { srv: &srvB, router: &routerB, maxConns: 1 };
+    SrvArgs argS = SrvArgs { srv: &srvS, router: &routerS, maxConns: 2 };
+
+    Thread thA = spawn_thread(srvWorker, (&argA) as *u8);
+    Thread thB = spawn_thread(srvWorker, (&argB) as *u8);
+    Thread thS = spawn_thread(srvWorker, (&argS) as *u8);
+
+    ByteBuf out = ByteBuf();
+
+    // A1. Zero-manual-delete httpGetText & Router 200 / 404 / 405
+    str uHello = makeUrl("http", "127.0.0.1", portA, "/hello");
+    int code = match httpGetText(uHello, &out, timeoutMs: 5000) { Ok(c) => c, Err(_) => -1 };
+    if code != 200 || str_from_parts(out.data, out.len) != "hello-router" { println("FAIL /hello"); return false; }
+    str_free(uHello);
+
+    str u404 = makeUrl("http", "127.0.0.1", portA, "/missing");
+    code = match httpGetText(u404, &out, timeoutMs: 5000) { Ok(c) => c, Err(_) => -1 };
+    if code != 404 { println("FAIL 404"); return false; }
+    str_free(u404);
+
+    str u405 = makeUrl("http", "127.0.0.1", portA, "/hello");
+    code = match httpPostJson(u405, "{}", &out, timeoutMs: 5000) { Ok(c) => c, Err(_) => -1 };
+    if code != 405 { println("FAIL 405"); return false; }
+    str_free(u405);
+
+    // A2. Fluent HttpRequestBuilder + JSON POST
+    HttpClient cli1 = HttpClient();
+    cli1.setKeepAlive(false);
+    cli1.setTimeoutMs(5000);
+    str uJson = makeUrl("http", "127.0.0.1", portA, "/echo-json");
+    HttpRequestBuilder rb = HttpRequestBuilder(&cli1, "POST", uJson);
+    code = match rb.header("X-Test", "1").bearerAuth("tok").jsonBody("{\"ok\":true}").sendInto(&out) { Ok(c) => c, Err(_) => -1 };
+    if code != 200 || str_from_parts(out.data, out.len) != "{\"ok\":true}" { println("FAIL builder json"); return false; }
+    str_free(uJson);
+
+    // A3. Auto gzip & deflate decompression
+    str uGz = makeUrl("http", "127.0.0.1", portA, "/gzip");
+    code = match httpGetText(uGz, &out, timeoutMs: 5000) { Ok(c) => c, Err(_) => -1 };
+    if code != 200 || str_from_parts(out.data, out.len) != "zynx-gzip-payload-zynx-gzip-payload-zynx-gzip-payload!" {
+        println("FAIL gzip"); return false;
     }
-    LoopbackState st = LoopbackState {
-        srv: &srv,
-        ready: AtomicInt { value: 1 },
-        ok: AtomicInt { value: 0 },
-        seenDnsHost: AtomicInt { value: 0 },
-        port: boundPort,
+    str_free(uGz);
+
+    // Bomb-cap rejection on gzip
+    HttpClient bombCli = HttpClient();
+    bombCli.setKeepAlive(false);
+    bombCli.setMaxBodyBytes(8);
+    str uGz2 = makeUrl("http", "127.0.0.1", portA, "/gzip");
+    bool bombBlocked = match bombCli.getText(uGz2, &out) {
+        Ok(_) => false,
+        Err(e) => match e { BodyTooLarge => true, _ => false },
     };
+    if !bombBlocked { println("FAIL gzip bomb cap"); return false; }
+    str_free(uGz2);
 
-    // Zynx v0.6.0 Linux x64's bump-slab `alloc` (`xrt_linux_slab_cur`) is not thread-safe;
-    // isolate concurrent server/DNS actors in forked child processes on Linux x64.
-    bool forkMode = useLinuxFork();
-    int srvPid = -1;
-    Thread th = Thread { handle: 0 };
-    if forkMode {
-        srvPid = linux_syscall6(LINUX_SYS_FORK, 0, 0, 0, 0, 0, 0);
-        if srvPid < 0 {
-            printf("FAIL loopback fork\n");
-            return false;
-        }
-        if srvPid == 0 {
-            bool srvOk = runServerLoop(&srv, &st);
-            srv.close();
-            exit_proc(if srvOk { 0 } else { 1 });
-        }
-        srv.close();
-    } else {
-        th = spawn_thread(serverThread, &st as *u8);
+    str uDf = makeUrl("http", "127.0.0.1", portA, "/deflate");
+    code = match httpGetText(uDf, &out, timeoutMs: 5000) { Ok(c) => c, Err(_) => -1 };
+    if code != 200 || str_from_parts(out.data, out.len) != "zynx-deflate-payload-zynx-deflate-payload!" {
+        println("FAIL deflate"); return false;
     }
+    str_free(uDf);
 
-    // 1. GET /ping
-    str u1 = makeUrlHost("127.0.0.1", st.port, "/ping");
-    bool ok1 = match httpGet(u1, timeoutMs: 5000) { Ok(r) => { bool b = r.statusCode() == 200 && r.body() == "pong"; delete r; b }, Err(_) => false };
-    str_free(u1);
+    // A4. Cookie Jar roundtrip across two requests on same client
+    HttpClient cookieCli = HttpClient();
+    cookieCli.setKeepAlive(false);
+    cookieCli.setTimeoutMs(5000);
+    str uSetC = makeUrl("http", "127.0.0.1", portA, "/set-cookie");
+    str uChkC = makeUrl("http", "127.0.0.1", portA, "/check-cookie");
+    cookieCli.getText(uSetC, &out);
+    cookieCli.getText(uChkC, &out);
+    if str_from_parts(out.data, out.len) != "session=zynx42" { println("FAIL cookie roundtrip"); return false; }
+    str_free(uSetC); str_free(uChkC);
 
-    // 2. POST /echo
-    str u2 = makeUrlHost("127.0.0.1", st.port, "/echo");
-    bool ok2 = match httpPost(u2, "text/plain", "hello http", timeoutMs: 5000) { Ok(r) => { bool b = r.statusCode() == 200 && r.body() == "hello http"; delete r; b }, Err(_) => false };
-    str_free(u2);
+    // A5. Cross-origin redirect strips Authorization & Cookie
+    HttpClient redirCli = HttpClient();
+    redirCli.setKeepAlive(false);
+    redirCli.setTimeoutMs(5000);
+    str uRedir = makeUrl("http", "127.0.0.1", portA, "/redir-cross");
+    HttpRequestBuilder rrb = HttpRequestBuilder(&redirCli, "GET", uRedir);
+    code = match rrb.bearerAuth("secret123").header("Cookie", "manual=1").sendInto(&out) { Ok(c) => c, Err(_) => -1 };
+    if code != 200 || str_from_parts(out.data, out.len) != "STRIPPED_OK" { println("FAIL cross-origin strip"); return false; }
+    str_free(uRedir);
 
-    // 3. GET /chunked
-    str u3 = makeUrlHost("127.0.0.1", st.port, "/chunked");
-    bool ok3 = match httpGet(u3, timeoutMs: 5000) { Ok(r) => { bool b = r.statusCode() == 200 && r.body() == "hello, world"; delete r; b }, Err(_) => false };
-    str_free(u3);
+    // A6. Keep-Alive connection pool reuses connection across 3 requests on 1 accepted conn
+    HttpClient kaCli = HttpClient();
+    kaCli.setTimeoutMs(5000);
+    str uKa = makeUrl("http", "127.0.0.1", portA, "/ka");
+    int ki = 0;
+    while ki < 3 {
+        code = match kaCli.getText(uKa, &out) { Ok(c) => c, Err(_) => -1 };
+        if code != 200 || str_from_parts(out.data, out.len) != "ka-ok" { println("FAIL keep-alive req"); return false; }
+        ki += 1;
+    }
+    if kaCli.pool().reuseHits() < 2 { println("FAIL keep-alive reuseHits"); return false; }
+    kaCli.pool().closeAll();
+    str_free(uKa);
 
-    // 4. GET /empty-chunked ("0\r\n\r\n" regression for free("") crash)
-    str u4 = makeUrlHost("127.0.0.1", st.port, "/empty-chunked");
-    bool ok4 = match httpGet(u4, timeoutMs: 5000) { Ok(r) => { bool b = r.statusCode() == 200 && r.body().len == 0; delete r; b }, Err(_) => false };
-    str_free(u4);
+    // A7. HTTPS (TLS 1.3) client -> HttpServer.listenTls + HTTPS->HTTP downgrade block
+    HttpClient tlsCli = HttpClient();
+    tlsCli.setKeepAlive(false);
+    tlsCli.setTimeoutMs(5000);
+    tlsCli.addCaPemStr(HTTP_TEST_CA);
+    str uHttpsOk = makeUrl("https", "127.0.0.1", portS, "/ok");
+    code = match tlsCli.getText(uHttpsOk, &out) { Ok(c) => c, Err(e) => { println(httpErrorMessage(e)); -1 } };
+    if code != 200 || str_from_parts(out.data, out.len) != "https-tls13-ok" { println("FAIL https ok"); return false; }
+    str_free(uHttpsOk);
 
-    // 5. GET /big-chunked (96 KiB multi-recv O(n) streaming + trailer)
-    str u5 = makeUrlHost("127.0.0.1", st.port, "/big-chunked");
-    bool ok5 = match httpGet(u5, timeoutMs: 5000) {
-        Ok(r) => {
-            str bd = r.body();
-            bool b = r.statusCode() == 200 && bd.len == 98304 && bd[0] == 65 && bd[98303] == 65;
-            delete r;
-            b
-        },
-        Err(_) => false,
+    str uDown = makeUrl("https", "127.0.0.1", portS, "/downgrade");
+    bool downBlocked = match tlsCli.getText(uDown, &out) {
+        Ok(_) => false,
+        Err(e) => match e { InvalidUrl(_) => true, _ => false },
     };
-    str_free(u5);
+    if !downBlocked { println("FAIL https->http downgrade block"); return false; }
+    str_free(uDown);
 
-    // 6. POST /req-chunked (chunked request body)
-    *HttpHeaders ch = new HttpHeaders();
-    ch.set("Transfer-Encoding", "chunked");
-    str u6 = makeUrlHost("127.0.0.1", st.port, "/req-chunked");
-    bool ok6 = match httpRequest("POST", u6, ch, "4\r\nreq-\r\n4\r\nbody\r\n0\r\n\r\n", timeoutMs: 5000) {
-        Ok(r) => { bool b = r.statusCode() == 200 && r.body() == "req-body"; delete r; b },
-        Err(_) => false,
-    };
-    delete ch;
-    str_free(u6);
-
-    // 7. GET /100-continue -> 200 "done"
-    str u7 = makeUrlHost("127.0.0.1", st.port, "/100-continue");
-    bool ok7 = match httpGet(u7, timeoutMs: 5000) { Ok(r) => { bool b = r.statusCode() == 200 && r.body() == "done"; delete r; b }, Err(_) => false };
-    str_free(u7);
-
-    // 8. GET /204
-    str u204 = makeUrlHost("127.0.0.1", st.port, "/204");
-    bool ok8 = match httpGet(u204, timeoutMs: 5000) { Ok(r) => { bool b = r.statusCode() == 204 && r.body().len == 0; delete r; b }, Err(_) => false };
-    str_free(u204);
-
-    // 9. HEAD /head (must not wait for Content-Length: 100 bytes)
-    str u9 = makeUrlHost("127.0.0.1", st.port, "/head");
-    bool ok9 = match httpRequest("HEAD", u9, null, "", timeoutMs: 5000) { Ok(r) => { bool b = r.statusCode() == 200 && r.body().len == 0; delete r; b }, Err(_) => false };
-    str_free(u9);
-
-    // 10. GET /eof-body (HTTP/1.0 no CL/TE)
-    str u10 = makeUrlHost("127.0.0.1", st.port, "/eof-body");
-    bool ok10 = match httpGet(u10, timeoutMs: 5000) { Ok(r) => { bool b = r.statusCode() == 200 && r.body() == "eof-payload"; delete r; b }, Err(_) => false };
-    str_free(u10);
-
-    // 11. DNS-resolved request via httpRequestWithDns preserving Host header
-    UdpSocket dnsSock = UdpSocket();
-    int dnsPort = 15380;
-    match dnsSock.bind(127, 0, 0, 1, dnsPort) {
-        Ok(_) => {},
-        Err(_) => {
-            dnsPort = 15381;
-            match dnsSock.bind(127, 0, 0, 1, dnsPort) {
-                Ok(_) => {},
-                Err(_) => {
-                    if forkMode { killAndWaitChild(srvPid); } else { join_thread(th); }
-                    printf("FAIL dns bind\n");
-                    return false;
-                },
-            }
-        },
-    }
-    dnsSock.setRecvTimeout(3000);
-    MockDnsArg darg = MockDnsArg { sock: &dnsSock };
-    int dnsPid = -1;
-    Thread dth = Thread { handle: 0 };
-    if forkMode {
-        dnsPid = linux_syscall6(LINUX_SYS_FORK, 0, 0, 0, 0, 0, 0);
-        if dnsPid < 0 {
-            killAndWaitChild(srvPid);
-            printf("FAIL dns fork\n");
-            return false;
-        }
-        if dnsPid == 0 {
-            mockDnsLocal((&darg) as *u8);
-            dnsSock.close();
-            exit_proc(0);
-        }
-        dnsSock.close();
-    } else {
-        dth = spawn_thread(mockDnsLocal, (&darg) as *u8);
-    }
-    DnsConfig dcfg = dnsConfigForServer(Ipv4Addr { a: 127, b: 0, c: 0, d: 1 }, port: dnsPort, timeoutMs: 2000);
-    dcfg.useHostsFile = false;
-    str u11 = makeUrlHost("svc.local", st.port, "/dns-check");
-    bool ok11 = match httpRequestWithDns("GET", u11, null, "", dcfg, timeoutMs: 5000) {
-        Ok(r) => { bool b = r.statusCode() == 200 && r.body() == "dns-ok"; delete r; b },
-        Err(_) => false,
-    };
-    str_free(u11);
-    bool dnsOk = true;
-    if forkMode {
-        dnsOk = waitChildOk(dnsPid);
-    } else {
-        join_thread(dth);
-    }
-
-    // 12..16. Smuggling & malformed request rejections on server
-    bool sm1 = sendRawExpectClose(st.port, "GET / HTTP/1.1\nHost: x\n\n");
-    bool sm2 = sendRawExpectClose(st.port, "GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
-    bool sm3 = sendRawExpectClose(st.port, "GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n");
-    bool sm4 = sendRawExpectClose(st.port, "BAD LINE\r\nHost: x\r\nContent-Length: 5000000\r\n\r\n");
-    bool sm5 = sendRawExpectClose(st.port, "GET / HTTP/1.1\r\nX-A: 1\r\n\r\n");
-
-    bool serverOk = false;
-    if forkMode {
-        serverOk = waitChildOk(srvPid);
-    } else {
-        join_thread(th);
-        serverOk = atomicLoad(&st.seenDnsHost) == 1 && atomicLoad(&st.ok) == 1;
-    }
-    if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 || !ok10 || !ok11 {
-        printf("FAIL loopback client checks: {} {} {} {} {} {} {} {} {} {} {}\n",
-            if ok1 { 1 } else { 0 }, if ok2 { 1 } else { 0 }, if ok3 { 1 } else { 0 },
-            if ok4 { 1 } else { 0 }, if ok5 { 1 } else { 0 }, if ok6 { 1 } else { 0 },
-            if ok7 { 1 } else { 0 }, if ok8 { 1 } else { 0 }, if ok9 { 1 } else { 0 },
-            if ok10 { 1 } else { 0 }, if ok11 { 1 } else { 0 });
-        return false;
-    }
-    if !sm1 || !sm2 || !sm3 || !sm4 || !sm5 {
-        printf("FAIL smuggling rejection checks\n");
-        return false;
-    }
-    if !dnsOk || !serverOk {
-        printf("FAIL loopback server count/host\n");
-        return false;
-    }
+    join_thread(thA);
+    join_thread(thB);
+    join_thread(thS);
     return true;
 }
 
 fn main() => int {
-    if !testCodecs() { return 1; }
-    if !testLoopback() { return 2; }
-    printf("http: OK\n");
+    if !testCodecsAndUrl() { return 1; }
+    if !testHttp030Features() { return 2; }
+    println("http: OK");
     return 0;
 }

@@ -1,0 +1,389 @@
+//! RFC 6265 HTTP Cookie Jar (`Domain`, `Path`, `Expires`, `Max-Age`, `Secure`,
+//! `HttpOnly`, `SameSite`, and `__Host-` / `__Secure-` prefix enforcement).
+
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+import "./headers";
+import "./url";
+
+val int HTTP_MAX_COOKIES = 256;
+
+class CookieEntry {
+    pub ByteBuf name;
+    pub ByteBuf value;
+    pub ByteBuf domain;
+    pub ByteBuf path;
+    pub bool hostOnly;
+    pub bool secure;
+    pub bool httpOnly;
+    pub bool hasExpiry;
+    pub int expiresAtSec;
+
+    pub CookieEntry() {
+        this.name = ByteBuf();
+        this.value = ByteBuf();
+        this.domain = ByteBuf();
+        this.path = ByteBuf();
+        this.hostOnly = true;
+        this.secure = false;
+        this.httpOnly = false;
+        this.hasExpiry = false;
+        this.expiresAtSec = 0;
+    }
+
+    pub fn nameStr() => str => if this.name.len > 0 { str_from_parts(this.name.data, this.name.len) } else { "" };
+    pub fn valueStr() => str => if this.value.len > 0 { str_from_parts(this.value.data, this.value.len) } else { "" };
+    pub fn domainStr() => str => if this.domain.len > 0 { str_from_parts(this.domain.data, this.domain.len) } else { "" };
+    pub fn pathStr() => str => if this.path.len > 0 { str_from_parts(this.path.data, this.path.len) } else { "/" };
+}
+
+fn cookiePushLower(*ByteBuf out, str s) => void {
+    out.clear();
+    int i = 0;
+    while i < s.len {
+        out.pushByte(zx_core::asciiToLower(s[i]));
+        i += 1;
+    }
+}
+
+fn cookieDomainMatches(str reqHostLower, str cookieDom, bool hostOnly) => bool {
+    if hostOnly {
+        return zx_core::asciiEqIgnoreCase(reqHostLower, cookieDom);
+    }
+    if zx_core::asciiEqIgnoreCase(reqHostLower, cookieDom) { return true; }
+    if reqHostLower.len <= cookieDom.len { return false; }
+    int off = reqHostLower.len - cookieDom.len;
+    if reqHostLower[off - 1] != 46 { return false; }
+    return zx_core::asciiEqIgnoreCase(str_from_parts(&reqHostLower.ptr[off], cookieDom.len), cookieDom);
+}
+
+fn cookiePathMatches(str reqPath, str cookiePath) => bool {
+    if cookiePath.len == 0 || cookiePath == "/" { return true; }
+    if reqPath.len < cookiePath.len { return false; }
+    if str_from_parts(reqPath.ptr, cookiePath.len) != cookiePath { return false; }
+    if reqPath.len == cookiePath.len { return true; }
+    if cookiePath[cookiePath.len - 1] == 47 { return true; }
+    return reqPath[cookiePath.len] == 47;
+}
+
+fn cookieDefaultPath(str target) => str {
+    int qPos = target.len;
+    int i = 0;
+    while i < target.len { if target[i] == 63 { qPos = i; break; } i += 1; }
+    if qPos == 0 || target[0] != 47 { return "/"; }
+    int lastSlash = 0;
+    i = 0;
+    while i < qPos { if target[i] == 47 { lastSlash = i; } i += 1; }
+    if lastSlash == 0 { return "/"; }
+    return str_from_parts(target.ptr, lastSlash);
+}
+
+fn cookieMonthNum(str m) => int {
+    if zx_core::asciiEqIgnoreCase(m, "Jan") { return 1; }
+    if zx_core::asciiEqIgnoreCase(m, "Feb") { return 2; }
+    if zx_core::asciiEqIgnoreCase(m, "Mar") { return 3; }
+    if zx_core::asciiEqIgnoreCase(m, "Apr") { return 4; }
+    if zx_core::asciiEqIgnoreCase(m, "May") { return 5; }
+    if zx_core::asciiEqIgnoreCase(m, "Jun") { return 6; }
+    if zx_core::asciiEqIgnoreCase(m, "Jul") { return 7; }
+    if zx_core::asciiEqIgnoreCase(m, "Aug") { return 8; }
+    if zx_core::asciiEqIgnoreCase(m, "Sep") { return 9; }
+    if zx_core::asciiEqIgnoreCase(m, "Oct") { return 10; }
+    if zx_core::asciiEqIgnoreCase(m, "Nov") { return 11; }
+    if zx_core::asciiEqIgnoreCase(m, "Dec") { return 12; }
+    return 0;
+}
+
+fn cookieCivilToUnix(int y, int m, int d, int hh, int mm, int ss) => int {
+    int yy = if m <= 2 { y - 1 } else { y };
+    int era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 };
+    int yoe = yy - era * 400;
+    int mp = if m > 2 { m - 3 } else { m + 9 };
+    int doy = (153 * mp + 2) / 5 + d - 1;
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss;
+}
+
+fn cookieParseIntSlice(str s, *bool ok) => int {
+    *ok = false;
+    str t = httpTrimOws(s);
+    if t.len == 0 { return 0; }
+    int i = 0;
+    bool neg = false;
+    if t[0] == 45 { neg = true; i = 1; }
+    if i >= t.len { return 0; }
+    int acc = 0;
+    while i < t.len {
+        u8 ch = t[i];
+        if !zx_core::asciiIsDigit(ch) { return 0; }
+        int d = (ch - 48) as int;
+        if acc > (zx_core::MAX_I64 - d) / 10 { acc = zx_core::MAX_I64 / 10; }
+        else { acc = acc * 10 + d; }
+        i += 1;
+    }
+    *ok = true;
+    return if neg { 0 - acc } else { acc };
+}
+
+/// Parses IMF-fixdate (`"Sun, 06 Nov 1994 08:49:37 GMT"`).
+fn cookieParseHttpDate(str s, *int outSec) => bool {
+    // Locate day after optional "Day, "
+    int p = 0;
+    while p < s.len && s[p] != 44 { p += 1; }
+    if p < s.len { p += 1; } else { p = 0; }
+    while p < s.len && (s[p] == 32 || s[p] == 9) { p += 1; }
+    // Expect "DD Mon YYYY HH:MM:SS"
+    if p + 20 > s.len { return false; }
+    if !zx_core::asciiIsDigit(s[p]) || !zx_core::asciiIsDigit(s[p + 1]) { return false; }
+    int day = ((s[p] - 48) as int) * 10 + ((s[p + 1] - 48) as int);
+    int mon = cookieMonthNum(str_from_parts(&s.ptr[p + 3], 3));
+    if mon == 0 { return false; }
+    int yp = p + 7;
+    if !zx_core::asciiIsDigit(s[yp]) || !zx_core::asciiIsDigit(s[yp + 1])
+        || !zx_core::asciiIsDigit(s[yp + 2]) || !zx_core::asciiIsDigit(s[yp + 3]) { return false; }
+    int yr = ((s[yp] - 48) as int) * 1000 + ((s[yp + 1] - 48) as int) * 100
+        + ((s[yp + 2] - 48) as int) * 10 + ((s[yp + 3] - 48) as int);
+    int tp = yp + 5;
+    if tp + 8 > s.len { return false; }
+    if s[tp + 2] != 58 || s[tp + 5] != 58 { return false; }
+    int hh = ((s[tp] - 48) as int) * 10 + ((s[tp + 1] - 48) as int);
+    int mm = ((s[tp + 3] - 48) as int) * 10 + ((s[tp + 4] - 48) as int);
+    int ss = ((s[tp + 6] - 48) as int) * 10 + ((s[tp + 7] - 48) as int);
+    if day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 59 || yr < 1970 { return false; }
+    *outSec = cookieCivilToUnix(yr, mon, day, hh, mm, ss);
+    return true;
+}
+
+/// Automatic RFC 6265 cookie jar owned by `HttpClient` (RAII).
+pub class CookieJar {
+    private **CookieEntry items;
+    private int countVal;
+    private int capVal;
+
+    pub CookieJar() {
+        this.items = null;
+        this.countVal = 0;
+        this.capVal = 0;
+    }
+
+    ~CookieJar() {
+        this.clear();
+        if this.items != null { free(this.items as *u8); this.items = null; }
+        this.capVal = 0;
+    }
+
+    pub fn clear() => void {
+        int i = 0;
+        while i < this.countVal {
+            if this.items[i] != null { delete this.items[i]; this.items[i] = null; }
+            i += 1;
+        }
+        this.countVal = 0;
+    }
+
+    pub fn count() => int => this.countVal;
+
+    pub fn purgeExpired(int nowSec) => void {
+        int dst = 0;
+        int src = 0;
+        while src < this.countVal {
+            *CookieEntry e = this.items[src];
+            if e != null && e.hasExpiry && e.expiresAtSec <= nowSec {
+                delete e;
+            } else {
+                this.items[dst] = e;
+                dst += 1;
+            }
+            src += 1;
+        }
+        this.countVal = dst;
+    }
+
+    private fn removeExact(str name, str domain, str path) => void {
+        int dst = 0;
+        int src = 0;
+        while src < this.countVal {
+            *CookieEntry e = this.items[src];
+            if e != null && e.nameStr() == name
+                && zx_core::asciiEqIgnoreCase(e.domainStr(), domain)
+                && e.pathStr() == path {
+                delete e;
+            } else {
+                this.items[dst] = e;
+                dst += 1;
+            }
+            src += 1;
+        }
+        this.countVal = dst;
+    }
+
+    /// Parses one `Set-Cookie` header value received from `url`.
+    pub fn setCookie(*HttpUrl url, str headerVal, int nowSec) => void {
+        if url == null || headerVal.len == 0 { return; }
+        // Split first segment (name=value).
+        int semi = 0;
+        while semi < headerVal.len && headerVal[semi] != 59 { semi += 1; }
+        str nv = httpTrimOws(str_from_parts(headerVal.ptr, semi));
+        int eq = -1;
+        int i = 0;
+        while i < nv.len { if nv[i] == 61 { eq = i; break; } i += 1; }
+        if eq <= 0 { return; }
+        str cName = httpTrimOws(str_from_parts(nv.ptr, eq));
+        str cVal = httpTrimOws(str_from_parts(&nv.ptr[eq + 1], nv.len - eq - 1));
+        if cName.len == 0 { return; }
+
+        ByteBuf reqHost = ByteBuf();
+        cookiePushLower(&reqHost, url.host());
+        str reqHostStr = str_from_parts(reqHost.data, reqHost.len);
+
+        ByteBuf domBuf = ByteBuf();
+        domBuf.pushStr(reqHostStr);
+        bool hostOnly = true;
+        bool hasDomAttr = false;
+        ByteBuf pathBuf = ByteBuf();
+        pathBuf.pushStr(cookieDefaultPath(url.target()));
+        bool secure = false;
+        bool httpOnly = false;
+        bool hasExpiry = false;
+        int expiresAt = 0;
+        bool gotMaxAge = false;
+
+        int pos = if semi < headerVal.len { semi + 1 } else { headerVal.len };
+        while pos < headerVal.len {
+            int nextSemi = pos;
+            while nextSemi < headerVal.len && headerVal[nextSemi] != 59 { nextSemi += 1; }
+            str attr = httpTrimOws(str_from_parts(&headerVal.ptr[pos], nextSemi - pos));
+            pos = if nextSemi < headerVal.len { nextSemi + 1 } else { headerVal.len };
+            if attr.len == 0 { continue; }
+            int aEq = -1;
+            int ai = 0;
+            while ai < attr.len { if attr[ai] == 61 { aEq = ai; break; } ai += 1; }
+            str aName = if aEq >= 0 { httpTrimOws(str_from_parts(attr.ptr, aEq)) } else { attr };
+            str aVal = if aEq >= 0 { httpTrimOws(str_from_parts(&attr.ptr[aEq + 1], attr.len - aEq - 1)) } else { "" };
+
+            if zx_core::asciiEqIgnoreCase(aName, "Domain") && aVal.len > 0 {
+                str dv = if aVal[0] == 46 { str_from_parts(&aVal.ptr[1], aVal.len - 1) } else { aVal };
+                if dv.len > 0 {
+                    hasDomAttr = true;
+                    hostOnly = false;
+                    cookiePushLower(&domBuf, dv);
+                }
+            } else if zx_core::asciiEqIgnoreCase(aName, "Path") && aVal.len > 0 && aVal[0] == 47 {
+                pathBuf.clear();
+                pathBuf.pushStr(aVal);
+            } else if zx_core::asciiEqIgnoreCase(aName, "Secure") {
+                secure = true;
+            } else if zx_core::asciiEqIgnoreCase(aName, "HttpOnly") {
+                httpOnly = true;
+            } else if zx_core::asciiEqIgnoreCase(aName, "Max-Age") {
+                bool okNum = false;
+                int secs = cookieParseIntSlice(aVal, &okNum);
+                if okNum {
+                    gotMaxAge = true;
+                    hasExpiry = true;
+                    expiresAt = if secs <= 0 { nowSec - 1 } else { nowSec + secs };
+                }
+            } else if zx_core::asciiEqIgnoreCase(aName, "Expires") && !gotMaxAge {
+                int ts = 0;
+                if cookieParseHttpDate(aVal, &ts) {
+                    hasExpiry = true;
+                    expiresAt = ts;
+                }
+            }
+        }
+
+        // Enforce Secure & RFC 6265bis __Secure- / __Host- prefix rules.
+        if secure && !url.isHttps() { return; }
+        if cName.len >= 9 && str_from_parts(cName.ptr, 9) == "__Secure-" {
+            if !secure || !url.isHttps() { return; }
+        }
+        if cName.len >= 7 && str_from_parts(cName.ptr, 7) == "__Host-" {
+            if !secure || !url.isHttps() || hasDomAttr || str_from_parts(pathBuf.data, pathBuf.len) != "/" {
+                return;
+            }
+        }
+        str domStr = str_from_parts(domBuf.data, domBuf.len);
+        if !hostOnly && !cookieDomainMatches(reqHostStr, domStr, false) {
+            return;
+        }
+        str pathStr = str_from_parts(pathBuf.data, pathBuf.len);
+
+        this.removeExact(cName, domStr, pathStr);
+        if hasExpiry && expiresAt <= nowSec {
+            return;
+        }
+        if this.countVal >= HTTP_MAX_COOKIES {
+            return;
+        }
+        *CookieEntry entry = new CookieEntry();
+        if entry == null { return; }
+        entry.name.pushStr(cName);
+        entry.value.pushStr(cVal);
+        entry.domain.pushStr(domStr);
+        entry.path.pushStr(pathStr);
+        entry.hostOnly = hostOnly;
+        entry.secure = secure;
+        entry.httpOnly = httpOnly;
+        entry.hasExpiry = hasExpiry;
+        entry.expiresAtSec = expiresAt;
+
+        if this.countVal >= this.capVal {
+            int ncap = if this.capVal <= 0 { 16 } else { this.capVal * 2 };
+            **CookieEntry np = if this.items == null {
+                alloc(ncap * 8) as **CookieEntry
+            } else {
+                realloc_bytes(this.items as *u8, ncap * 8) as **CookieEntry
+            };
+            if np == null { delete entry; return; }
+            this.items = np;
+            this.capVal = ncap;
+        }
+        this.items[this.countVal] = entry;
+        this.countVal += 1;
+    }
+
+    /// Stores all `Set-Cookie` headers from a response.
+    pub fn storeFromResponse(*HttpUrl url, *HttpHeaders hdrs, int nowSec) => void {
+        if url == null || hdrs == null { return; }
+        int i = 0;
+        int n = hdrs.count();
+        while i < n {
+            if zx_core::asciiEqIgnoreCase(hdrs.keyAt(i), "Set-Cookie") {
+                this.setCookie(url, hdrs.valueAt(i), nowSec);
+            }
+            i += 1;
+        }
+    }
+
+    /// Builds the `Cookie` request header value matching `url` into `out` (returns true if non-empty).
+    pub fn buildCookieHeader(*HttpUrl url, int nowSec, *ByteBuf out) => bool {
+        if url == null || out == null { return false; }
+        out.clear();
+        this.purgeExpired(nowSec);
+        ByteBuf reqHost = ByteBuf();
+        cookiePushLower(&reqHost, url.host());
+        str reqHostStr = str_from_parts(reqHost.data, reqHost.len);
+        str reqTarget = url.target();
+        int qPos = reqTarget.len;
+        int qi = 0;
+        while qi < reqTarget.len { if reqTarget[qi] == 63 { qPos = qi; break; } qi += 1; }
+        str reqPath = str_from_parts(reqTarget.ptr, qPos);
+
+        int i = 0;
+        while i < this.countVal {
+            *CookieEntry e = this.items[i];
+            if e != null {
+                if e.secure && !url.isHttps() { i += 1; continue; }
+                if !cookieDomainMatches(reqHostStr, e.domainStr(), e.hostOnly) { i += 1; continue; }
+                if !cookiePathMatches(reqPath, e.pathStr()) { i += 1; continue; }
+                if out.len > 0 { out.pushStr("; "); }
+                out.pushStr(e.nameStr());
+                out.pushByte(61);
+                out.pushStr(e.valueStr());
+            }
+            i += 1;
+        }
+        return out.len > 0;
+    }
+}

@@ -1,0 +1,201 @@
+//! HTTP/1.1 Keep-Alive connection pool keyed by `(scheme, lowercase host, port)`.
+
+import "std/core/mem";
+import "zx-core" as zx_core;
+import "zx-net" as zx_net;
+import "zx-tls" as zx_tls;
+
+class PooledConn {
+    pub ByteBuf key;
+    pub bool isHttps;
+    pub *NetStream net;
+    pub *TlsStream tls;
+    pub int lastUsedMs;
+
+    pub PooledConn() {
+        this.key = ByteBuf();
+        this.isHttps = false;
+        this.net = null;
+        this.tls = null;
+        this.lastUsedMs = 0;
+    }
+
+    ~PooledConn() {
+        this.closeNow();
+    }
+
+    pub fn closeNow() => void {
+        if this.tls != null {
+            delete this.tls;
+            this.tls = null;
+        }
+        if this.net != null {
+            delete this.net;
+            this.net = null;
+        }
+    }
+
+    pub fn keyStr() => str => if this.key.len > 0 { str_from_parts(this.key.data, this.key.len) } else { "" };
+}
+
+fn poolFormatKey(bool isHttps, str host, int port, *ByteBuf out) => void {
+    out.clear();
+    out.pushStr(if isHttps { "https|" } else { "http|" });
+    int i = 0;
+    while i < host.len {
+        out.pushByte(zx_core::asciiToLower(host[i]));
+        i += 1;
+    }
+    out.pushByte(124);
+    out.pushInt(port);
+}
+
+/// Idle HTTP/HTTPS Keep-Alive connection pool with TTL, per-host cap, and global cap.
+pub class HttpConnPool {
+    private **PooledConn entries;
+    private int countVal;
+    private int capVal;
+    pub int maxPerHost;
+    pub int maxTotal;
+    pub int idleTtlMs;
+    private int reuseHitsVal;
+
+    pub HttpConnPool() {
+        this.entries = null;
+        this.countVal = 0;
+        this.capVal = 0;
+        this.maxPerHost = 4;
+        this.maxTotal = 16;
+        this.idleTtlMs = 30000;
+        this.reuseHitsVal = 0;
+    }
+
+    ~HttpConnPool() {
+        this.closeAll();
+        if this.entries != null { free(this.entries as *u8); this.entries = null; }
+        this.capVal = 0;
+    }
+
+    pub fn idleCount() => int => this.countVal;
+    pub fn reuseHits() => int => this.reuseHitsVal;
+
+    pub fn closeAll() => void {
+        int i = 0;
+        while i < this.countVal {
+            if this.entries[i] != null { delete this.entries[i]; this.entries[i] = null; }
+            i += 1;
+        }
+        this.countVal = 0;
+    }
+
+    pub fn evictExpired(int nowMs) => void {
+        int dst = 0;
+        int src = 0;
+        while src < this.countVal {
+            *PooledConn c = this.entries[src];
+            if c != null && this.idleTtlMs > 0 && nowMs - c.lastUsedMs > this.idleTtlMs {
+                delete c;
+            } else {
+                this.entries[dst] = c;
+                dst += 1;
+            }
+            src += 1;
+        }
+        this.countVal = dst;
+    }
+
+    /// Tries to pop a reusable idle connection matching `(isHttps, host, port)`.
+    pub fn acquire(bool isHttps, str host, int port, int nowMs, **NetStream outNet, **TlsStream outTls) => bool {
+        *outNet = null;
+        *outTls = null;
+        this.evictExpired(nowMs);
+        ByteBuf key = ByteBuf();
+        poolFormatKey(isHttps, host, port, &key);
+        str keyS = str_from_parts(key.data, key.len);
+
+        int found = -1;
+        int i = this.countVal - 1; // MRU first
+        while i >= 0 {
+            *PooledConn c = this.entries[i];
+            if c != null && c.isHttps == isHttps && c.keyStr() == keyS {
+                found = i;
+                break;
+            }
+            i -= 1;
+        }
+        if found < 0 { return false; }
+        *PooledConn chosen = this.entries[found];
+        // Shift tail left.
+        i = found;
+        while i + 1 < this.countVal {
+            this.entries[i] = this.entries[i + 1];
+            i += 1;
+        }
+        this.countVal -= 1;
+        *outNet = chosen.net;
+        *outTls = chosen.tls;
+        chosen.net = null;
+        chosen.tls = null;
+        delete chosen;
+        this.reuseHitsVal += 1;
+        return true;
+    }
+
+    /// Returns a clean idle connection to the pool (or closes it if pool caps are exceeded).
+    pub fn release(bool isHttps, str host, int port, *NetStream net, *TlsStream tls, int nowMs) => void {
+        if net == null && tls == null { return; }
+        this.evictExpired(nowMs);
+        if this.maxTotal <= 0 || this.maxPerHost <= 0 {
+            if tls != null { delete tls; }
+            if net != null { delete net; }
+            return;
+        }
+        ByteBuf key = ByteBuf();
+        poolFormatKey(isHttps, host, port, &key);
+        str keyS = str_from_parts(key.data, key.len);
+
+        int hostCount = 0;
+        int i = 0;
+        while i < this.countVal {
+            if this.entries[i] != null && this.entries[i].keyStr() == keyS { hostCount += 1; }
+            i += 1;
+        }
+        if hostCount >= this.maxPerHost {
+            if tls != null { delete tls; }
+            if net != null { delete net; }
+            return;
+        }
+        // Evict oldest if at global capacity.
+        while this.countVal >= this.maxTotal && this.countVal > 0 {
+            if this.entries[0] != null { delete this.entries[0]; }
+            int j = 0;
+            while j + 1 < this.countVal { this.entries[j] = this.entries[j + 1]; j += 1; }
+            this.countVal -= 1;
+        }
+        *PooledConn entry = new PooledConn();
+        if entry == null {
+            if tls != null { delete tls; }
+            if net != null { delete net; }
+            return;
+        }
+        entry.key.pushBytes(key.data, key.len);
+        entry.isHttps = isHttps;
+        entry.net = net;
+        entry.tls = tls;
+        entry.lastUsedMs = nowMs;
+
+        if this.countVal >= this.capVal {
+            int ncap = if this.capVal <= 0 { 8 } else { this.capVal * 2 };
+            **PooledConn np = if this.entries == null {
+                alloc(ncap * 8) as **PooledConn
+            } else {
+                realloc_bytes(this.entries as *u8, ncap * 8) as **PooledConn
+            };
+            if np == null { delete entry; return; }
+            this.entries = np;
+            this.capVal = ncap;
+        }
+        this.entries[this.countVal] = entry;
+        this.countVal += 1;
+    }
+}

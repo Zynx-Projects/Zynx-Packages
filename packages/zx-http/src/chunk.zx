@@ -1,0 +1,184 @@
+//! Stateful O(n) RFC 9112 §7.1 chunked transfer-coding decoder.
+
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+import "./headers";
+
+val int CHUNK_ST_SIZE = 0;
+val int CHUNK_ST_DATA = 1;
+val int CHUNK_ST_DATA_CR = 2;
+val int CHUNK_ST_DATA_LF = 3;
+val int CHUNK_ST_TRAILER = 4;
+val int CHUNK_ST_DONE = 5;
+
+pub class ChunkDecoder {
+    pub int state;
+    pub int remaining;
+    pub int limit;
+    pub int maxRaw;
+    pub int totalRaw;
+    pub int trailerCount;
+    pub int trailerBytes;
+    pub *ByteBuf lineBuf;
+    pub *ByteBuf out;
+
+    pub ChunkDecoder(int maxBytes) {
+        int lim = if maxBytes >= 0 && maxBytes < HTTP_HARD_MAX_BODY { maxBytes } else { HTTP_HARD_MAX_BODY };
+        this.state = CHUNK_ST_SIZE;
+        this.remaining = 0;
+        this.limit = lim;
+        this.maxRaw = if lim > HTTP_HARD_MAX_BODY - 65536 { HTTP_HARD_MAX_BODY } else { lim + (lim / 4) + 65536 };
+        this.totalRaw = 0;
+        this.trailerCount = 0;
+        this.trailerBytes = 0;
+        this.lineBuf = new ByteBuf();
+        this.out = new ByteBuf();
+    }
+
+    ~ChunkDecoder() {
+        if this.lineBuf != null { delete this.lineBuf; this.lineBuf = null; }
+        if this.out != null { delete this.out; this.out = null; }
+    }
+
+    pub fn isValid() => bool => this.lineBuf != null && this.out != null;
+
+    pub fn feed(*u8 data, int len) => Result<bool, HttpError> {
+        if len <= 0 { return Result::Ok(this.state == CHUNK_ST_DONE); }
+        if this.state == CHUNK_ST_DONE {
+            return Result::Err(HttpError::MalformedMessage("trailing bytes after chunked body"));
+        }
+        if this.totalRaw > this.maxRaw - len {
+            return Result::Err(HttpError::BodyTooLarge);
+        }
+        this.totalRaw += len;
+
+        int i = 0;
+        while i < len {
+            if this.state == CHUNK_ST_DONE {
+                return Result::Err(HttpError::MalformedMessage("trailing bytes after chunked body"));
+            }
+            if this.state == CHUNK_ST_DATA {
+                int avail = len - i;
+                int take = if avail < this.remaining { avail } else { this.remaining };
+                if take > this.limit - this.out.len {
+                    return Result::Err(HttpError::BodyTooLarge);
+                }
+                match httpPushBytes(this.out, &data[i], take) {
+                    Ok(_) => {},
+                    Err(e) => { return Result::Err(e); },
+                }
+                i += take;
+                this.remaining -= take;
+                if this.remaining == 0 { this.state = CHUNK_ST_DATA_CR; }
+            } else if this.state == CHUNK_ST_DATA_CR {
+                if data[i] != 13 { return Result::Err(HttpError::MalformedMessage("missing CR after chunk payload")); }
+                i += 1;
+                this.state = CHUNK_ST_DATA_LF;
+            } else if this.state == CHUNK_ST_DATA_LF {
+                if data[i] != 10 { return Result::Err(HttpError::MalformedMessage("missing LF after chunk payload")); }
+                i += 1;
+                this.state = CHUNK_ST_SIZE;
+            } else if this.state == CHUNK_ST_SIZE {
+                u8 ch = data[i];
+                i += 1;
+                if ch == 10 {
+                    if this.lineBuf.len == 0 || this.lineBuf.data[this.lineBuf.len - 1] != 13 {
+                        return Result::Err(HttpError::MalformedMessage("bare LF in chunk size line"));
+                    }
+                    int lineLen = this.lineBuf.len - 1;
+                    int sizeVal = 0;
+                    bool sawHex = false;
+                    int si = 0;
+                    while si < lineLen && this.lineBuf.data[si] != 59 {
+                        int hv = zx_core::hexNibbleValue(this.lineBuf.data[si]);
+                        if hv < 0 { return Result::Err(HttpError::MalformedMessage("invalid hex chunk size")); }
+                        if sizeVal > (HTTP_HARD_MAX_BODY - hv) / 16 { return Result::Err(HttpError::BodyTooLarge); }
+                        sizeVal = sizeVal * 16 + hv;
+                        sawHex = true;
+                        si += 1;
+                    }
+                    if !sawHex { return Result::Err(HttpError::MalformedMessage("empty chunk size")); }
+                    if si < lineLen && !httpIsValidChunkExt(this.lineBuf.data, si, lineLen) {
+                        return Result::Err(HttpError::MalformedMessage("control character in chunk extension"));
+                    }
+                    this.lineBuf.clear();
+                    if sizeVal == 0 {
+                        this.state = CHUNK_ST_TRAILER;
+                    } else {
+                        if sizeVal > this.limit - this.out.len { return Result::Err(HttpError::BodyTooLarge); }
+                        this.remaining = sizeVal;
+                        this.state = CHUNK_ST_DATA;
+                    }
+                } else {
+                    if this.lineBuf.len > 0 && this.lineBuf.data[this.lineBuf.len - 1] == 13 {
+                        return Result::Err(HttpError::MalformedMessage("bare CR in chunk size line"));
+                    }
+                    if this.lineBuf.len >= HTTP_MAX_CHUNK_LINE_BYTES {
+                        return Result::Err(HttpError::HeaderTooLarge);
+                    }
+                    match httpPushByte(this.lineBuf, ch) {
+                        Ok(_) => {},
+                        Err(e) => { return Result::Err(e); },
+                    }
+                }
+            } else if this.state == CHUNK_ST_TRAILER {
+                u8 ch = data[i];
+                i += 1;
+                if ch == 10 {
+                    if this.lineBuf.len == 0 || this.lineBuf.data[this.lineBuf.len - 1] != 13 {
+                        return Result::Err(HttpError::MalformedMessage("bare LF in chunk trailer"));
+                    }
+                    int lineLen = this.lineBuf.len - 1;
+                    if lineLen == 0 {
+                        this.lineBuf.clear();
+                        this.state = CHUNK_ST_DONE;
+                    } else {
+                        this.trailerCount += 1;
+                        if this.trailerCount > HTTP_MAX_HEADERS {
+                            return Result::Err(HttpError::HeaderTooLarge);
+                        }
+                        int colon = -1;
+                        int ti = 0;
+                        while ti < lineLen {
+                            if this.lineBuf.data[ti] == 58 { colon = ti; break; }
+                            ti += 1;
+                        }
+                        if colon <= 0 { return Result::Err(HttpError::MalformedMessage("chunk trailer missing ':'")); }
+                        str tname = str_from_parts(this.lineBuf.data, colon);
+                        str tval = httpTrimOws(str_from_parts(&this.lineBuf.data[colon + 1], lineLen - colon - 1));
+                        if !httpIsToken(tname) || !httpIsValidHeaderValue(tval) {
+                            return Result::Err(HttpError::MalformedMessage("invalid chunk trailer field"));
+                        }
+                        this.lineBuf.clear();
+                    }
+                } else {
+                    if this.lineBuf.len > 0 && this.lineBuf.data[this.lineBuf.len - 1] == 13 {
+                        return Result::Err(HttpError::MalformedMessage("bare CR in chunk trailer"));
+                    }
+                    this.trailerBytes += 1;
+                    if this.trailerBytes > HTTP_MAX_HEADER_BYTES { return Result::Err(HttpError::HeaderTooLarge); }
+                    match httpPushByte(this.lineBuf, ch) {
+                        Ok(_) => {},
+                        Err(e) => { return Result::Err(e); },
+                    }
+                }
+            }
+        }
+        return Result::Ok(this.state == CHUNK_ST_DONE);
+    }
+
+    pub fn takeBodyOwned(*int outLen) => *u8 => this.out.takeOwnedPtr(outLen);
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body into a newly allocated owned `str`.
+pub fn decodeChunked(str raw, int maxBytes = HTTP_MAX_BODY_BYTES) => Result<str, HttpError> {
+    ChunkDecoder dec = ChunkDecoder(maxBytes);
+    if !dec.isValid() { return Result::Err(HttpError::OutOfMemory); }
+    bool done = match dec.feed(raw.ptr, raw.len) { Ok(d) => d, Err(e) => { return Result::Err(e); } };
+    if !done { return Result::Err(HttpError::MalformedMessage("truncated chunked body")); }
+    int n = 0;
+    *u8 p = dec.takeBodyOwned(&n);
+    if p == null || n == 0 { return Result::Ok(""); }
+    return Result::Ok(str_from_parts(p, n));
+}

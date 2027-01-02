@@ -1,0 +1,513 @@
+//! Pure HTTP/1.1 wire codecs, Content-Encoding (gzip/deflate) helpers,
+//! and uniform `ByteTransport` message reader/writer.
+
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+import "zx-net" as zx_net;
+import "zx-zlib" as zx_zlib;
+import "./headers";
+import "./chunk";
+
+/// Parses an HTTP/1.x request line (`METHOD TARGET VERSION`), CRLF-only.
+pub fn parseRequestLine(str raw) => Result<(str, str, str), HttpError> {
+    int lineEnd = 0;
+    while lineEnd < raw.len {
+        if raw[lineEnd] == 10 { return Result::Err(HttpError::MalformedMessage("bare LF in request line")); }
+        if raw[lineEnd] == 13 {
+            if lineEnd + 1 >= raw.len || raw[lineEnd + 1] != 10 {
+                return Result::Err(HttpError::MalformedMessage("bare CR in request line"));
+            }
+            break;
+        }
+        lineEnd += 1;
+    }
+    int sp1 = -1; int sp2 = -1; int i = 0;
+    while i < lineEnd {
+        if raw[i] == 32 {
+            if sp1 < 0 { sp1 = i; }
+            else if sp2 < 0 { sp2 = i; }
+            else { return Result::Err(HttpError::MalformedMessage("unexpected space in request line")); }
+        } else if raw[i] < 32 || raw[i] == 127 {
+            return Result::Err(HttpError::MalformedMessage("control character in request line"));
+        }
+        i += 1;
+    }
+    if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 1 >= lineEnd {
+        return Result::Err(HttpError::MalformedMessage("malformed HTTP request line"));
+    }
+    str method = str_from_parts(raw.ptr, sp1);
+    str target = str_from_parts(&raw.ptr[sp1 + 1], sp2 - sp1 - 1);
+    str version = str_from_parts(&raw.ptr[sp2 + 1], lineEnd - sp2 - 1);
+    if !httpIsToken(method) { return Result::Err(HttpError::MalformedMessage("invalid HTTP method")); }
+    if !httpIsValidVersion(version) { return Result::Err(HttpError::MalformedMessage("unsupported HTTP version")); }
+    return Result::Ok((method, target, version));
+}
+
+/// Parses an HTTP/1.x status line (`VERSION CODE REASON`), CRLF-only.
+pub fn parseStatusLine(str raw) => Result<(str, int, str), HttpError> {
+    int lineEnd = 0;
+    while lineEnd < raw.len {
+        if raw[lineEnd] == 10 { return Result::Err(HttpError::MalformedMessage("bare LF in status line")); }
+        if raw[lineEnd] == 13 {
+            if lineEnd + 1 >= raw.len || raw[lineEnd + 1] != 10 {
+                return Result::Err(HttpError::MalformedMessage("bare CR in status line"));
+            }
+            break;
+        }
+        lineEnd += 1;
+    }
+    int sp1 = -1; int i = 0;
+    while i < lineEnd { if raw[i] == 32 { sp1 = i; break; } i += 1; }
+    if sp1 <= 0 || sp1 + 4 > lineEnd { return Result::Err(HttpError::MalformedMessage("malformed HTTP status line")); }
+    str version = str_from_parts(raw.ptr, sp1);
+    if !httpIsValidVersion(version) { return Result::Err(HttpError::MalformedMessage("unsupported HTTP version")); }
+    u8 d0 = raw[sp1 + 1]; u8 d1 = raw[sp1 + 2]; u8 d2 = raw[sp1 + 3];
+    if !zx_core::asciiIsDigit(d0) || !zx_core::asciiIsDigit(d1) || !zx_core::asciiIsDigit(d2) {
+        return Result::Err(HttpError::MalformedMessage("invalid HTTP status code"));
+    }
+    int code = ((d0 - 48) as int) * 100 + ((d1 - 48) as int) * 10 + ((d2 - 48) as int);
+    if code < 100 || code > 599 { return Result::Err(HttpError::MalformedMessage("HTTP status code out of range")); }
+    str reason = "";
+    if sp1 + 4 < lineEnd {
+        if raw[sp1 + 4] != 32 { return Result::Err(HttpError::MalformedMessage("malformed status code delimiter")); }
+        reason = str_from_parts(&raw.ptr[sp1 + 5], lineEnd - (sp1 + 5));
+        if !httpIsValidHeaderValue(reason) { return Result::Err(HttpError::MalformedMessage("invalid status reason phrase")); }
+    }
+    return Result::Ok((version, code, reason));
+}
+
+pub fn httpParseHeaderLines(str headBlock, int startOff, *HttpHeaders out) => Result<int, HttpError> {
+    int pos = startOff;
+    int parsed = 0;
+    while pos < headBlock.len {
+        int lineEnd = pos;
+        bool hasCrlf = false;
+        while lineEnd < headBlock.len {
+            if headBlock[lineEnd] == 10 { return Result::Err(HttpError::MalformedMessage("bare LF in header")); }
+            if headBlock[lineEnd] == 13 {
+                if lineEnd + 1 >= headBlock.len || headBlock[lineEnd + 1] != 10 {
+                    return Result::Err(HttpError::MalformedMessage("bare CR in header"));
+                }
+                hasCrlf = true;
+                break;
+            }
+            lineEnd += 1;
+        }
+        int nextPos = if hasCrlf { lineEnd + 2 } else { lineEnd };
+        if lineEnd == pos { break; }
+        str line = str_from_parts(&headBlock.ptr[pos], lineEnd - pos);
+        int colon = -1; int i = 0;
+        while i < line.len { if line[i] == 58 { colon = i; break; } i += 1; }
+        if colon <= 0 { return Result::Err(HttpError::MalformedMessage("header line missing ':'")); }
+        str name = str_from_parts(line.ptr, colon);
+        str valTrim = httpTrimOws(str_from_parts(&line.ptr[colon + 1], line.len - colon - 1));
+        match out.append(name, valTrim) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        parsed += 1;
+        pos = nextPos;
+    }
+    return Result::Ok(parsed);
+}
+
+pub fn httpInspectBodyFraming(*HttpHeaders hdrs, int maxBodyBytes, bool isRequest, str reqVersion) => Result<(bool, int), HttpError> {
+    bool isChunked = false; bool hasCl = false; int clVal = 0; int hostCount = 0;
+    int i = 0; int n = hdrs.count();
+    while i < n {
+        str k = hdrs.keyAt(i);
+        str v = hdrs.valueAt(i);
+        if zx_core::asciiEqIgnoreCase(k, "Transfer-Encoding") {
+            if isChunked { return Result::Err(HttpError::MalformedMessage("duplicate Transfer-Encoding header")); }
+            if !zx_core::asciiEqIgnoreCase(httpTrimOws(v), "chunked") { return Result::Err(HttpError::UnsupportedEncoding(v)); }
+            isChunked = true;
+        } else if zx_core::asciiEqIgnoreCase(k, "Content-Length") {
+            int cur = match httpParseContentLength(v, maxBodyBytes) { Ok(p) => p, Err(e) => { return Result::Err(e); } };
+            if hasCl && cur != clVal { return Result::Err(HttpError::MalformedMessage("conflicting Content-Length headers")); }
+            hasCl = true;
+            clVal = cur;
+        } else if zx_core::asciiEqIgnoreCase(k, "Host") {
+            hostCount += 1;
+            if isRequest && hostCount > 1 { return Result::Err(HttpError::MalformedMessage("duplicate Host header")); }
+            if isRequest && !httpIsValidHostHeader(v) { return Result::Err(HttpError::MalformedMessage("invalid Host header")); }
+        }
+        i += 1;
+    }
+    if isRequest && reqVersion == "HTTP/1.1" && hostCount != 1 {
+        return Result::Err(HttpError::MalformedMessage("missing Host header in HTTP/1.1 request"));
+    }
+    if isChunked && hasCl { return Result::Err(HttpError::MalformedMessage("both Transfer-Encoding and Content-Length present")); }
+    if isChunked { return Result::Ok((true, -1)); }
+    if hasCl { return Result::Ok((false, clVal)); }
+    return Result::Ok((false, -2));
+}
+
+fn httpAppendHeaders(*ByteBuf b, *HttpHeaders hdrs) => Result<int, HttpError> {
+    if hdrs == null { return Result::Ok(0); }
+    int i = 0; int n = hdrs.count();
+    while i < n {
+        str k = hdrs.keyAt(i); str v = hdrs.valueAt(i);
+        if !httpIsToken(k) || !httpIsValidHeaderValue(v) { return Result::Err(HttpError::InvalidHeaderNameOrValue); }
+        match httpPushStr(b, k) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(b, ": ") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(b, v) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        i += 1;
+    }
+    return Result::Ok(n);
+}
+
+fn httpValidateOutgoingFraming(*HttpHeaders headers, str body) => Result<(bool, bool, bool), HttpError> {
+    bool hasConn = false; bool hasCl = false; bool hasTe = false; int clVal = 0;
+    if headers != null {
+        int i = 0; int n = headers.count();
+        while i < n {
+            str k = headers.keyAt(i); str v = headers.valueAt(i);
+            if zx_core::asciiEqIgnoreCase(k, "Connection") { hasConn = true; }
+            else if zx_core::asciiEqIgnoreCase(k, "Transfer-Encoding") {
+                if hasTe { return Result::Err(HttpError::MalformedMessage("duplicate Transfer-Encoding header")); }
+                if !zx_core::asciiEqIgnoreCase(httpTrimOws(v), "chunked") { return Result::Err(HttpError::UnsupportedEncoding(v)); }
+                hasTe = true;
+            } else if zx_core::asciiEqIgnoreCase(k, "Content-Length") {
+                int parsed = match httpParseContentLength(v, HTTP_HARD_MAX_BODY) { Ok(c) => c, Err(e) => { return Result::Err(e); } };
+                if hasCl && parsed != clVal { return Result::Err(HttpError::MalformedMessage("conflicting Content-Length headers")); }
+                hasCl = true; clVal = parsed;
+            }
+            i += 1;
+        }
+    }
+    if hasTe && hasCl { return Result::Err(HttpError::MalformedMessage("both Transfer-Encoding and Content-Length present")); }
+    if hasCl && clVal != body.len { return Result::Err(HttpError::MalformedMessage("Content-Length does not match body length")); }
+    if hasTe && body.len > 0 {
+        match decodeChunked(body, HTTP_HARD_MAX_BODY) {
+            Ok(decoded) => { if decoded.len > 0 { str_free(decoded); } },
+            Err(_) => { return Result::Err(HttpError::MalformedMessage("body is not valid chunked encoding")); },
+        }
+    }
+    return Result::Ok((hasConn, hasCl, hasTe));
+}
+
+/// Encodes an HTTP/1.1 request message into an owned `str` (defaults to `Connection: close`).
+pub fn encodeHttpRequest(str method, str host, str target, *HttpHeaders headers, str body) => Result<str, HttpError> {
+    if !httpIsToken(method) || target.len == 0 || httpHasCtlOrSpace(target) {
+        return Result::Err(HttpError::MalformedMessage("invalid request line fields"));
+    }
+    int hdrHostCount = 0;
+    if headers != null {
+        int i = 0; int n = headers.count();
+        while i < n {
+            if zx_core::asciiEqIgnoreCase(headers.keyAt(i), "Host") {
+                hdrHostCount += 1;
+                if !httpIsValidHostHeader(headers.valueAt(i)) {
+                    return Result::Err(HttpError::MalformedMessage("invalid Host header"));
+                }
+            }
+            i += 1;
+        }
+    }
+    if hdrHostCount > 1 { return Result::Err(HttpError::MalformedMessage("duplicate Host header")); }
+    if hdrHostCount == 0 && !httpIsValidHostHeader(host) {
+        return Result::Err(HttpError::MalformedMessage("invalid or missing Host header"));
+    }
+    bool hasConn = false; bool hasCl = false; bool hasTe = false;
+    hasConn, hasCl, hasTe = match httpValidateOutgoingFraming(headers, body) { Ok(t) => t, Err(e) => { return Result::Err(e); } };
+
+    ByteBuf b = ByteBuf();
+    match httpPushStr(&b, method) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushByte(&b, 32) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, target) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, " HTTP/1.1\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    if hdrHostCount == 0 {
+        match httpPushStr(&b, "Host: ") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(&b, host) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    }
+    match httpAppendHeaders(&b, headers) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    if !hasConn {
+        match httpPushStr(&b, "Connection: close\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    }
+    bool needsCl = body.len > 0 || zx_core::asciiEqIgnoreCase(method, "POST") || zx_core::asciiEqIgnoreCase(method, "PUT") || zx_core::asciiEqIgnoreCase(method, "PATCH");
+    if !hasCl && !hasTe && needsCl {
+        match httpPushStr(&b, "Content-Length: ") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushInt(&b, body.len) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    }
+    match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, body) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    return Result::Ok(b.takeOwnedStr());
+}
+
+/// Encodes an HTTP/1.1 response message into an owned `str`.
+pub fn encodeHttpResponse(int statusCode, str reason, *HttpHeaders headers, str body) => Result<str, HttpError> {
+    if statusCode < 100 || statusCode > 599 || !httpIsValidHeaderValue(reason) {
+        return Result::Err(HttpError::MalformedMessage("invalid status code or reason"));
+    }
+    bool isNoBodyStatus = (statusCode >= 100 && statusCode < 200) || statusCode == 204;
+    if isNoBodyStatus && body.len > 0 {
+        return Result::Err(HttpError::MalformedMessage("body not permitted for 1xx/204 response"));
+    }
+    bool hasConn = false; bool hasCl = false; bool hasTe = false;
+    hasConn, hasCl, hasTe = match httpValidateOutgoingFraming(headers, body) { Ok(t) => t, Err(e) => { return Result::Err(e); } };
+    if isNoBodyStatus && (hasCl || hasTe) {
+        return Result::Err(HttpError::MalformedMessage("Content-Length/Transfer-Encoding not permitted on 1xx/204"));
+    }
+
+    str effReason = if reason.len > 0 { reason } else { httpStatusReason(statusCode) };
+    ByteBuf b = ByteBuf();
+    match httpPushStr(&b, "HTTP/1.1 ") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushInt(&b, statusCode) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushByte(&b, 32) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, effReason) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpAppendHeaders(&b, headers) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    if !hasConn {
+        match httpPushStr(&b, "Connection: close\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    }
+    if !hasCl && !hasTe && !isNoBodyStatus {
+        match httpPushStr(&b, "Content-Length: ") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushInt(&b, body.len) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    }
+    match httpPushStr(&b, "\r\n") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    match httpPushStr(&b, body) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    return Result::Ok(b.takeOwnedStr());
+}
+
+/// Decompresses `gzip` or `deflate` body bytes with a hard `maxOutputBytes` bomb cap.
+/// Returns `Ok(true)` if decompressed into `out`, `Ok(false)` if no decompression needed.
+pub fn httpMaybeDecompress(*HttpHeaders hdrs, *u8 raw, int rawLen, int maxOutputBytes, *ByteBuf out) => Result<bool, HttpError> {
+    if hdrs == null || out == null { return Result::Ok(false); }
+    str enc = httpTrimOws(hdrs.get("Content-Encoding"));
+    if enc.len == 0 || zx_core::asciiEqIgnoreCase(enc, "identity") {
+        return Result::Ok(false);
+    }
+    if zx_core::asciiEqIgnoreCase(enc, "gzip") || zx_core::asciiEqIgnoreCase(enc, "x-gzip") {
+        return match zx_zlib::gunzipInto(raw, rawLen, out, maxOutputBytes) {
+            Ok(_) => Result::Ok(true),
+            Err(ze) => match ze {
+                OutputTooLarge => Result::Err(HttpError::BodyTooLarge),
+                _ => Result::Err(HttpError::MalformedMessage("invalid gzip Content-Encoding payload")),
+            },
+        };
+    }
+    if zx_core::asciiEqIgnoreCase(enc, "deflate") {
+        return match zx_zlib::decompressInto(raw, rawLen, out, maxOutputBytes) {
+            Ok(_) => Result::Ok(true),
+            Err(ze) => match ze {
+                OutputTooLarge => Result::Err(HttpError::BodyTooLarge),
+                _ => Result::Err(HttpError::MalformedMessage("invalid deflate Content-Encoding payload")),
+            },
+        };
+    }
+    return Result::Err(HttpError::UnsupportedEncoding(enc));
+}
+
+// =========================================================================
+// Uniform ByteTransport I/O helpers (shared across TCP, TLS, MemPipe)
+// =========================================================================
+
+pub fn httpSendAllTr(ByteTransport tr, str data, int deadlineMs) => Result<int, HttpError> {
+    if tr.writeFn == null { return Result::Err(HttpError::Closed); }
+    int sent = 0;
+    while sent < data.len {
+        int rem = if deadlineMs > 0 { httpRemainingMs(deadlineMs) } else { 0 };
+        if deadlineMs > 0 && rem <= 0 { return Result::Err(HttpError::Timeout); }
+        int n = tr.writeFn(tr.ctx, &data.ptr[sent], data.len - sent, rem);
+        if n == -2 { return Result::Err(HttpError::Timeout); }
+        if n <= 0 { return Result::Err(HttpError::IoFailed("http: transport send failed")); }
+        sent += n;
+    }
+    return Result::Ok(sent);
+}
+
+pub fn httpRecvTr(ByteTransport tr, *u8 buf, int maxLen, int deadlineMs) => Result<int, HttpError> {
+    if tr.readFn == null { return Result::Err(HttpError::Closed); }
+    int rem = if deadlineMs > 0 { httpRemainingMs(deadlineMs) } else { 0 };
+    if deadlineMs > 0 && rem <= 0 { return Result::Err(HttpError::Timeout); }
+    int n = tr.readFn(tr.ctx, buf, maxLen, rem);
+    if n == -2 { return Result::Err(HttpError::Timeout); }
+    if n < 0 { return Result::Err(HttpError::IoFailed("http: transport recv failed")); }
+    return Result::Ok(n);
+}
+
+/// Reads and frames one HTTP/1.x request or response over `ByteTransport`.
+pub fn httpReadRawMessageTr(
+    ByteTransport tr, int maxBodyBytes, bool isRequest, str reqMethod, int deadlineMs, *ByteBuf carry
+) => Result<(str, *HttpHeaders, *u8, int), HttpError> {
+    int bodyLimit = if maxBodyBytes >= 0 && maxBodyBytes < HTTP_HARD_MAX_BODY { maxBodyBytes } else { HTTP_MAX_BODY_BYTES };
+    ByteBuf raw = ByteBuf();
+    if carry != null && carry.len > 0 {
+        match httpPushBytes(&raw, carry.data, carry.len) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        carry.clear();
+    }
+    *u8 chunk = alloc(4096);
+    if chunk == null { return Result::Err(HttpError::OutOfMemory); }
+
+    int headEnd = -1; int sepLen = 0;
+    if raw.len > 0 {
+        headEnd, sepLen = httpFindHeaderEnd(raw.data, raw.len);
+        if headEnd == -2 { free(chunk); return Result::Err(HttpError::MalformedMessage("bare CR or LF in headers")); }
+    }
+    while headEnd < 0 {
+        if raw.len > HTTP_MAX_HEADER_BYTES { free(chunk); return Result::Err(HttpError::HeaderTooLarge); }
+        int n = match httpRecvTr(tr, chunk, 4096, deadlineMs) {
+            Ok(v) => v,
+            Err(e) => { free(chunk); return Result::Err(e); },
+        };
+        if n == 0 { free(chunk); return Result::Err(HttpError::MalformedMessage("unexpected EOF before end of headers")); }
+        match httpPushBytes(&raw, chunk, n) { Ok(_) => {}, Err(e) => { free(chunk); return Result::Err(e); }, }
+        headEnd, sepLen = httpFindHeaderEnd(raw.data, raw.len);
+        if headEnd == -2 { free(chunk); return Result::Err(HttpError::MalformedMessage("bare CR or LF in headers")); }
+    }
+    if headEnd > HTTP_MAX_HEADER_BYTES { free(chunk); return Result::Err(HttpError::HeaderTooLarge); }
+
+    str headBlock = str_from_parts(raw.data, headEnd);
+    int firstLineEnd = 0;
+    while firstLineEnd < headBlock.len && headBlock[firstLineEnd] != 10 { firstLineEnd += 1; }
+    int startLineLen = firstLineEnd;
+    if startLineLen > 0 && headBlock[startLineLen - 1] == 13 { startLineLen -= 1; }
+    str startLineSlice = str_from_parts(headBlock.ptr, startLineLen);
+
+    str reqVer = ""; bool forceEmptyBody = false;
+    if isRequest {
+        match parseRequestLine(startLineSlice) {
+            Ok(tup) => { str m = ""; str t = ""; m, t, reqVer = tup; },
+            Err(e) => { free(chunk); return Result::Err(e); },
+        }
+    } else {
+        match parseStatusLine(startLineSlice) {
+            Ok(tup) => {
+                str sv = ""; int sc = 0; str sr = ""; sv, sc, sr = tup;
+                if (sc >= 100 && sc < 200) || sc == 204 || sc == 304 || zx_core::asciiEqIgnoreCase(reqMethod, "HEAD") {
+                    forceEmptyBody = true;
+                }
+            },
+            Err(e) => { free(chunk); return Result::Err(e); },
+        }
+    }
+
+    int hdrStart = if firstLineEnd < headBlock.len { firstLineEnd + 1 } else { headBlock.len };
+    *HttpHeaders hdrs = new HttpHeaders();
+    if hdrs == null { free(chunk); return Result::Err(HttpError::OutOfMemory); }
+    match httpParseHeaderLines(headBlock, hdrStart, hdrs) {
+        Ok(_) => {},
+        Err(e) => { delete hdrs; free(chunk); return Result::Err(e); },
+    }
+
+    bool isChunked = false; int contentLen = 0;
+    isChunked, contentLen = match httpInspectBodyFraming(hdrs, bodyLimit, isRequest, reqVer) {
+        Ok(pair) => pair,
+        Err(e) => { delete hdrs; free(chunk); return Result::Err(e); },
+    };
+
+    int bodyStart = headEnd + sepLen;
+    int already = raw.len - bodyStart;
+    bool startOk = false;
+    str startCopy = httpDupStrChecked(startLineSlice, &startOk);
+    if !startOk { delete hdrs; free(chunk); return Result::Err(HttpError::OutOfMemory); }
+
+    if forceEmptyBody || (!isChunked && contentLen == -2 && isRequest) || (!isChunked && contentLen == 0) {
+        if carry != null && already > 0 {
+            match httpPushBytes(carry, &raw.data[bodyStart], already) {
+                Ok(_) => {},
+                Err(e) => { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; free(chunk); return Result::Err(e); },
+            }
+        }
+        free(chunk);
+        return Result::Ok((startCopy, hdrs, null, 0));
+    }
+
+    if isChunked {
+        ChunkDecoder dec = ChunkDecoder(bodyLimit);
+        if !dec.isValid() { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; free(chunk); return Result::Err(HttpError::OutOfMemory); }
+        bool done = false;
+        if already > 0 {
+            done = match dec.feed(&raw.data[bodyStart], already) {
+                Ok(d) => d,
+                Err(e) => { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; free(chunk); return Result::Err(e); },
+            };
+        }
+        raw.resetAndFree();
+        while !done {
+            int n = match httpRecvTr(tr, chunk, 4096, deadlineMs) {
+                Ok(v) => v,
+                Err(e) => { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; free(chunk); return Result::Err(e); },
+            };
+            if n == 0 {
+                if startCopy.len > 0 { str_free(startCopy); } delete hdrs; free(chunk);
+                return Result::Err(HttpError::MalformedMessage("truncated chunked body"));
+            }
+            done = match dec.feed(chunk, n) {
+                Ok(d) => d,
+                Err(e) => { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; free(chunk); return Result::Err(e); },
+            };
+        }
+        int outLen = 0;
+        *u8 bodyOwned = dec.takeBodyOwned(&outLen);
+        free(chunk);
+        return Result::Ok((startCopy, hdrs, bodyOwned, outLen));
+    }
+
+    if contentLen > 0 {
+        *u8 bodyOwned = alloc(contentLen + 1);
+        if bodyOwned == null { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; free(chunk); return Result::Err(HttpError::OutOfMemory); }
+        int got = if already < contentLen { already } else { contentLen };
+        if got > 0 { copy_bytes(bodyOwned, &raw.data[bodyStart], got); }
+        if carry != null && already > contentLen {
+            httpPushBytes(carry, &raw.data[bodyStart + contentLen], already - contentLen);
+        }
+        raw.resetAndFree();
+        free(chunk);
+        while got < contentLen {
+            int remNeed = contentLen - got;
+            int ask = if remNeed < 16384 { remNeed } else { 16384 };
+            int n = match httpRecvTr(tr, &bodyOwned[got], ask, deadlineMs) {
+                Ok(v) => v,
+                Err(e) => { free(bodyOwned); if startCopy.len > 0 { str_free(startCopy); } delete hdrs; return Result::Err(e); },
+            };
+            if n == 0 {
+                free(bodyOwned); if startCopy.len > 0 { str_free(startCopy); } delete hdrs;
+                return Result::Err(HttpError::MalformedMessage("unexpected EOF in HTTP body"));
+            }
+            got += n;
+        }
+        bodyOwned[contentLen] = 0;
+        return Result::Ok((startCopy, hdrs, bodyOwned, contentLen));
+    }
+
+    // Response without CL/TE: read until EOF.
+    ByteBuf bodyBuf = ByteBuf();
+    if already > bodyLimit { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; free(chunk); return Result::Err(HttpError::BodyTooLarge); }
+    if already > 0 {
+        match httpPushBytes(&bodyBuf, &raw.data[bodyStart], already) {
+            Ok(_) => {},
+            Err(e) => { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; free(chunk); return Result::Err(e); },
+        }
+    }
+    raw.resetAndFree();
+    free(chunk);
+    loop {
+        int remCap = bodyLimit - bodyBuf.len;
+        if remCap < 0 { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; return Result::Err(HttpError::BodyTooLarge); }
+        int ask = if remCap + 1 < 16384 { remCap + 1 } else { 16384 };
+        match bodyBuf.reserve(ask) {
+            Ok(_) => {},
+            Err(e) => { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; return Result::Err(httpBufErrToHttp(e)); },
+        }
+        int n = match httpRecvTr(tr, &bodyBuf.data[bodyBuf.len], ask, deadlineMs) {
+            Ok(v) => v,
+            Err(e) => { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; return Result::Err(e); },
+        };
+        if n == 0 { break; }
+        if n > bodyLimit - bodyBuf.len { if startCopy.len > 0 { str_free(startCopy); } delete hdrs; return Result::Err(HttpError::BodyTooLarge); }
+        bodyBuf.len += n;
+    }
+    int finalBodyLen = 0;
+    *u8 bodyOwned = bodyBuf.takeOwnedPtr(&finalBodyLen);
+    return Result::Ok((startCopy, hdrs, bodyOwned, finalBodyLen));
+}
+
+pub fn httpCanKeepAlive(str version, *HttpHeaders hdrs) => bool {
+    str conn = if hdrs != null { httpTrimOws(hdrs.get("Connection")) } else { "" };
+    if zx_core::asciiEqIgnoreCase(conn, "close") { return false; }
+    if version == "HTTP/1.1" { return true; }
+    return zx_core::asciiEqIgnoreCase(conn, "keep-alive");
+}

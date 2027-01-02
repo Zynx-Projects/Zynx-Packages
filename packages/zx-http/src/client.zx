@@ -1,0 +1,567 @@
+//! High-level HTTP/1.1 & HTTPS (TLS 1.3) client with gzip/deflate auto-decompression,
+//! safe redirects, Cookie Jar, Keep-Alive connection pool, fluent `HttpRequestBuilder`,
+//! and zero-manual-`delete` convenience functions.
+
+import "std/core/mem";
+import "std/core/result";
+import "std/net/net";
+import "std/time/time";
+import "zx-core" as zx_core;
+import "zx-dns" as zx_dns;
+import "zx-net" as zx_net;
+import "zx-tls" as zx_tls;
+import "./headers";
+import "./url";
+import "./codec";
+import "./cookie";
+import "./pool";
+
+fn httpDnsErrorToHttp(DnsError de) => HttpError {
+    return match de {
+        InvalidName(_) => HttpError::ConnectFailed("DNS: invalid hostname"),
+        NoNameserver => HttpError::ConnectFailed("DNS: no nameserver configured"),
+        NxDomain => HttpError::ConnectFailed("DNS: domain does not exist (NXDOMAIN)"),
+        ServFail => HttpError::ConnectFailed("DNS: server failure (SERVFAIL)"),
+        Refused => HttpError::ConnectFailed("DNS: query refused"),
+        FormatError => HttpError::ConnectFailed("DNS: format error"),
+        NoRecord => HttpError::ConnectFailed("DNS: no A/AAAA record found"),
+        Truncated => HttpError::ConnectFailed("DNS: truncated response"),
+        Timeout => HttpError::Timeout,
+        BadPacket(_) => HttpError::ConnectFailed("DNS: malformed response packet"),
+        IoFailed(_) => HttpError::ConnectFailed("DNS: transport I/O failed"),
+        OutOfMemory => HttpError::OutOfMemory,
+    };
+}
+
+fn httpIsIdempotent(str method) => bool {
+    return zx_core::asciiEqIgnoreCase(method, "GET")
+        || zx_core::asciiEqIgnoreCase(method, "HEAD")
+        || zx_core::asciiEqIgnoreCase(method, "PUT")
+        || zx_core::asciiEqIgnoreCase(method, "DELETE")
+        || zx_core::asciiEqIgnoreCase(method, "OPTIONS");
+}
+
+fn httpTlsTransportRead(*u8 raw, *u8 buf, int maxLen, int timeoutMs) => int {
+    *TlsStream t = raw as *TlsStream;
+    t.setTimeoutMs(timeoutMs);
+    return match t.recvSomeRaw(buf, maxLen) {
+        Ok(n) => n,
+        Err(e) => match e { Timeout => -2, _ => -1 },
+    };
+}
+
+fn httpTlsTransportWrite(*u8 raw, *u8 data, int len, int timeoutMs) => int {
+    *TlsStream t = raw as *TlsStream;
+    t.setTimeoutMs(timeoutMs);
+    return match t.sendAllRaw(data, len) {
+        Ok(n) => n,
+        Err(e) => match e { Timeout => -2, _ => -1 },
+    };
+}
+
+fn httpTlsTransportClose(*u8 raw) => void {
+    *TlsStream t = raw as *TlsStream;
+    t.close();
+}
+
+pub fn httpTlsAsTransport(*TlsStream t) => ByteTransport {
+    return ByteTransport {
+        ctx: t as *u8,
+        readFn: httpTlsTransportRead,
+        writeFn: httpTlsTransportWrite,
+        closeFn: httpTlsTransportClose,
+    };
+}
+
+/// Reusable HTTP/HTTPS client with TLS 1.3 config, Cookie Jar, Keep-Alive pool,
+/// automatic `gzip`/`deflate` decoding, and safe redirect following.
+pub class HttpClient {
+    private TlsConfig tlsCfg;
+    private CookieJar jar;
+    private HttpConnPool poolObj;
+    private bool hasCustomDns;
+    private DnsConfig dnsCfg;
+    private int timeoutMsVal;
+    private int maxBodyBytesVal;
+    private int maxRedirectsVal;
+    private bool autoDecompressVal;
+    private bool followRedirectsVal;
+    private bool keepAliveVal;
+    private bool useCookiesVal;
+
+    pub HttpClient() {
+        this.tlsCfg = TlsConfig();
+        this.jar = CookieJar();
+        this.poolObj = HttpConnPool();
+        this.hasCustomDns = false;
+        this.dnsCfg = dnsConfigForServer(Ipv4Addr { a: 0, b: 0, c: 0, d: 0 });
+        this.timeoutMsVal = HTTP_DEFAULT_TIMEOUT_MS;
+        this.maxBodyBytesVal = HTTP_MAX_BODY_BYTES;
+        this.maxRedirectsVal = HTTP_DEFAULT_MAX_REDIRECTS;
+        this.autoDecompressVal = true;
+        this.followRedirectsVal = true;
+        this.keepAliveVal = true;
+        this.useCookiesVal = true;
+    }
+
+    pub fn setTimeoutMs(int ms) => void { this.timeoutMsVal = ms; this.tlsCfg.setTimeoutMs(ms); }
+    pub fn setMaxBodyBytes(int n) => void { this.maxBodyBytesVal = n; }
+    pub fn setMaxRedirects(int n) => void { this.maxRedirectsVal = n; }
+    pub fn setAutoDecompress(bool v) => void { this.autoDecompressVal = v; }
+    pub fn setFollowRedirects(bool v) => void { this.followRedirectsVal = v; }
+    pub fn setKeepAlive(bool v) => void { this.keepAliveVal = v; }
+    pub fn setUseCookies(bool v) => void { this.useCookiesVal = v; }
+    pub fn setDnsConfig(DnsConfig cfg) => void { this.hasCustomDns = true; this.dnsCfg = cfg; }
+    pub fn addCaPemStr(str pem) => Result<int, HttpError> {
+        return match this.tlsCfg.addCaPemStr(pem) { Ok(n) => Result::Ok(n), Err(_) => Result::Err(HttpError::ConnectFailed("tls: invalid CA PEM")) };
+    }
+    pub fn addCaPemFile(str path) => Result<int, HttpError> {
+        return match this.tlsCfg.addCaPemFile(path) { Ok(n) => Result::Ok(n), Err(_) => Result::Err(HttpError::ConnectFailed("tls: failed to load CA file")) };
+    }
+    pub fn setInsecureSkipVerify(bool skip) => void { this.tlsCfg.setInsecureSkipVerify(skip); }
+
+    pub fn tlsConfig() => *TlsConfig => &this.tlsCfg;
+    pub fn cookies() => *CookieJar => &this.jar;
+    pub fn pool() => *HttpConnPool => &this.poolObj;
+
+    private fn dial(*HttpUrl u, int deadlineMs, **NetStream outNet, **TlsStream outTls) => Result<int, HttpError> {
+        *outNet = null;
+        *outTls = null;
+        int remMs = if deadlineMs > 0 { httpRemainingMs(deadlineMs) } else { this.timeoutMsVal };
+        if deadlineMs > 0 && remMs <= 0 { return Result::Err(HttpError::Timeout); }
+
+        *NetStream ns = new NetStream();
+        if ns == null { return Result::Err(HttpError::OutOfMemory); }
+
+        if u.hasResolvedIp() {
+            ByteBuf ep = ByteBuf();
+            u.formatEndpointInto(&ep);
+            match ns.connect(str_from_parts(ep.data, ep.len), remMs) {
+                Ok(_) => {},
+                Err(ne) => { delete ns; return Result::Err(HttpError::ConnectFailed(netErrorMessage(ne))); },
+            }
+        } else {
+            IpAddr resolved = IpAddr::V4(Ipv4Addr { a: 0, b: 0, c: 0, d: 0 });
+            if this.hasCustomDns {
+                match zx_dns::resolveIpv4WithConfig(u.host(), this.dnsCfg) {
+                    Ok(v4) => { resolved = IpAddr::V4(v4); },
+                    Err(de) => { delete ns; return Result::Err(httpDnsErrorToHttp(de)); },
+                }
+            } else {
+                match zx_dns::resolveHost(u.host(), remMs) {
+                    Ok(ip) => { resolved = ip; },
+                    Err(de) => { delete ns; return Result::Err(httpDnsErrorToHttp(de)); },
+                }
+            }
+            Endpoint epObj = Endpoint();
+            epObj.setIp(resolved, u.port());
+            ByteBuf ep = ByteBuf();
+            epObj.formatInto(&ep);
+            remMs = if deadlineMs > 0 { httpRemainingMs(deadlineMs) } else { this.timeoutMsVal };
+            if deadlineMs > 0 && remMs <= 0 { delete ns; return Result::Err(HttpError::Timeout); }
+            match ns.connect(str_from_parts(ep.data, ep.len), remMs) {
+                Ok(_) => {},
+                Err(ne) => { delete ns; return Result::Err(HttpError::ConnectFailed(netErrorMessage(ne))); },
+            }
+        }
+
+        if u.isHttps() {
+            *TlsStream ts = new TlsStream();
+            if ts == null { delete ns; return Result::Err(HttpError::OutOfMemory); }
+            remMs = if deadlineMs > 0 { httpRemainingMs(deadlineMs) } else { this.timeoutMsVal };
+            this.tlsCfg.setTimeoutMs(remMs);
+            match ts.wrapClient(ns.asTransport(), u.host(), &this.tlsCfg) {
+                Ok(_) => {
+                    *outNet = ns;
+                    *outTls = ts;
+                    return Result::Ok(0);
+                },
+                Err(te) => {
+                    delete ts;
+                    delete ns;
+                    return Result::Err(HttpError::ConnectFailed(tlsErrorMessage(te)));
+                },
+            }
+        }
+        *outNet = ns;
+        return Result::Ok(0);
+    }
+
+    private fn executeOnce(
+        str method, *HttpUrl parsed, *HttpHeaders hdrs, str body, int deadlineMs
+    ) => Result<*HttpResponse, HttpError> {
+        str wire = match encodeHttpRequest(method, parsed.hostHeader(), parsed.target(), hdrs, body) {
+            Ok(s) => s,
+            Err(e) => { return Result::Err(e); },
+        };
+        int attempt = 0;
+        loop {
+            attempt += 1;
+            *NetStream ns = null;
+            *TlsStream ts = null;
+            bool reused = false;
+            if this.keepAliveVal {
+                reused = this.poolObj.acquire(parsed.isHttps(), parsed.host(), parsed.port(), httpNowMs(), &ns, &ts);
+            }
+            if !reused {
+                match this.dial(parsed, deadlineMs, &ns, &ts) {
+                    Ok(_) => {},
+                    Err(e) => { if wire.len > 0 { str_free(wire); } return Result::Err(e); },
+                }
+            }
+            ByteTransport tr = if parsed.isHttps() { httpTlsAsTransport(ts) } else { ns.asTransport() };
+            bool sendFailed = false;
+            HttpError sendErr = HttpError::Closed;
+            match httpSendAllTr(tr, wire, deadlineMs) {
+                Ok(_) => {},
+                Err(e) => { sendFailed = true; sendErr = e; },
+            }
+            if sendFailed {
+                if ts != null { delete ts; }
+                if ns != null { delete ns; }
+                if reused && attempt == 1 && httpIsIdempotent(method) { continue; }
+                if wire.len > 0 { str_free(wire); }
+                return Result::Err(sendErr);
+            }
+
+            ByteBuf carry = ByteBuf();
+            int interimCount = 0;
+            bool readFailed = false;
+            HttpError readErr = HttpError::Closed;
+            *HttpResponse finalResp = null;
+            bool canReuse = false;
+            loop {
+                str headCopy = ""; *HttpHeaders respHdrs = null; *u8 bodyOwned = null; int bodyLen = 0;
+                match httpReadRawMessageTr(tr, this.maxBodyBytesVal, false, method, deadlineMs, &carry) {
+                    Ok(tup) => { headCopy, respHdrs, bodyOwned, bodyLen = tup; },
+                    Err(e) => { readFailed = true; readErr = e; break; },
+                }
+                str ver = ""; int code = 0; str reason = "";
+                match parseStatusLine(headCopy) {
+                    Ok(tup) => { ver, code, reason = tup; },
+                    Err(e) => {
+                        if headCopy.len > 0 { str_free(headCopy); }
+                        if respHdrs != null { delete respHdrs; }
+                        if bodyOwned != null { free(bodyOwned); }
+                        readFailed = true; readErr = e; break;
+                    },
+                }
+                if code >= 100 && code < 200 && code != 101 {
+                    if headCopy.len > 0 { str_free(headCopy); }
+                    if respHdrs != null { delete respHdrs; }
+                    if bodyOwned != null { free(bodyOwned); }
+                    interimCount += 1;
+                    if interimCount > HTTP_MAX_1XX_RESPONSES {
+                        readFailed = true; readErr = HttpError::MalformedMessage("too many 1xx responses"); break;
+                    }
+                    continue;
+                }
+                canReuse = this.keepAliveVal && carry.len == 0 && httpCanKeepAlive(ver, respHdrs);
+                // Auto-decompress gzip/deflate when enabled.
+                if this.autoDecompressVal && bodyOwned != null && bodyLen > 0 {
+                    ByteBuf dec = ByteBuf();
+                    match httpMaybeDecompress(respHdrs, bodyOwned, bodyLen, this.maxBodyBytesVal, &dec) {
+                        Ok(didDec) => {
+                            if didDec {
+                                free(bodyOwned);
+                                bodyOwned = dec.takeOwnedPtr(&bodyLen);
+                            }
+                        },
+                        Err(de) => {
+                            if headCopy.len > 0 { str_free(headCopy); }
+                            if respHdrs != null { delete respHdrs; }
+                            free(bodyOwned);
+                            readFailed = true; readErr = de; canReuse = false; break;
+                        },
+                    }
+                }
+                finalResp = new HttpResponse(ver, code, reason, respHdrs, bodyOwned, bodyLen);
+                if headCopy.len > 0 { str_free(headCopy); }
+                if finalResp == null || !finalResp.isValid() {
+                    if finalResp != null { delete finalResp; finalResp = null; }
+                    readFailed = true; readErr = HttpError::OutOfMemory; canReuse = false;
+                }
+                break;
+            }
+            if readFailed {
+                if ts != null { delete ts; }
+                if ns != null { delete ns; }
+                if reused && attempt == 1 && httpIsIdempotent(method) { continue; }
+                if wire.len > 0 { str_free(wire); }
+                return Result::Err(readErr);
+            }
+            if canReuse {
+                this.poolObj.release(parsed.isHttps(), parsed.host(), parsed.port(), ns, ts, httpNowMs());
+            } else {
+                if ts != null { delete ts; }
+                if ns != null { delete ns; }
+            }
+            if wire.len > 0 { str_free(wire); }
+            return Result::Ok(finalResp);
+        }
+    }
+
+    /// Sends an HTTP/HTTPS request with cookies, compression, Keep-Alive pooling, and redirects.
+    pub fn request(str method, str url, *HttpHeaders extraHeaders, str body) => Result<*HttpResponse, HttpError> {
+        *HttpUrl curUrl = match parseHttpUrl(url) { Ok(u) => u, Err(e) => { return Result::Err(e); } };
+        ByteBuf curMethod = ByteBuf(); curMethod.pushStr(method);
+        ByteBuf curBody = ByteBuf(); curBody.pushStr(body);
+        HttpHeaders curHdrs = HttpHeaders();
+        if extraHeaders != null {
+            match extraHeaders.cloneInto(&curHdrs) { Ok(_) => {}, Err(e) => { delete curUrl; return Result::Err(e); }, }
+        }
+        int deadlineMs = httpDeadlineFromTimeout(this.timeoutMsVal);
+        int hops = 0;
+        loop {
+            HttpHeaders reqHdrs = HttpHeaders();
+            match curHdrs.cloneInto(&reqHdrs) { Ok(_) => {}, Err(e) => { delete curUrl; return Result::Err(e); }, }
+            if this.autoDecompressVal && !reqHdrs.has("Accept-Encoding") {
+                reqHdrs.set("Accept-Encoding", "gzip, deflate");
+            }
+            if this.keepAliveVal && !reqHdrs.has("Connection") {
+                reqHdrs.set("Connection", "keep-alive");
+            }
+            if this.useCookiesVal && !reqHdrs.has("Cookie") {
+                ByteBuf ck = ByteBuf();
+                if this.jar.buildCookieHeader(curUrl, wallClockUnixSec(), &ck) {
+                    reqHdrs.set("Cookie", str_from_parts(ck.data, ck.len));
+                }
+            }
+            str mStr = str_from_parts(curMethod.data, curMethod.len);
+            str bStr = if curBody.len > 0 { str_from_parts(curBody.data, curBody.len) } else { "" };
+            *HttpResponse resp = match this.executeOnce(mStr, curUrl, &reqHdrs, bStr, deadlineMs) {
+                Ok(r) => r,
+                Err(e) => { delete curUrl; return Result::Err(e); },
+            };
+            if this.useCookiesVal {
+                this.jar.storeFromResponse(curUrl, resp.headers(), wallClockUnixSec());
+            }
+            int code = resp.statusCode();
+            bool isRedir = code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+            if !this.followRedirectsVal || !isRedir {
+                delete curUrl;
+                return Result::Ok(resp);
+            }
+            str loc = resp.header("Location");
+            if loc.len == 0 {
+                delete curUrl;
+                return Result::Ok(resp);
+            }
+            if hops >= this.maxRedirectsVal {
+                delete resp;
+                delete curUrl;
+                return Result::Err(HttpError::InvalidUrl("http: too many redirects"));
+            }
+            *HttpUrl nextUrl = match resolveRedirectUrl(curUrl, loc) {
+                Ok(u) => u,
+                Err(e) => { delete resp; delete curUrl; return Result::Err(e); },
+            };
+            delete resp;
+            if curUrl.isHttps() && !nextUrl.isHttps() {
+                delete nextUrl;
+                delete curUrl;
+                return Result::Err(HttpError::InvalidUrl("http: refusing HTTPS to HTTP redirect downgrade"));
+            }
+            if !httpSameOrigin(curUrl, nextUrl) {
+                curHdrs.remove("Authorization");
+                curHdrs.remove("Proxy-Authorization");
+                curHdrs.remove("Cookie");
+            }
+            if code == 303 && !zx_core::asciiEqIgnoreCase(mStr, "HEAD") {
+                curMethod.clear(); curMethod.pushStr("GET");
+                curBody.clear();
+                curHdrs.remove("Content-Type");
+                curHdrs.remove("Content-Length");
+            } else if (code == 301 || code == 302) && zx_core::asciiEqIgnoreCase(mStr, "POST") {
+                curMethod.clear(); curMethod.pushStr("GET");
+                curBody.clear();
+                curHdrs.remove("Content-Type");
+                curHdrs.remove("Content-Length");
+            }
+            delete curUrl;
+            curUrl = nextUrl;
+            hops += 1;
+        }
+    }
+
+    pub fn get(str url) => Result<*HttpResponse, HttpError> => this.request("GET", url, null, "");
+
+    pub fn post(str url, str contentType, str body) => Result<*HttpResponse, HttpError> {
+        HttpHeaders hdrs = HttpHeaders();
+        if contentType.len > 0 {
+            match hdrs.set("Content-Type", contentType) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        }
+        return this.request("POST", url, &hdrs, body);
+    }
+
+    /// Zero-manual-`delete` helper writing response body into `out` and returning status code.
+    pub fn getBytes(str url, *ByteBuf out) => Result<int, HttpError> {
+        if out == null { return Result::Err(HttpError::MalformedMessage("null output buffer")); }
+        out.clear();
+        return match this.get(url) {
+            Ok(resp) => {
+                int code = resp.statusCode();
+                out.pushBytes(resp.body().ptr, resp.bodyLen());
+                delete resp;
+                Result::Ok(code)
+            },
+            Err(e) => Result::Err(e),
+        };
+    }
+
+    pub fn getText(str url, *ByteBuf out) => Result<int, HttpError> => this.getBytes(url, out);
+
+    pub fn postJson(str url, str jsonBody, *ByteBuf out) => Result<int, HttpError> {
+        if out == null { return Result::Err(HttpError::MalformedMessage("null output buffer")); }
+        out.clear();
+        return match this.post(url, "application/json", jsonBody) {
+            Ok(resp) => {
+                int code = resp.statusCode();
+                out.pushBytes(resp.body().ptr, resp.bodyLen());
+                delete resp;
+                Result::Ok(code)
+            },
+            Err(e) => Result::Err(e),
+        };
+    }
+}
+
+/// Fluent stack-allocated HTTP request builder (no manual `delete` needed).
+pub class HttpRequestBuilder {
+    private *HttpClient client;
+    private ByteBuf methodBuf;
+    private ByteBuf urlBuf;
+    private HttpHeaders hdrs;
+    private ByteBuf bodyBuf;
+
+    pub HttpRequestBuilder(*HttpClient cli, str method, str url) {
+        this.client = cli;
+        this.methodBuf = ByteBuf(); this.methodBuf.pushStr(method);
+        this.urlBuf = ByteBuf(); this.urlBuf.pushStr(url);
+        this.hdrs = HttpHeaders();
+        this.bodyBuf = ByteBuf();
+    }
+
+    pub fn header(str name, str value) => *HttpRequestBuilder {
+        this.hdrs.set(name, value);
+        return this;
+    }
+
+    pub fn bearerAuth(str token) => *HttpRequestBuilder {
+        ByteBuf v = ByteBuf();
+        v.pushStr("Bearer ");
+        v.pushStr(token);
+        this.hdrs.set("Authorization", str_from_parts(v.data, v.len));
+        return this;
+    }
+
+    pub fn jsonBody(str json) => *HttpRequestBuilder {
+        this.hdrs.set("Content-Type", "application/json");
+        this.bodyBuf.clear();
+        this.bodyBuf.pushStr(json);
+        return this;
+    }
+
+    pub fn textBody(str text) => *HttpRequestBuilder {
+        this.hdrs.set("Content-Type", "text/plain; charset=utf-8");
+        this.bodyBuf.clear();
+        this.bodyBuf.pushStr(text);
+        return this;
+    }
+
+    pub fn timeout(int ms) => *HttpRequestBuilder {
+        if this.client != null { this.client.setTimeoutMs(ms); }
+        return this;
+    }
+
+    pub fn followRedirects(bool v) => *HttpRequestBuilder {
+        if this.client != null { this.client.setFollowRedirects(v); }
+        return this;
+    }
+
+    pub fn send() => Result<*HttpResponse, HttpError> {
+        if this.client == null { return Result::Err(HttpError::Closed); }
+        return this.client.request(
+            str_from_parts(this.methodBuf.data, this.methodBuf.len),
+            str_from_parts(this.urlBuf.data, this.urlBuf.len),
+            &this.hdrs,
+            if this.bodyBuf.len > 0 { str_from_parts(this.bodyBuf.data, this.bodyBuf.len) } else { "" }
+        );
+    }
+
+    pub fn sendInto(*ByteBuf out) => Result<int, HttpError> {
+        if out == null { return Result::Err(HttpError::MalformedMessage("null output buffer")); }
+        out.clear();
+        return match this.send() {
+            Ok(resp) => {
+                int code = resp.statusCode();
+                out.pushBytes(resp.body().ptr, resp.bodyLen());
+                delete resp;
+                Result::Ok(code)
+            },
+            Err(e) => Result::Err(e),
+        };
+    }
+}
+
+// =========================================================================
+// Backward-compatible 0.2.1 top-level client functions + 0.3.0 quick helpers
+// =========================================================================
+
+pub fn httpRequestWithDns(
+    str method, str url, *HttpHeaders extraHeaders, str body, DnsConfig dnsCfg,
+    int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS, int maxBodyBytes = HTTP_MAX_BODY_BYTES
+) => Result<*HttpResponse, HttpError> {
+    HttpClient cli = HttpClient();
+    cli.setDnsConfig(dnsCfg);
+    cli.setTimeoutMs(timeoutMs);
+    cli.setMaxBodyBytes(maxBodyBytes);
+    cli.setKeepAlive(false);
+    return cli.request(method, url, extraHeaders, body);
+}
+
+pub fn httpRequest(
+    str method, str url, *HttpHeaders extraHeaders, str body,
+    int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS, int maxBodyBytes = HTTP_MAX_BODY_BYTES
+) => Result<*HttpResponse, HttpError> {
+    HttpClient cli = HttpClient();
+    cli.setTimeoutMs(timeoutMs);
+    cli.setMaxBodyBytes(maxBodyBytes);
+    cli.setKeepAlive(false);
+    return cli.request(method, url, extraHeaders, body);
+}
+
+pub fn httpGet(str url, int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS) => Result<*HttpResponse, HttpError> {
+    return httpRequest("GET", url, null, "", timeoutMs: timeoutMs);
+}
+
+pub fn httpPost(str url, str contentType, str body, int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS) => Result<*HttpResponse, HttpError> {
+    HttpClient cli = HttpClient();
+    cli.setTimeoutMs(timeoutMs);
+    cli.setKeepAlive(false);
+    return cli.post(url, contentType, body);
+}
+
+/// Zero-manual-`delete` GET returning HTTP status code and writing decoded body into `out`.
+pub fn httpGetText(str url, *ByteBuf out, int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS) => Result<int, HttpError> {
+    HttpClient cli = HttpClient();
+    cli.setTimeoutMs(timeoutMs);
+    cli.setKeepAlive(false);
+    return cli.getText(url, out);
+}
+
+/// Zero-manual-`delete` GET returning HTTP status code and writing decoded bytes into `out`.
+pub fn httpGetBytes(str url, *ByteBuf out, int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS) => Result<int, HttpError> {
+    HttpClient cli = HttpClient();
+    cli.setTimeoutMs(timeoutMs);
+    cli.setKeepAlive(false);
+    return cli.getBytes(url, out);
+}
+
+/// Zero-manual-`delete` POST JSON returning HTTP status code and writing decoded body into `out`.
+pub fn httpPostJson(str url, str jsonBody, *ByteBuf out, int timeoutMs = HTTP_DEFAULT_TIMEOUT_MS) => Result<int, HttpError> {
+    HttpClient cli = HttpClient();
+    cli.setTimeoutMs(timeoutMs);
+    cli.setKeepAlive(false);
+    return cli.postJson(url, jsonBody, out);
+}

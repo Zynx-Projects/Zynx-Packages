@@ -1,0 +1,275 @@
+//! HTTP/HTTPS URL parser supporting IPv4, bracketed IPv6 literals (`[::1]`), and DNS hostnames,
+//! plus redirect resolution and same-origin comparison.
+
+import "std/core/mem";
+import "std/core/result";
+import "std/net/net";
+import "zx-core" as zx_core;
+import "zx-dns" as zx_dns;
+import "./headers";
+
+/// Parsed `http://` or `https://` URL with RAII ownership.
+pub class HttpUrl {
+    private bool httpsFlag;
+    private bool ipv6Flag;
+    private *u8 hostBuf;
+    private int hostLen;
+    private *u8 targetBuf;
+    private int targetLen;
+    private *u8 hostHdrBuf;
+    private int hostHdrLen;
+    private Ipv4Addr addr;
+    private Ipv6Addr addr6;
+    private bool hasIpVal;
+    private int portNum;
+    private bool allocOk;
+
+    pub HttpUrl(bool isHttps, str host, Ipv4Addr ip, Ipv6Addr ip6, bool hasIp, bool isV6, int port, str target) {
+        this.httpsFlag = isHttps;
+        this.ipv6Flag = isV6;
+        this.allocOk = true;
+        this.hostBuf = httpDupSlice(host.ptr, host.len);
+        if host.len > 0 && this.hostBuf == null { this.allocOk = false; }
+        this.hostLen = if this.hostBuf != null { host.len } else { 0 };
+
+        this.targetBuf = httpDupSlice(target.ptr, target.len);
+        if target.len > 0 && this.targetBuf == null { this.allocOk = false; }
+        this.targetLen = if this.targetBuf != null { target.len } else { 0 };
+
+        this.addr = ip;
+        this.addr6 = ip6;
+        this.hasIpVal = hasIp;
+        this.portNum = port;
+
+        int defaultPort = if isHttps { 443 } else { 80 };
+        ByteBuf hb = ByteBuf();
+        bool ok = true;
+        if isV6 {
+            match hb.pushByte(91) { Ok(_) => {}, Err(_) => { ok = false; }, }
+        }
+        if ok {
+            match hb.pushStr(host) { Ok(_) => {}, Err(_) => { ok = false; }, }
+        }
+        if ok && isV6 {
+            match hb.pushByte(93) { Ok(_) => {}, Err(_) => { ok = false; }, }
+        }
+        if ok && port != defaultPort {
+            match hb.pushByte(58) { Ok(_) => {}, Err(_) => { ok = false; }, }
+            if ok {
+                match hb.pushInt(port) { Ok(_) => {}, Err(_) => { ok = false; }, }
+            }
+        }
+        if !ok {
+            this.allocOk = false;
+            hb.resetAndFree();
+            this.hostHdrBuf = null;
+            this.hostHdrLen = 0;
+        } else {
+            int hl = 0;
+            this.hostHdrBuf = hb.takeOwnedPtr(&hl);
+            this.hostHdrLen = hl;
+        }
+    }
+
+    ~HttpUrl() {
+        if this.hostBuf != null { free(this.hostBuf); this.hostBuf = null; }
+        if this.targetBuf != null { free(this.targetBuf); this.targetBuf = null; }
+        if this.hostHdrBuf != null { free(this.hostHdrBuf); this.hostHdrBuf = null; }
+        this.hostLen = 0; this.targetLen = 0; this.hostHdrLen = 0;
+        this.allocOk = false;
+    }
+
+    pub fn isValid() => bool => this.allocOk;
+    pub fn isHttps() => bool => this.httpsFlag;
+    pub fn isIpv6() => bool => this.ipv6Flag;
+    pub fn scheme() => str => if this.httpsFlag { "https" } else { "http" };
+    pub fn host() => str => if this.hostBuf != null && this.hostLen > 0 { str_from_parts(this.hostBuf, this.hostLen) } else { "" };
+    pub fn ip() => Ipv4Addr => this.addr;
+    pub fn ipv6() => Ipv6Addr => this.addr6;
+    pub fn hasResolvedIp() => bool => this.hasIpVal;
+    pub fn port() => int => this.portNum;
+    pub fn target() => str => if this.targetBuf != null && this.targetLen > 0 { str_from_parts(this.targetBuf, this.targetLen) } else { "/" };
+    pub fn hostHeader() => str => if this.hostHdrBuf != null && this.hostHdrLen > 0 { str_from_parts(this.hostHdrBuf, this.hostHdrLen) } else { "" };
+
+    /// Formats the connect endpoint (`"host:port"` or `"[::1]:port"`) into `out`.
+    pub fn formatEndpointInto(*ByteBuf out) => void {
+        if out == null { return; }
+        out.clear();
+        if this.ipv6Flag { out.pushByte(91); }
+        out.pushStr(this.host());
+        if this.ipv6Flag { out.pushByte(93); }
+        out.pushByte(58);
+        out.pushInt(this.portNum);
+    }
+}
+
+fn httpZeroIpv6() => Ipv6Addr {
+    return Ipv6Addr { s0: 0, s1: 0, s2: 0, s3: 0, s4: 0, s5: 0, s6: 0, s7: 0 };
+}
+
+/// Parses an `http://` or `https://` URL (supporting IPv4, bracketed IPv6, and DNS hostnames).
+/// Caller owns returned `*HttpUrl` and must release it with `delete`.
+pub fn parseHttpUrl(str url) => Result<*HttpUrl, HttpError> {
+    if url.len < 7 || httpHasCtlOrSpace(url) {
+        return Result::Err(HttpError::InvalidUrl("empty or malformed URL"));
+    }
+    bool isHttps = false;
+    int restStart = 7;
+    if url.len >= 8 && zx_core::asciiEqIgnoreCase(str_from_parts(url.ptr, 8), "https://") {
+        isHttps = true;
+        restStart = 8;
+    } else if !zx_core::asciiEqIgnoreCase(str_from_parts(url.ptr, 7), "http://") {
+        return Result::Err(HttpError::InvalidUrl("URL must start with http:// or https://"));
+    }
+
+    int authEnd = restStart;
+    while authEnd < url.len && url[authEnd] != 47 && url[authEnd] != 63 && url[authEnd] != 35 {
+        if url[authEnd] == 92 || url[authEnd] == 64 {
+            return Result::Err(HttpError::InvalidUrl("invalid authority in URL"));
+        }
+        authEnd += 1;
+    }
+    if authEnd <= restStart {
+        return Result::Err(HttpError::InvalidUrl("missing host in URL"));
+    }
+
+    str authority = str_from_parts(&url.ptr[restStart], authEnd - restStart);
+    int defaultPort = if isHttps { 443 } else { 80 };
+    int port = defaultPort;
+    str host = authority;
+    bool isV6 = false;
+    bool hasIp = false;
+    Ipv4Addr ip = Ipv4Addr { a: 0, b: 0, c: 0, d: 0 };
+    Ipv6Addr ip6 = httpZeroIpv6();
+
+    if authority[0] == 91 { // '[' IPv6 literal
+        int rb = -1;
+        int ai = 1;
+        while ai < authority.len {
+            if authority[ai] == 93 { rb = ai; break; }
+            ai += 1;
+        }
+        if rb < 2 {
+            return Result::Err(HttpError::InvalidUrl("malformed bracketed IPv6 literal"));
+        }
+        host = str_from_parts(&authority.ptr[1], rb - 1);
+        match parseIpv6(host) {
+            Ok(v6) => { ip6 = v6; isV6 = true; hasIp = true; },
+            Err(_) => { return Result::Err(HttpError::InvalidUrl("invalid IPv6 address in URL")); },
+        }
+        if rb + 1 < authority.len {
+            if authority[rb + 1] != 58 || rb + 2 >= authority.len {
+                return Result::Err(HttpError::InvalidUrl("invalid port after IPv6 literal"));
+            }
+            str portStr = str_from_parts(&authority.ptr[rb + 2], authority.len - rb - 2);
+            int pv = 0;
+            int pi = 0;
+            while pi < portStr.len {
+                if !zx_core::asciiIsDigit(portStr[pi]) { return Result::Err(HttpError::InvalidUrl("invalid port in URL")); }
+                pv = pv * 10 + ((portStr[pi] - 48) as int);
+                if pv > 65535 { return Result::Err(HttpError::InvalidUrl("port out of range")); }
+                pi += 1;
+            }
+            if pv <= 0 { return Result::Err(HttpError::InvalidUrl("port must be 1..65535")); }
+            port = pv;
+        }
+    } else {
+        int colon = -1;
+        int ai = 0;
+        while ai < authority.len {
+            if authority[ai] == 58 {
+                if colon >= 0 { return Result::Err(HttpError::InvalidUrl("invalid port syntax in URL")); }
+                colon = ai;
+            }
+            ai += 1;
+        }
+        if colon >= 0 {
+            host = str_from_parts(authority.ptr, colon);
+            str portStr = str_from_parts(&authority.ptr[colon + 1], authority.len - colon - 1);
+            if portStr.len == 0 { return Result::Err(HttpError::InvalidUrl("empty port in URL")); }
+            int pv = 0;
+            int pi = 0;
+            while pi < portStr.len {
+                if !zx_core::asciiIsDigit(portStr[pi]) { return Result::Err(HttpError::InvalidUrl("invalid port in URL")); }
+                pv = pv * 10 + ((portStr[pi] - 48) as int);
+                if pv > 65535 { return Result::Err(HttpError::InvalidUrl("port out of range")); }
+                pi += 1;
+            }
+            if pv <= 0 { return Result::Err(HttpError::InvalidUrl("port must be 1..65535")); }
+            port = pv;
+        }
+        match parseIpv4(host) {
+            Ok(parsed) => { ip = parsed; hasIp = true; },
+            Err(_) => {
+                if !zx_dns::isValidDnsName(host) {
+                    return Result::Err(HttpError::InvalidUrl("invalid IP address or DNS hostname"));
+                }
+            },
+        }
+    }
+
+    int targetEnd = url.len;
+    int ti = authEnd;
+    while ti < url.len {
+        if url[ti] == 35 { targetEnd = ti; break; }
+        ti += 1;
+    }
+    str target = "/";
+    ByteBuf ownedQuery = ByteBuf();
+    if targetEnd > authEnd {
+        if url[authEnd] == 47 {
+            target = str_from_parts(&url.ptr[authEnd], targetEnd - authEnd);
+        } else {
+            match httpPushByte(&ownedQuery, 47) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+            match httpPushBytes(&ownedQuery, &url.ptr[authEnd], targetEnd - authEnd) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+            target = str_from_parts(ownedQuery.data, ownedQuery.len);
+        }
+    }
+    *HttpUrl res = new HttpUrl(isHttps, host, ip, ip6, hasIp, isV6, port, target);
+    ownedQuery.resetAndFree();
+    if res == null { return Result::Err(HttpError::OutOfMemory); }
+    if !res.isValid() { delete res; return Result::Err(HttpError::OutOfMemory); }
+    return Result::Ok(res);
+}
+
+/// Returns `true` if `a` and `b` share identical `(scheme, lowercase host, port)`.
+pub fn httpSameOrigin(*HttpUrl a, *HttpUrl b) => bool {
+    if a == null || b == null { return false; }
+    return a.isHttps() == b.isHttps()
+        && a.port() == b.port()
+        && zx_core::asciiEqIgnoreCase(a.host(), b.host());
+}
+
+/// Resolves an HTTP `Location` header relative to `base`.
+pub fn resolveRedirectUrl(*HttpUrl base, str location) => Result<*HttpUrl, HttpError> {
+    if base == null || location.len == 0 || httpHasCtlOrSpace(location) {
+        return Result::Err(HttpError::InvalidUrl("invalid redirect Location"));
+    }
+    if location.len >= 7 && (zx_core::asciiEqIgnoreCase(str_from_parts(location.ptr, 7), "http://")
+        || (location.len >= 8 && zx_core::asciiEqIgnoreCase(str_from_parts(location.ptr, 8), "https://"))) {
+        return parseHttpUrl(location);
+    }
+    ByteBuf full = ByteBuf();
+    full.pushStr(base.scheme());
+    full.pushStr("://");
+    if location.len >= 2 && location[0] == 47 && location[1] == 47 {
+        full.pushStr(str_from_parts(&location.ptr[2], location.len - 2));
+        return parseHttpUrl(str_from_parts(full.data, full.len));
+    }
+    full.pushStr(base.hostHeader());
+    if location[0] == 47 {
+        full.pushStr(location);
+    } else {
+        // Resolve relative to parent directory of base.target().
+        str bt = base.target();
+        int qPos = bt.len;
+        int i = 0;
+        while i < bt.len { if bt[i] == 63 { qPos = i; break; } i += 1; }
+        int lastSlash = 0;
+        i = 0;
+        while i < qPos { if bt[i] == 47 { lastSlash = i; } i += 1; }
+        full.pushBytes(bt.ptr, lastSlash + 1);
+        full.pushStr(location);
+    }
+    return parseHttpUrl(str_from_parts(full.data, full.len));
+}

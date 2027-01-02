@@ -1,6 +1,6 @@
 # Zynx-Packages
 
-维护 [Zynx](https://git.0d000721.com/creationwong/Zynx)（GitHub 镜像与便携包发布：[`Zynx-Projects/Zynx`](https://github.com/Zynx-Projects/Zynx)）的官方独立包 monorepo，面向 **`Zynx v0.6.0`（正式版）** 及以上基线，统一使用 `zxpkg` 将 `zx-*` 库包编译为确定性的跨平台 `.zp` 原生包（`ZPX1` + `ZXA1`，`mode=0o644`、`mtime=0`、LF 规范化，附 SHA-256）。
+维护 [Zynx](https://git.0d000721.com/creationwong/Zynx)（GitHub 镜像与便携包发布：[`Zynx-Projects/Zynx`](https://github.com/Zynx-Projects/Zynx)）的官方独立包 monorepo，面向 **`Zynx v0.7.0`** 及以上基线（原有核心包继续兼容 `>= 0.6.0-rc.1`），统一使用 `zxpkg` 将 `zx-*` 库包编译为确定性的跨平台 `.zp` 原生包（`ZPX1` + `ZXA1`，`mode=0o644`、`mtime=0`、LF 规范化，附 SHA-256）。快速示例见 [docs/quickstart.md](docs/quickstart.md)。
 
 ## 目录结构
 
@@ -11,33 +11,24 @@ Zynx-Packages/
 │   ├── release.yml            # 全局 tag V* 正式版发布工作流
 │   └── verify-and-package.yml # 可复用构建、三平台验证、字节一致比对与索引生成
 ├── docs/
+│   ├── quickstart.md              # 各官方库 5 行上手指南
 │   ├── tier2-crypto-interfaces.md # Tier-2（RSA/ECC/X.509/TLS 1.3）原语接口契约
 │   └── zynx-version-spec.md       # .zp 包 [engines] zynx（node-semver）版本范围规范与原生实现蓝图
 ├── packages/
 │   ├── zx-core/               # 零依赖基础包（0.1.0，无符号位运算/端序/CT/ASCII/整数格式化/ByteBuf）
-│   │   ├── manifest.zm
-│   │   └── src/lib.zx
 │   ├── zx-bigint/             # 零包依赖密码学大整数库（0.1.0，基数 2^30、CIOS、Joye-Yen、Knuth D、BPSW）
-│   │   ├── manifest.zm
-│   │   └── src/lib.zx
 │   ├── zx-example/            # 示例包（0.1.0，Hello 问候助手）
-│   │   ├── manifest.zm
-│   │   └── src/lib.zx
-│   ├── zx-crypto/             # 密码学库（0.1.1，SHA-256/512、BLAKE2b、HMAC/HKDF/PBKDF2、Argon2、ChaCha20-Poly1305）
-│   │   ├── manifest.zm
-│   │   └── src/lib.zx
-│   ├── zx-matrix/             # 复数与稠密矩阵库（0.2.1，Clinger 解析、scaled norm、Smith 除法、共享 LU、thin QR）
-│   │   ├── manifest.zm
-│   │   └── src/lib.zx
-│   ├── zx-dns/                # 纯 Zynx RFC 1035/5452 DNS 解析库（0.1.1，Windows GetNetworkParams、多 NS、TCP 回退）
-│   │   ├── manifest.zm
-│   │   └── src/lib.zx
-│   ├── zx-http/               # 明文 HTTP/1.1 客户端与单线程服务端库（0.2.1，RFC 9110/9112 加固、O(n) chunked、1xx）
-│   │   ├── manifest.zm
-│   │   └── src/lib.zx
+│   ├── zx-zlib/               # 纯 Zynx DEFLATE/zlib/gzip 库（0.1.0）
+│   ├── zx-xml/                # 安全 XML 1.0 DOM/解析/构建库（0.1.0，禁 XXE/DTD）
+│   ├── zx-serial/             # 跨平台串口通信库（0.1.0，Win32/Linux termios2/macOS termios）
+│   ├── zx-crypto/             # 密码学库（0.2.0，SHA-256/384/512、BLAKE2b、AES-GCM、ChaCha20-Poly1305、X25519/Ed25519/P-256/P-384）
+│   ├── zx-x509/               # ASN.1 DER/PEM、RSA-PSS/PKCS#1 v1.5、X.509 v3 证书链与系统根证书库（0.1.0）
+│   ├── zx-matrix/             # 复数与稠密矩阵库（0.2.1）
+│   ├── zx-dns/                # 纯 Zynx RFC 1035/5452 DNS 解析库（0.2.0，支持 IPv4/IPv6/双栈）
+│   ├── zx-net/                # 易用双栈 TCP/UDP 与 MemPipe 库（0.1.0）
+│   ├── zx-tls/                # 纯 Zynx 严格 TLS 1.3 客户端与最小服务端库（0.1.0）
+│   ├── zx-http/               # HTTP/1.1 & HTTPS (TLS 1.3) 客户端与服务端库（0.3.0，gzip/Cookie/Pool/Router/Builder）
 │   └── zx-ui/                 # 跨平台通用 UI 库（0.1.1，多模块 ZXA1，src/lib.zx 为入口）
-│       ├── manifest.zm
-│       └── src/               # core/font/display_list/raster/layout/widgets/immediate/platform/backend_*
 ├── examples/                  # 交互式桌面示例（不打入 .zp，不阻塞无头测试）
 │   ├── zx-ui-demo/            # 保留模式 + 即时模式可切换演示窗口
 │   └── zx-ui-cli-switch/      # `@bind("zx-ui")` CLI/UI 双模切换验证示例
@@ -78,10 +69,16 @@ Zynx-Packages/
 | `zx-core` | `0.1.0` | 零依赖基础原语：32/64 位无符号位运算与进位/借位/乘法、U16/U32/U64 BE/LE 端序、常量时间比较/清零/重叠检测、ASCII/Hex、无堆分配 `INT64_MIN` 安全 `formatIntInto`、防 `free("")` 的 `ByteBuf` | `std/mem`, `std/result` |
 | `zx-bigint` | `0.1.0` | 零包依赖密码学大整数库：基数 $2^{30}$ 有符号 `BigInt`（析构擦除）、CT 掩码/交换原语、Karatsuba、Knuth Algorithm D（含 Step D6 add-back）、`OS2IP`/`I2OSP`、`BarrettCtx`、`MontCtx`（CIOS + Dussé-Kaliski `n0Prime`）、Joye-Yen 模幂阶梯、Binary GCD/XGCD、Miller-Rabin + FIPS 186-5 B.3.3 Strong Lucas / Baillie-PSW、素数生成（源码级 CT，待后端屏障加固） | `std/entropy`, `std/mem`, `std/result` |
 | `zx-example` | `0.1.0` | 示例 Hello 问候库 | `std/console` |
-| `zx-crypto` | `0.1.1` | 密码学套件：SHA-256/512、BLAKE2b（RFC 7693）、HMAC-SHA256（预计算 midstate）、HKDF-SHA256（RFC 5869）、PBKDF2-HMAC-SHA256（RFC 7914，零分配循环）、Argon2d/2i/2id v`0x13`（RFC 9106 + PHC）、ChaCha20-Poly1305 AEAD（RFC 8439）、Hex/Base64/Base64URL、CSPRNG、重导出 `zx-core` 位运算/端序（详见 [docs/tier2-crypto-interfaces.md](docs/tier2-crypto-interfaces.md)；未经独立第三方安全审计） | `zx-core`, `std/entropy`, `std/mem`, `std/result`, `std/sync` |
+| `zx-zlib` | `0.1.0` | 纯 Zynx RFC 1950/1951/1952 DEFLATE、zlib、gzip（含多成员拼接、CRC32/Adler32 与防炸弹 `maxOutputBytes`） | `zx-core` |
+| `zx-xml` | `0.1.0` | 安全 XML 1.0：扁平 Arena DOM、路径查询、`XmlBuilder`、默认禁用 DTD 与外部实体（防 XXE/Billion Laughs） | `zx-core` |
+| `zx-serial` | `0.1.0` | 跨平台串口通信：`Win32 kernel32`（`\\.\COMn`）、`Linux termios2`（`linux_syscall6`）、`macOS termios/IOSSIOSPEED`、端口枚举、`readLine`/`readUntil` | `zx-core` |
+| `zx-crypto` | `0.2.0` | 密码学套件：SHA-256/384/512、BLAKE2b、HMAC/HKDF（SHA-256/384）、PBKDF2-HMAC-SHA256、Argon2d/2i/2id v`0x13`、ChaCha20-Poly1305、无查表 AES-128/256-GCM、X25519、Ed25519、NIST P-256/P-384、Hex/Base64/Base64URL、CSPRNG（源码级 CT，未经独立第三方安全审计） | `zx-core`, `std/math/entropy`, `std/core/mem`, `std/core/result`, `std/sync/sync` |
+| `zx-x509` | `0.1.0` | 严格 ASN.1 DER/PEM、RSA PKCS#1 v1.5 & PSS、X.509 v3 证书解析、RFC 6125 SAN 主机名校验、跨平台系统根证书 `TrustStore`（未经独立第三方安全审计） | `zx-core`, `zx-bigint`, `zx-crypto` |
 | `zx-matrix` | `0.2.1` | `Complex` 与 IEEE-754 `f64` 稠密 RAII `Matrix`：Clinger (1990) 浮点解析、LAPACK `lassq` 缩放范数、Smith 复数除法、共享行缩放部分主元 LU（`det`/`logAbsDet`/`detSign`/`luInto`/`luSolveInto`/`solveInto`/`inverseInto`）、`qrThinInto`、`32×32` 分块乘法与 `16×16` 转置、溢出/OOM 安全构造与别名保护（推荐使用 `zx_matrix::Matrix` / `zx_matrix::Complex`） | `std/math`, `std/mem`, `std/result` |
-| `zx-dns` | `0.1.1` | 纯 Zynx RFC 1035 / RFC 5452 DNS 解析器：严格主机名校验、`0xC0` 仅向后压缩指针与 CNAME 环检测、CSPRNG TXID、Question 回显校验、UDP 单调超时 + 源地址匹配 + `TC=1` TCP 回退、多服务器发现（`ZYNX_DNS_SERVERS` → Windows `iphlpapi.dll!GetNetworkParams` 或 POSIX `/etc/resolv.conf`） | `zx-core`, `std/entropy`, `std/ffi`, `std/mem`, `std/net`, `std/os`, `std/result`, `std/time` |
-| `zx-http` | `0.2.1` | 明文 HTTP/1.1 客户端与单线程服务端（RFC 9110 / RFC 9112）：CRLF 严格帧定界、防走私（禁裸 CR/LF、禁 CTL、禁重复 `TE`/`Host`、禁 `TE+CL`、体缓冲前校验起始行）、有状态 $O(n)$ `ChunkDecoder`（防 `free("")`、禁尾随字节与非法 trailer）、单调 deadline 防 slowloris、零拷贝 CL/EOF 体读取、`1xx` 跳过、`204`/`1xx` 省去 `Content-Length`、`httpRequestWithDns`（暂不含 TLS/IPv6 字面量） | `zx-core`, `zx-dns`, `std/mem`, `std/net`, `std/result`, `std/time` |
+| `zx-dns` | `0.2.0` | 纯 Zynx RFC 1035 / RFC 5452 DNS 解析器：A（IPv4）+ AAAA（IPv6）+ `resolveHost` 双栈、`dnsListNameservers`、严格主机名校验、`0xC0` 仅向后压缩指针与 CNAME 环检测、CSPRNG TXID、UDP/TCP 回退 | `zx-core`, `std/entropy`, `std/ffi`, `std/mem`, `std/net`, `std/os`, `std/result`, `std/time` |
+| `zx-net` | `0.1.0` | 易用双栈 TCP/UDP 封装（兼容 `Zynx v0.7.0`）：统一 `"host:port"`/`"[::1]:port"`、`NetStream`/`NetListener`/`NetUdp`、`SO_REUSEADDR`/`TCP_NODELAY`/`shutdown`/`localPort()`、`ByteTransport` 与 `MemPipe` | `zx-core`, `zx-dns` |
+| `zx-tls` | `0.1.0` | 纯 Zynx 严格 TLS 1.3（RFC 8446）客户端与最小服务端：三大密码套件（AES-128/256-GCM、ChaCha20-Poly1305）、`x25519`/`secp256r1`/`secp384r1` + HRR、`ed25519`/ECDSA P-256/P-384/RSA-PSS、`KeyUpdate`、`close_notify`（源码级 CT，未经独立第三方安全审计） | `zx-core`, `zx-crypto`, `zx-x509`, `zx-net` |
+| `zx-http` | `0.3.0` | HTTP/1.1 & HTTPS (TLS 1.3) 客户端与服务端（兼容 `0.2.1`）：自动 `gzip`/`deflate`（防炸弹）、安全重定向（跨源剥离凭据、拒 HTTPS→HTTP 降级）、IPv6 字面量 URL、RFC 6265 `CookieJar`、Keep-Alive `HttpConnPool`、`HttpRequestBuilder`、`HttpRouter`（`404`/`405`）、`httpGetText`/`httpPostJson`/`httpGetBytes` | `zx-core`, `zx-dns`, `zx-net`, `zx-tls`, `zx-zlib` |
 | `zx-ui` | `0.1.1` | 跨平台通用 UI 库（多模块 `ZXA1`，`src/lib.zx` 为入口）：`0px` 直角 + `1px` 凹凸/蚀刻边线、双模 API（保留模式 `UiContext` + 即时模式 `ImContext`，共享 `draw*Primitive`、ID 栈 + `##`、`preedit` 渲染、`TextInput` 选区与 `Ctrl`/`Cmd` + `A/C/X/V` 剪贴板钩子）、665B O(1) 5×7 字模表、严格 UTF-8、环形队列、原子 `surfaceResize`、预乘混合修复、Win32 多窗口 `GWLP_USERDATA` / 脏矩形 / `TrackMouseEvent` / `WM_DPICHANGED`、macOS ARM64 AppKit/CoreGraphics（多窗口关联对象、`NSInvocation`、`NSWindowDelegate`、`NSMenu`、`NSTextInputClient` IME、`NSPasteboard`、`backingBuf` + sRGB `CGImage`）已实机验证；Linux（x64/ARM64 Wayland/X11，`arch_id()` 系统调用分发与 `ppoll`）已完成 ARM64 无头与 mock 协议验证，待真实桌面合成器验证 | `zx-core`, `std/ffi`, `std/math`, `std/mem`, `std/os`, `std/result` |
 
 ## 从 `Zynx v0.5.0` 升级至 `v0.6.0`

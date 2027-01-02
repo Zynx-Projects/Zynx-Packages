@@ -1,0 +1,424 @@
+//! HTTP/1.1 & HTTPS (TLS 1.3) server (`HttpConn`, `HttpServer`) and `HttpRouter`.
+
+import "std/core/mem";
+import "std/core/result";
+import "std/net/net";
+import "zx-core" as zx_core;
+import "zx-net" as zx_net;
+import "zx-tls" as zx_tls;
+import "zx-zlib" as zx_zlib;
+import "./headers";
+import "./codec";
+import "./client";
+
+/// Accepted HTTP/1.1 or HTTPS client connection with RAII cleanup.
+pub class HttpConn {
+    private *NetStream net;
+    private *TlsStream tls;
+    private int recvTimeoutMs;
+    private int sendTimeoutMs;
+    private ByteBuf carry;
+    private bool keepAlivePref;
+
+    pub HttpConn(int fd) {
+        if fd >= 0 {
+            *NetStream ns = new NetStream();
+            if ns != null { ns.adoptFd(fd); }
+            this.net = ns;
+        } else {
+            this.net = null;
+        }
+        this.tls = null;
+        this.recvTimeoutMs = 0;
+        this.sendTimeoutMs = 0;
+        this.carry = ByteBuf();
+        this.keepAlivePref = false;
+    }
+
+    ~HttpConn() {
+        this.close();
+    }
+
+    /// Transfers ownership of an accepted TCP + TLS 1.3 pair to this connection.
+    pub fn adoptTls(*NetStream ns, *TlsStream ts) => void {
+        this.close();
+        this.net = ns;
+        this.tls = ts;
+    }
+
+    pub fn isTls() => bool => this.tls != null;
+
+    pub fn setKeepAliveHint(bool v) => void { this.keepAlivePref = v; }
+
+    pub fn setRecvTimeout(int timeoutMs) => Result<int, HttpError> {
+        if this.net == null && this.tls == null { return Result::Err(HttpError::Closed); }
+        this.recvTimeoutMs = if timeoutMs > 0 { timeoutMs } else { 0 };
+        if this.net != null { this.net.setTimeout(this.recvTimeoutMs); }
+        if this.tls != null { this.tls.setTimeoutMs(this.recvTimeoutMs); }
+        return Result::Ok(0);
+    }
+
+    pub fn setSendTimeout(int timeoutMs) => Result<int, HttpError> {
+        if this.net == null && this.tls == null { return Result::Err(HttpError::Closed); }
+        this.sendTimeoutMs = if timeoutMs > 0 { timeoutMs } else { 0 };
+        if this.net != null { this.net.setTimeout(this.sendTimeoutMs); }
+        if this.tls != null { this.tls.setTimeoutMs(this.sendTimeoutMs); }
+        return Result::Ok(0);
+    }
+
+    private fn transport() => ByteTransport {
+        if this.tls != null { return httpTlsAsTransport(this.tls); }
+        if this.net != null { return this.net.asTransport(); }
+        return ByteTransport { ctx: null, readFn: null, writeFn: null, closeFn: null };
+    }
+
+    pub fn readRequest(int maxBodyBytes = HTTP_MAX_BODY_BYTES) => Result<*HttpRequest, HttpError> {
+        if this.net == null && this.tls == null { return Result::Err(HttpError::Closed); }
+        int deadlineMs = httpDeadlineFromTimeout(this.recvTimeoutMs);
+        str headCopy = ""; *HttpHeaders reqHdrs = null; *u8 bodyOwned = null; int bodyLen = 0;
+        headCopy, reqHdrs, bodyOwned, bodyLen = match httpReadRawMessageTr(this.transport(), maxBodyBytes, true, "", deadlineMs, &this.carry) {
+            Ok(tup) => tup,
+            Err(e) => { return Result::Err(e); },
+        };
+        match parseRequestLine(headCopy) {
+            Ok(tup) => {
+                str m = ""; str t = ""; str v = ""; m, t, v = tup;
+                *HttpRequest req = new HttpRequest(m, t, v, reqHdrs, bodyOwned, bodyLen);
+                if headCopy.len > 0 { str_free(headCopy); }
+                if req == null { if reqHdrs != null { delete reqHdrs; } if bodyOwned != null { free(bodyOwned); } return Result::Err(HttpError::OutOfMemory); }
+                if !req.isValid() { delete req; return Result::Err(HttpError::OutOfMemory); }
+                return Result::Ok(req);
+            },
+            Err(e) => {
+                if headCopy.len > 0 { str_free(headCopy); }
+                if reqHdrs != null { delete reqHdrs; }
+                if bodyOwned != null { free(bodyOwned); }
+                return Result::Err(e);
+            },
+        }
+    }
+
+    pub fn writeResponse(int statusCode, *HttpHeaders headers, str body) => Result<int, HttpError> {
+        if this.net == null && this.tls == null { return Result::Err(HttpError::Closed); }
+        HttpHeaders merged = HttpHeaders();
+        if headers != null {
+            match headers.cloneInto(&merged) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        }
+        if this.keepAlivePref && !merged.has("Connection") {
+            merged.set("Connection", "keep-alive");
+        }
+        str wire = match encodeHttpResponse(statusCode, httpStatusReason(statusCode), &merged, body) {
+            Ok(s) => s,
+            Err(e) => { return Result::Err(e); },
+        };
+        int deadlineMs = httpDeadlineFromTimeout(this.sendTimeoutMs);
+        Result<int, HttpError> res = httpSendAllTr(this.transport(), wire, deadlineMs);
+        if wire.len > 0 { str_free(wire); }
+        return res;
+    }
+
+    pub fn writeText(int statusCode, str body) => Result<int, HttpError> {
+        HttpHeaders hdrs = HttpHeaders();
+        match hdrs.set("Content-Type", "text/plain; charset=utf-8") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        return this.writeResponse(statusCode, &hdrs, body);
+    }
+
+    pub fn writeJson(int statusCode, str json) => Result<int, HttpError> {
+        HttpHeaders hdrs = HttpHeaders();
+        match hdrs.set("Content-Type", "application/json; charset=utf-8") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        return this.writeResponse(statusCode, &hdrs, json);
+    }
+
+    pub fn writeHtml(int statusCode, str html) => Result<int, HttpError> {
+        HttpHeaders hdrs = HttpHeaders();
+        match hdrs.set("Content-Type", "text/html; charset=utf-8") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        return this.writeResponse(statusCode, &hdrs, html);
+    }
+
+    pub fn writeRedirect(int statusCode, str location) => Result<int, HttpError> {
+        HttpHeaders hdrs = HttpHeaders();
+        match hdrs.set("Location", location) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        return this.writeResponse(statusCode, &hdrs, "");
+    }
+
+    /// Sends a gzip-compressed HTTP response (`Content-Encoding: gzip`).
+    pub fn writeGzip(int statusCode, str contentType, str body) => Result<int, HttpError> {
+        ByteBuf gz = ByteBuf();
+        match zx_zlib::gzipStr(body, &gz) {
+            Ok(_) => {},
+            Err(_) => { return Result::Err(HttpError::MalformedMessage("gzip compression failed")); },
+        }
+        HttpHeaders hdrs = HttpHeaders();
+        if contentType.len > 0 {
+            match hdrs.set("Content-Type", contentType) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        }
+        match hdrs.set("Content-Encoding", "gzip") { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        return this.writeResponse(statusCode, &hdrs, str_from_parts(gz.data, gz.len));
+    }
+
+    pub fn rawFd() => int => if this.net != null { this.net.rawFd() } else { -1 };
+
+    pub fn sendRaw(str wire) => Result<int, HttpError> {
+        if this.net == null && this.tls == null { return Result::Err(HttpError::Closed); }
+        int deadlineMs = httpDeadlineFromTimeout(this.sendTimeoutMs);
+        return httpSendAllTr(this.transport(), wire, deadlineMs);
+    }
+
+    pub fn close() => void {
+        // Close TLS first so close_notify transmits before TCP socket closes!
+        if this.tls != null {
+            delete this.tls;
+            this.tls = null;
+        }
+        if this.net != null {
+            delete this.net;
+            this.net = null;
+        }
+        this.carry.clear();
+    }
+}
+
+val int HTTP_MAX_ROUTES = 64;
+
+struct HttpRouteHandler {
+    fn(*HttpRequest, *HttpConn) => void cb;
+}
+
+/// Simple exact-path HTTP router with automatic `404 Not Found` and `405 Method Not Allowed`.
+pub class HttpRouter {
+    private *ByteBuf methods;
+    private *ByteBuf paths;
+    private *HttpRouteHandler handlers;
+    private int countVal;
+
+    pub HttpRouter() {
+        this.methods = allocZeroed<ByteBuf>(HTTP_MAX_ROUTES);
+        this.paths = allocZeroed<ByteBuf>(HTTP_MAX_ROUTES);
+        this.handlers = allocZeroed<HttpRouteHandler>(HTTP_MAX_ROUTES);
+        this.countVal = 0;
+    }
+
+    ~HttpRouter() {
+        int i = 0;
+        while i < this.countVal {
+            if this.methods != null { this.methods[i].resetAndFree(); }
+            if this.paths != null { this.paths[i].resetAndFree(); }
+            i += 1;
+        }
+        if this.methods != null { free(this.methods as *u8); this.methods = null; }
+        if this.paths != null { free(this.paths as *u8); this.paths = null; }
+        if this.handlers != null { free(this.handlers as *u8); this.handlers = null; }
+    }
+
+    pub fn route(str method, str path, fn(*HttpRequest, *HttpConn) => void handler) => bool {
+        if this.countVal >= HTTP_MAX_ROUTES || this.methods == null || this.paths == null || this.handlers == null {
+            return false;
+        }
+        int idx = this.countVal;
+        this.methods[idx] = ByteBuf(); this.methods[idx].pushStr(method);
+        this.paths[idx] = ByteBuf(); this.paths[idx].pushStr(path);
+        this.handlers[idx] = HttpRouteHandler { cb: handler };
+        this.countVal += 1;
+        return true;
+    }
+
+    pub fn get(str path, fn(*HttpRequest, *HttpConn) => void handler) => bool => this.route("GET", path, handler);
+    pub fn post(str path, fn(*HttpRequest, *HttpConn) => void handler) => bool => this.route("POST", path, handler);
+    pub fn put(str path, fn(*HttpRequest, *HttpConn) => void handler) => bool => this.route("PUT", path, handler);
+    pub fn del(str path, fn(*HttpRequest, *HttpConn) => void handler) => bool => this.route("DELETE", path, handler);
+
+    /// Dispatches `req` to the matching route handler, or sends `405` / `404`.
+    pub fn dispatch(*HttpRequest req, *HttpConn conn) => int {
+        str target = req.target();
+        int qPos = target.len;
+        int qi = 0;
+        while qi < target.len { if target[qi] == 63 { qPos = qi; break; } qi += 1; }
+        str pathOnly = str_from_parts(target.ptr, qPos);
+
+        bool pathMatched = false;
+        ByteBuf allow = ByteBuf();
+        int i = 0;
+        while i < this.countVal {
+            str rm = str_from_parts(this.methods[i].data, this.methods[i].len);
+            str rp = str_from_parts(this.paths[i].data, this.paths[i].len);
+            if rp == pathOnly {
+                pathMatched = true;
+                if allow.len > 0 { allow.pushStr(", "); }
+                allow.pushStr(rm);
+                if zx_core::asciiEqIgnoreCase(rm, req.method()) {
+                    fn(*HttpRequest, *HttpConn) => void h = this.handlers[i].cb;
+                    h(req, conn);
+                    return 200;
+                }
+            }
+            i += 1;
+        }
+        if pathMatched {
+            HttpHeaders hdrs = HttpHeaders();
+            hdrs.set("Allow", str_from_parts(allow.data, allow.len));
+            hdrs.set("Content-Type", "text/plain; charset=utf-8");
+            conn.writeResponse(405, &hdrs, "Method Not Allowed");
+            return 405;
+        }
+        conn.writeText(404, "Not Found");
+        return 404;
+    }
+}
+
+/// Blocking HTTP/1.1 & HTTPS (TLS 1.3) server backed by `NetListener`.
+pub class HttpServer {
+    private *NetListener listener;
+    private *TlsServerConfig tlsCfg;
+
+    pub HttpServer() {
+        this.listener = new NetListener();
+        this.tlsCfg = null;
+    }
+
+    ~HttpServer() {
+        this.close();
+    }
+
+    /// Binds to IPv4 `(a, b, c, d):port` (backward compatible with `zx-http 0.2.1`).
+    pub fn bind(u8 a, u8 b, u8 c, u8 d, int port, int backlog = 16) => Result<int, HttpError> {
+        ByteBuf ep = ByteBuf();
+        ep.pushInt(a as int); ep.pushByte(46);
+        ep.pushInt(b as int); ep.pushByte(46);
+        ep.pushInt(c as int); ep.pushByte(46);
+        ep.pushInt(d as int); ep.pushByte(58);
+        ep.pushInt(port);
+        if this.listener == null {
+            this.listener = new NetListener();
+            if this.listener == null { return Result::Err(HttpError::OutOfMemory); }
+        }
+        return match this.listener.bindWithBacklog(str_from_parts(ep.data, ep.len), backlog) {
+            Ok(fd) => Result::Ok(fd),
+            Err(ne) => Result::Err(HttpError::ConnectFailed(netErrorMessage(ne))),
+        };
+    }
+
+    /// Listens on `"127.0.0.1:0"`, `"0.0.0.0:8080"`, or `"[::1]:8080"`.
+    pub fn listen(str endpoint) => Result<int, HttpError> {
+        if this.listener == null {
+            this.listener = new NetListener();
+            if this.listener == null { return Result::Err(HttpError::OutOfMemory); }
+        }
+        return match this.listener.bind(endpoint) {
+            Ok(fd) => Result::Ok(fd),
+            Err(ne) => Result::Err(HttpError::ConnectFailed(netErrorMessage(ne))),
+        };
+    }
+
+    /// Listens with TLS 1.3 enabled using PEM certificate chain and private key strings.
+    pub fn listenTls(str endpoint, str certPem, str keyPem) => Result<int, HttpError> {
+        *TlsServerConfig cfg = new TlsServerConfig();
+        if cfg == null { return Result::Err(HttpError::OutOfMemory); }
+        match cfg.loadCertAndKeyPem(certPem, keyPem) {
+            Ok(_) => {},
+            Err(te) => { delete cfg; return Result::Err(HttpError::ConnectFailed(tlsErrorMessage(te))); },
+        }
+        cfg.addAlpn("http/1.1");
+        if this.tlsCfg != null { delete this.tlsCfg; }
+        this.tlsCfg = cfg;
+        return this.listen(endpoint);
+    }
+
+    /// Listens with TLS 1.3 enabled using PEM certificate chain and private key files.
+    pub fn listenTlsFiles(str endpoint, str certPath, str keyPath) => Result<int, HttpError> {
+        *TlsServerConfig cfg = new TlsServerConfig();
+        if cfg == null { return Result::Err(HttpError::OutOfMemory); }
+        match cfg.loadCertAndKeyFiles(certPath, keyPath) {
+            Ok(_) => {},
+            Err(te) => { delete cfg; return Result::Err(HttpError::ConnectFailed(tlsErrorMessage(te))); },
+        }
+        cfg.addAlpn("http/1.1");
+        if this.tlsCfg != null { delete this.tlsCfg; }
+        this.tlsCfg = cfg;
+        return this.listen(endpoint);
+    }
+
+    pub fn tlsConfig() => *TlsServerConfig => this.tlsCfg;
+    pub fn rawFd() => int => if this.listener != null { this.listener.rawFd() } else { -1 };
+    pub fn localPort() => int => if this.listener != null { this.listener.localPort() } else { -1 };
+
+    pub fn acceptConn(int timeoutMs = 0) => Result<*HttpConn, HttpError> {
+        if this.listener == null || !this.listener.isOpen() { return Result::Err(HttpError::Closed); }
+        *NetStream ns = new NetStream();
+        if ns == null { return Result::Err(HttpError::OutOfMemory); }
+        match this.listener.acceptInto(ns, timeoutMs) {
+            Ok(_) => {},
+            Err(ne) => {
+                delete ns;
+                return match ne {
+                    Timeout => Result::Err(HttpError::Timeout),
+                    _ => Result::Err(HttpError::IoFailed(netErrorMessage(ne))),
+                };
+            },
+        }
+        *HttpConn conn = new HttpConn(-1);
+        if conn == null { delete ns; return Result::Err(HttpError::OutOfMemory); }
+        if this.tlsCfg != null {
+            this.tlsCfg.setTimeoutMs(if timeoutMs > 0 { timeoutMs } else { HTTP_DEFAULT_TIMEOUT_MS });
+            *TlsStream ts = new TlsStream();
+            if ts == null { delete conn; delete ns; return Result::Err(HttpError::OutOfMemory); }
+            match ts.accept(ns, this.tlsCfg) {
+                Ok(_) => { conn.adoptTls(ns, ts); return Result::Ok(conn); },
+                Err(te) => { delete ts; delete ns; delete conn; return Result::Err(HttpError::IoFailed(tlsErrorMessage(te))); },
+            }
+        }
+        conn.adoptTls(ns, null);
+        return Result::Ok(conn);
+    }
+
+    /// Accepts one connection and serves requests via `router` (supporting Keep-Alive up to 16 reqs).
+    pub fn serveOnce(*HttpRouter router, int timeoutMs) => Result<int, HttpError> {
+        if router == null { return Result::Err(HttpError::MalformedMessage("null router")); }
+        *HttpConn conn = match this.acceptConn(timeoutMs: timeoutMs) {
+            Ok(c) => c,
+            Err(e) => { return Result::Err(e); },
+        };
+        int effTo = if timeoutMs > 0 { timeoutMs } else { HTTP_DEFAULT_TIMEOUT_MS };
+        conn.setRecvTimeout(effTo);
+        conn.setSendTimeout(effTo);
+        int served = 0;
+        while served < 16 {
+            match conn.readRequest(HTTP_MAX_BODY_BYTES) {
+                Ok(req) => {
+                    bool ka = httpCanKeepAlive(req.version(), req.headers());
+                    conn.setKeepAliveHint(ka);
+                    router.dispatch(req, conn);
+                    delete req;
+                    served += 1;
+                    if !ka { break; }
+                },
+                Err(e) => {
+                    if served == 0 { delete conn; return Result::Err(e); }
+                    break;
+                },
+            }
+        }
+        delete conn;
+        return Result::Ok(served);
+    }
+
+    /// Serves incoming connections in a loop (`maxConns <= 0` loops forever).
+    pub fn serve(*HttpRouter router, int maxConns, int timeoutMs) => Result<int, HttpError> {
+        int totalReqs = 0;
+        int conns = 0;
+        while maxConns <= 0 || conns < maxConns {
+            match this.serveOnce(router, timeoutMs) {
+                Ok(n) => { totalReqs += n; conns += 1; },
+                Err(e) => {
+                    if conns == 0 { return Result::Err(e); }
+                    conns += 1;
+                },
+            }
+        }
+        return Result::Ok(totalReqs);
+    }
+
+    pub fn close() => void {
+        if this.listener != null { delete this.listener; this.listener = null; }
+        if this.tlsCfg != null { delete this.tlsCfg; this.tlsCfg = null; }
+    }
+}
