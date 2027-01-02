@@ -10,9 +10,9 @@
 //! `0.1.0`/`0.2.0` (`rawData()`). Qualifying types as `zx_matrix::Matrix` / `zx_matrix::Complex`
 //! is recommended.
 
-import "std/math";
-import "std/mem";
-import "std/result";
+import "std/math/math";
+import "std/core/mem";
+import "std/core/result";
 
 /// Default relative singularity threshold for IEEE-754 `f64` linear algebra operations.
 ///

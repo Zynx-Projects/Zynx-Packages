@@ -1,9 +1,9 @@
 //! Ergonomic RAII dual-stack TCP stream (`NetStream`).
 
-import "std/mem";
-import "std/net";
-import "std/result";
-import "std/time";
+import "std/core/mem";
+import "std/net/net";
+import "std/core/result";
+import "std/time/time";
 import "zx-core" as zx_core;
 import "./addr";
 import "./socket_os";

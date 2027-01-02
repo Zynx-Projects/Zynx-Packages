@@ -1,9 +1,9 @@
 //! Windows x64 serial backend (`kernel32.dll` + `advapi32.dll` registry enumeration).
 
-import "std/ffi";
-import "std/mem";
-import "std/os";
-import "std/result";
+import "std/sys/ffi";
+import "std/core/mem";
+import "std/sys/os";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./types";
 

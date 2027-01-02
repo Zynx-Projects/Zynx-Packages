@@ -14,13 +14,13 @@
 //! - Multi-nameserver discovery: `ZYNX_DNS_SERVERS` -> Windows `iphlpapi.dll!GetNetworkParams`
 //!   or POSIX `/etc/resolv.conf` (never hardcodes public DNS servers).
 
-import "std/entropy";
-import "std/ffi";
-import "std/mem";
-import "std/net";
-import "std/os";
-import "std/result";
-import "std/time";
+import "std/math/entropy";
+import "std/sys/ffi";
+import "std/core/mem";
+import "std/net/net";
+import "std/sys/os";
+import "std/core/result";
+import "std/time/time";
 import "zx-core" as zx_core;
 
 /// DNS resource record type: IPv4 address (`A`).

@@ -1,7 +1,7 @@
 //! RFC 1951 DEFLATE compressor (levels 0..9: stored, greedy/lazy LZ77, dynamic/fixed Huffman).
 
-import "std/mem";
-import "std/result";
+import "std/core/mem";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./huffman";
 import "./inflate";

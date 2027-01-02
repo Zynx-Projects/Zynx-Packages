@@ -17,9 +17,9 @@
 //! s.readAll(&resp, 1048576, 5000);
 //! ```
 
-import "std/mem";
-import "std/net";
-import "std/result";
+import "std/core/mem";
+import "std/net/net";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "zx-dns" as zx_dns;
 import "./addr";

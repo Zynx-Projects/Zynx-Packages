@@ -2,8 +2,8 @@
 //! `DisplayList`, `Theme`, `FontMetrics`, `draw*Primitive`, and normalized `UiEvent` types
 //! as retained-mode `UiContext`.
 
-import "std/math";
-import "std/mem";
+import "std/math/math";
+import "std/core/mem";
 import "./core";
 import "./font";
 import "./display_list";

@@ -1,11 +1,11 @@
 //! Self-contained cross-platform dual-stack OS socket layer for `zx-net`.
 //! Compatible with stock released `Zynx v0.7.0` `std/net` (does not depend on unreleased stdlib hooks).
 
-import "std/ffi";
-import "std/mem";
-import "std/net";
-import "std/os";
-import "std/result";
+import "std/sys/ffi";
+import "std/core/mem";
+import "std/net/net";
+import "std/sys/os";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./addr";
 

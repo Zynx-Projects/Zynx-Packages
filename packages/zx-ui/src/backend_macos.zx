@@ -12,10 +12,10 @@
 //! Runtime note: live-verified on macOS 26.6.2 ARM64 (multi-window, Retina present/resize,
 //! `NSPasteboard`, `NSTextInputClient` + `forwardInvocation:`, pixel order, mouse/key/Cmd events).
 
-import "std/ffi";
-import "std/mem";
-import "std/os";
-import "std/result";
+import "std/sys/ffi";
+import "std/core/mem";
+import "std/sys/os";
+import "std/core/result";
 import "./core";
 import "./raster";
 import "./platform";

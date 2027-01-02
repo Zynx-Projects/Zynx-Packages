@@ -10,9 +10,9 @@
 //! Runtime note: Linux ARM64 (`aarch64`) headless and mock Wayland/X11 wire-protocol verified on
 //! Debian 13; real desktop compositor verification is pending. Syscalls dispatch per `arch_id()`.
 
-import "std/mem";
-import "std/os";
-import "std/result";
+import "std/core/mem";
+import "std/sys/os";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./core";
 import "./raster";

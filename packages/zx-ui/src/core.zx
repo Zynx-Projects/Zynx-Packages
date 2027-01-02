@@ -1,7 +1,7 @@
 //! `zx-ui` core types: errors, geometry, color, theme tokens, key codes, and normalized events.
 
-import "std/math";
-import "std/mem";
+import "std/math/math";
+import "std/core/mem";
 import "zx-core" as zx_core;
 
 /// Error variants produced by `zx-ui` APIs.

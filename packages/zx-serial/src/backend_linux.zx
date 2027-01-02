@@ -1,8 +1,8 @@
 //! Linux x64 / ARM64 static ELF64 pure-Zynx serial backend (`linux_syscall6`, zero `dlopen`).
 
-import "std/mem";
-import "std/os";
-import "std/result";
+import "std/core/mem";
+import "std/sys/os";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./types";
 

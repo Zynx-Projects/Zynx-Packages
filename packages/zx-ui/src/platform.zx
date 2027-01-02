@@ -1,9 +1,9 @@
 //! Cross-platform window abstraction (`WindowConfig`, `PlatformWindow`, `HeadlessBackend`)
 //! and `os_id()` backend dispatch.
 
-import "std/mem";
-import "std/os";
-import "std/result";
+import "std/core/mem";
+import "std/sys/os";
+import "std/core/result";
 import "./core";
 import "./raster";
 

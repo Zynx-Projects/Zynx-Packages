@@ -1,7 +1,7 @@
 //! Strict XML 1.0 (5th Ed.) parser with XXE / Billion Laughs protection.
 
-import "std/mem";
-import "std/result";
+import "std/core/mem";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./dom";
 

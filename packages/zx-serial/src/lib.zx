@@ -17,10 +17,10 @@
 //! sp.readLine(&line, 1000);
 //! ```
 
-import "std/mem";
-import "std/os";
-import "std/result";
-import "std/time";
+import "std/core/mem";
+import "std/sys/os";
+import "std/core/result";
+import "std/time/time";
 import "zx-core" as zx_core;
 import "./types";
 import "./backend_win32";

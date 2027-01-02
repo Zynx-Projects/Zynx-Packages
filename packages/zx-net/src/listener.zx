@@ -1,8 +1,8 @@
 //! Ergonomic RAII dual-stack TCP listener (`NetListener`) and UDP socket (`NetUdp`).
 
-import "std/mem";
-import "std/net";
-import "std/result";
+import "std/core/mem";
+import "std/net/net";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./addr";
 import "./socket_os";

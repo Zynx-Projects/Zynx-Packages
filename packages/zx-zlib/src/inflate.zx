@@ -1,7 +1,7 @@
 //! RFC 1951 DEFLATE decompressor (Type 0 stored, Type 1 fixed Huffman, Type 2 dynamic Huffman).
 
-import "std/mem";
-import "std/result";
+import "std/core/mem";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./huffman";
 

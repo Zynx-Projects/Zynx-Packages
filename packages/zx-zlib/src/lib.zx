@@ -13,8 +13,8 @@
 //! zx_zlib::gunzipInto(gz.data, gz.len, &plain);
 //! ```
 
-import "std/mem";
-import "std/result";
+import "std/core/mem";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./checksum";
 import "./huffman";

@@ -1,7 +1,7 @@
 //! Shared configuration, error types, path normalization, and OS struct encoders for `zx-serial`.
 
-import "std/mem";
-import "std/result";
+import "std/core/mem";
+import "std/core/result";
 import "zx-core" as zx_core;
 
 pub val int SERIAL_PARITY_NONE = 0;

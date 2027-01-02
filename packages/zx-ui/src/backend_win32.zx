@@ -5,10 +5,10 @@
 //! `WM_CAPTURECHANGED`/`WM_CANCELMODE`, `WM_QUIT`, lone low-surrogate filtering, and persistent
 //! scratch buffers to avoid per-frame allocations.
 
-import "std/ffi";
-import "std/mem";
-import "std/os";
-import "std/result";
+import "std/sys/ffi";
+import "std/core/mem";
+import "std/sys/os";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./core";
 import "./raster";

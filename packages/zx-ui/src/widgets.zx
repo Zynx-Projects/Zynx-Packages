@@ -3,8 +3,8 @@
 //! `ScrollView`, `Divider`, `Spacer`, and `CustomCanvas`, plus shared `draw*Primitive` helpers
 //! reused by `immediate.zx`.
 
-import "std/math";
-import "std/mem";
+import "std/math/math";
+import "std/core/mem";
 import "./core";
 import "./font";
 import "./display_list";

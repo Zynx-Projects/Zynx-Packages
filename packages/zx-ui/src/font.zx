@@ -2,7 +2,7 @@
 //! Zero external files or OS font libraries are required for `0.1.1`, guaranteeing identical
 //! text layout metrics and deterministic software rendering across Windows, Linux, and macOS.
 
-import "std/math";
+import "std/math/math";
 import "./core";
 
 pub val int GLYPH_W = 5;

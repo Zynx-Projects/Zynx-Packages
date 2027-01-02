@@ -2,8 +2,8 @@
 //! (natively compatible with Win32 32bpp DIBs, Wayland `WL_SHM_FORMAT_ARGB8888`, X11 ZPixmap,
 //! and macOS CoreGraphics `kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little`).
 
-import "std/math";
-import "std/mem";
+import "std/math/math";
+import "std/core/mem";
 import "./core";
 import "./font";
 import "./display_list";

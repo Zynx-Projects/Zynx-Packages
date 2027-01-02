@@ -1,7 +1,7 @@
 //! Example official Zynx library package (`zx-example`).
 //! Provides minimal greeting helpers for verifying `.zp` packaging and import.
 
-import "std/console";
+import "std/io/console";
 
 /// Returns the default greeting message.
 ///

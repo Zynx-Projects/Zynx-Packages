@@ -3,8 +3,8 @@
 //! constant-time byte helpers, ASCII/hex helpers, allocation-free integer
 //! formatting, and overflow-safe growable `ByteBuf` buffers for official `zx-*` packages.
 
-import "std/mem";
-import "std/result";
+import "std/core/mem";
+import "std/core/result";
 
 /// Minimum signed 64-bit integer (`-9223372036854775808` / `0x8000000000000000`).
 pub val int MIN_I64 = 1 << 63;

@@ -1,6 +1,6 @@
 //! Reusable flat `DisplayList` command buffer decoupled from both CPU and GPU backends.
 
-import "std/mem";
+import "std/core/mem";
 import "./core";
 
 pub val int CMD_CLEAR = 1;

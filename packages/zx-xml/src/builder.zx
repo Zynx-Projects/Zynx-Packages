@@ -1,7 +1,7 @@
 //! Fluent XML 1.0 builder and DOM formatter for `zx-xml`.
 
-import "std/mem";
-import "std/result";
+import "std/core/mem";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./dom";
 

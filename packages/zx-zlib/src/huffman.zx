@@ -1,6 +1,6 @@
 //! Canonical Huffman coding helpers for RFC 1951 DEFLATE/INFLATE.
 
-import "std/mem";
+import "std/core/mem";
 
 pub val int HUFF_MAX_BITS = 15;
 pub val int HUFF_LITLEN_SYMS = 288;

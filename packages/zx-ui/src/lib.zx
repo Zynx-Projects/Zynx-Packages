@@ -11,9 +11,9 @@
 //! - Linux x64 / ARM64: static ELF64 pure-Zynx `AF_UNIX` Wayland (`wl_shm`) with X11 wire protocol fallback (`arch_id()` syscall dispatch, `ppoll` on ARM64) — **ARM64 headless + mock wire-protocol verified; live compositor pending**;
 //! - macOS ARM64: AppKit / CoreGraphics (`objc_msgSend`, multi-window associated objects, `NSInvocation`, `NSWindowDelegate`, `NSMenu`, `NSTextInputClient` CJK IME, `NSPasteboard`) — **live-verified on macOS ARM64**.
 
-import "std/mem";
-import "std/os";
-import "std/result";
+import "std/core/mem";
+import "std/sys/os";
+import "std/core/result";
 import "./core";
 import "./font";
 import "./display_list";

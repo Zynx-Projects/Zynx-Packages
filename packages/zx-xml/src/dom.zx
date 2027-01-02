@@ -2,8 +2,8 @@
 //! All nodes, attributes, and decoded text live in contiguous arrays owned by `XmlDoc`,
 //! guaranteeing deterministic single-destructor cleanup with zero dangling child pointers.
 
-import "std/mem";
-import "std/result";
+import "std/core/mem";
+import "std/core/result";
 import "zx-core" as zx_core;
 
 /// Sentinel node/attribute index representing "not present".

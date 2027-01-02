@@ -13,8 +13,8 @@
 //! int port = doc.intOf("cfg/port", 80);
 //! ```
 
-import "std/mem";
-import "std/result";
+import "std/core/mem";
+import "std/core/result";
 import "zx-core" as zx_core;
 import "./dom";
 import "./parser";

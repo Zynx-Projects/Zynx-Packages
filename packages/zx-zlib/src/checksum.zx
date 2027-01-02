@@ -1,7 +1,7 @@
 //! Checksums for `zx-zlib`: IEEE 802.3 CRC-32 (RFC 1952) and Adler-32 (RFC 1950).
 
-import "std/mem";
-import "std/sync";
+import "std/core/mem";
+import "std/sync/sync";
 import "zx-core" as zx_core;
 
 val int ADLER_MOD = 65521;

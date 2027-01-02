@@ -1,9 +1,9 @@
 //! Generic `ByteTransport` callback abstraction and in-memory loopback `MemPipe`
 //! for socket-free deterministic testing of `zx-tls`, `zx-http`, and custom protocols.
 
-import "std/mem";
-import "std/result";
-import "std/sync";
+import "std/core/mem";
+import "std/core/result";
+import "std/sync/sync";
 import "zx-core" as zx_core;
 import "./addr";
 

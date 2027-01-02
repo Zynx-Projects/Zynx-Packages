@@ -2,8 +2,8 @@
 //! Uses integer `NodeId` handles instead of recursive heap objects to avoid `E0248` destructor
 //! copy pitfalls and keep memory allocation linear and deterministic.
 
-import "std/math";
-import "std/mem";
+import "std/math/math";
+import "std/core/mem";
 import "./core";
 import "./font";
 import "./display_list";

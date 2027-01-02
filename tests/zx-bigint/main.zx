@@ -1,6 +1,6 @@
-import "std/console";
-import "std/mem";
-import "std/result";
+import "std/io/console";
+import "std/core/mem";
+import "std/core/result";
 import "zx-bigint" as bi;
 
 fn fail(str msg) => int {

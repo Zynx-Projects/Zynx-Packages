@@ -11,9 +11,9 @@
 //! - RFC 8017 §4.1/§4.2 (`I2OSP` / `OS2IP`)
 //! - NIST FIPS 186-5 Appendix B.3 / B.3.3 (Miller-Rabin + Strong Lucas / Baillie-PSW).
 
-import "std/entropy";
-import "std/mem";
-import "std/result";
+import "std/math/entropy";
+import "std/core/mem";
+import "std/core/result";
 
 // ===== Section: core.zx =====
 //! Core radix-`2^30` arbitrary-precision signed integer type and constant-time

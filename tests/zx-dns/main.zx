@@ -1,9 +1,9 @@
-import "std/console";
-import "std/mem";
-import "std/net";
-import "std/os";
-import "std/result";
-import "std/thread";
+import "std/io/console";
+import "std/core/mem";
+import "std/net/net";
+import "std/sys/os";
+import "std/core/result";
+import "std/sync/thread";
 import "zx-dns" as zx_dns;
 
 struct MockDnsArg {

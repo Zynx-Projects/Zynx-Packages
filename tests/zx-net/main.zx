@@ -1,9 +1,9 @@
-import "std/console";
-import "std/mem";
-import "std/net";
-import "std/result";
-import "std/sync";
-import "std/thread";
+import "std/io/console";
+import "std/core/mem";
+import "std/net/net";
+import "std/core/result";
+import "std/sync/sync";
+import "std/sync/thread";
 import "zx-core" as zx_core;
 import "zx-net" as zx_net;
 
