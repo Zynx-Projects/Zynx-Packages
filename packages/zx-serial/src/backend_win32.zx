@@ -1,0 +1,306 @@
+//! Windows x64 serial backend (`kernel32.dll` + `advapi32.dll` registry enumeration).
+
+import "std/ffi";
+import "std/mem";
+import "std/os";
+import "std/result";
+import "zx-core" as zx_core;
+import "./types";
+
+val int WIN_GENERIC_RW = 0xC0000000;
+val int WIN_OPEN_EXISTING = 3;
+val int WIN_INVALID_HANDLE = -1;
+val int WIN_ERROR_FILE_NOT_FOUND = 2;
+val int WIN_ERROR_ACCESS_DENIED = 5;
+val int WIN_SETDTR = 5;
+val int WIN_CLRDTR = 6;
+val int WIN_SETRTS = 3;
+val int WIN_CLRRTS = 4;
+val int WIN_PURGE_RX = 0x0008;
+val int WIN_PURGE_TX = 0x0004;
+val int WIN_MS_CTS_ON = 0x0010;
+val int WIN_MS_DSR_ON = 0x0020;
+val int WIN_MS_RING_ON = 0x0040;
+val int WIN_MS_RLSD_ON = 0x0080;
+val int WIN_HKEY_LOCAL_MACHINE = 0x80000002;
+val int WIN_KEY_READ = 0x20019;
+
+struct WinSerialApi {
+    bool ready;
+    *u8 k32;
+    *u8 fnCreateFileW;
+    *u8 fnReadFile;
+    *u8 fnWriteFile;
+    *u8 fnCloseHandle;
+    *u8 fnSetCommState;
+    *u8 fnSetCommTimeouts;
+    *u8 fnPurgeComm;
+    *u8 fnClearCommError;
+    *u8 fnEscapeCommFunction;
+    *u8 fnGetCommModemStatus;
+    *u8 fnGetLastError;
+    *u8 adv;
+    *u8 fnRegOpenKeyExW;
+    *u8 fnRegEnumValueW;
+    *u8 fnRegCloseKey;
+}
+
+WinSerialApi gWinSer = WinSerialApi {
+    ready: false,
+    k32: null, fnCreateFileW: null, fnReadFile: null, fnWriteFile: null, fnCloseHandle: null,
+    fnSetCommState: null, fnSetCommTimeouts: null, fnPurgeComm: null, fnClearCommError: null,
+    fnEscapeCommFunction: null, fnGetCommModemStatus: null, fnGetLastError: null,
+    adv: null, fnRegOpenKeyExW: null, fnRegEnumValueW: null, fnRegCloseKey: null,
+};
+
+fn winSerInit() => bool {
+    if os_id() != OS_WINDOWS { return false; }
+    if gWinSer.ready { return true; }
+    *u8 k32 = dl_open("kernel32.dll");
+    if k32 == null { return false; }
+    gWinSer.k32 = k32;
+    gWinSer.fnCreateFileW = dl_sym(k32, "CreateFileW");
+    gWinSer.fnReadFile = dl_sym(k32, "ReadFile");
+    gWinSer.fnWriteFile = dl_sym(k32, "WriteFile");
+    gWinSer.fnCloseHandle = dl_sym(k32, "CloseHandle");
+    gWinSer.fnSetCommState = dl_sym(k32, "SetCommState");
+    gWinSer.fnSetCommTimeouts = dl_sym(k32, "SetCommTimeouts");
+    gWinSer.fnPurgeComm = dl_sym(k32, "PurgeComm");
+    gWinSer.fnClearCommError = dl_sym(k32, "ClearCommError");
+    gWinSer.fnEscapeCommFunction = dl_sym(k32, "EscapeCommFunction");
+    gWinSer.fnGetCommModemStatus = dl_sym(k32, "GetCommModemStatus");
+    gWinSer.fnGetLastError = dl_sym(k32, "GetLastError");
+    *u8 adv = dl_open("advapi32.dll");
+    if adv != null {
+        gWinSer.adv = adv;
+        gWinSer.fnRegOpenKeyExW = dl_sym(adv, "RegOpenKeyExW");
+        gWinSer.fnRegEnumValueW = dl_sym(adv, "RegEnumValueW");
+        gWinSer.fnRegCloseKey = dl_sym(adv, "RegCloseKey");
+    }
+    gWinSer.ready = gWinSer.fnCreateFileW != null && gWinSer.fnReadFile != null
+        && gWinSer.fnWriteFile != null && gWinSer.fnCloseHandle != null
+        && gWinSer.fnSetCommState != null && gWinSer.fnSetCommTimeouts != null;
+    return gWinSer.ready;
+}
+
+fn winAsciiToUtf16(str s) => *u8 {
+    *u8 w = allocZeroed<u8>((s.len + 1) * 2);
+    if w == null { return null; }
+    int i = 0;
+    while i < s.len {
+        w[i * 2] = s[i];
+        w[i * 2 + 1] = 0;
+        i += 1;
+    }
+    return w;
+}
+
+pub fn win32SerialOpen(str name, SerialConfig cfg) => Result<int, SerialError> {
+    if !winSerInit() { return Result::Err(SerialError::Unsupported); }
+    ByteBuf norm = ByteBuf();
+    match normalizeWinComPath(name, &norm) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    *u8 wpath = winAsciiToUtf16(str_from_parts(norm.data, norm.len));
+    if wpath == null { return Result::Err(SerialError::OutOfMemory); }
+    *int args = allocZeroed<int>(7);
+    if args == null { free(wpath); return Result::Err(SerialError::OutOfMemory); }
+    args[0] = wpath as int;
+    args[1] = WIN_GENERIC_RW;
+    args[2] = 0; // exclusive
+    args[3] = 0; // security
+    args[4] = WIN_OPEN_EXISTING;
+    args[5] = 0; // synchronous handle
+    args[6] = 0;
+    int h = ffi_call_abi(gWinSer.fnCreateFileW, args, null, 7);
+    free(args as *u8);
+    free(wpath);
+    if h == WIN_INVALID_HANDLE || h == 0 {
+        int err = if gWinSer.fnGetLastError != null { ffiCall0(gWinSer.fnGetLastError) & 0xFFFFFFFF } else { 0 };
+        if err == WIN_ERROR_FILE_NOT_FOUND { return Result::Err(SerialError::NotFound); }
+        if err == WIN_ERROR_ACCESS_DENIED { return Result::Err(SerialError::PermissionDenied); }
+        return Result::Err(SerialError::IoFailed("serial: CreateFileW failed"));
+    }
+
+    *u8 dcb = allocZeroed<u8>(28);
+    *u8 tmo = allocZeroed<u8>(20);
+    if dcb == null || tmo == null {
+        if dcb != null { free(dcb); }
+        if tmo != null { free(tmo); }
+        ffiCall1(gWinSer.fnCloseHandle, h);
+        return Result::Err(SerialError::OutOfMemory);
+    }
+    encodeWin32Dcb(dcb, cfg);
+    int okDcb = ffiCall2(gWinSer.fnSetCommState, h, dcb as int) & 0xFFFFFFFF;
+    free(dcb);
+    if okDcb == 0 {
+        free(tmo);
+        ffiCall1(gWinSer.fnCloseHandle, h);
+        return Result::Err(SerialError::IoFailed("serial: SetCommState failed"));
+    }
+    encodeWin32Timeouts(tmo, cfg.timeoutMs);
+    int okTmo = ffiCall2(gWinSer.fnSetCommTimeouts, h, tmo as int) & 0xFFFFFFFF;
+    free(tmo);
+    if okTmo == 0 {
+        ffiCall1(gWinSer.fnCloseHandle, h);
+        return Result::Err(SerialError::IoFailed("serial: SetCommTimeouts failed"));
+    }
+    return Result::Ok(h);
+}
+
+pub fn win32SerialClose(int handle) => void {
+    if handle != WIN_INVALID_HANDLE && handle != 0 && gWinSer.fnCloseHandle != null {
+        ffiCall1(gWinSer.fnCloseHandle, handle);
+    }
+}
+
+pub fn win32SerialWrite(int handle, *u8 data, int len) => Result<int, SerialError> {
+    if !winSerInit() { return Result::Err(SerialError::Unsupported); }
+    *u8 writtenBuf = allocZeroed<u8>(4);
+    if writtenBuf == null { return Result::Err(SerialError::OutOfMemory); }
+    int ok = ffiCall5(gWinSer.fnWriteFile, handle, data as int, len, writtenBuf as int, 0) & 0xFFFFFFFF;
+    int written = zx_core::readU32Le(writtenBuf);
+    free(writtenBuf);
+    if ok == 0 {
+        return Result::Err(SerialError::IoFailed("serial: WriteFile failed"));
+    }
+    return Result::Ok(written);
+}
+
+pub fn win32SerialRead(int handle, *u8 buf, int maxLen) => Result<int, SerialError> {
+    if !winSerInit() { return Result::Err(SerialError::Unsupported); }
+    *u8 readBuf = allocZeroed<u8>(4);
+    if readBuf == null { return Result::Err(SerialError::OutOfMemory); }
+    int ok = ffiCall5(gWinSer.fnReadFile, handle, buf as int, maxLen, readBuf as int, 0) & 0xFFFFFFFF;
+    int got = zx_core::readU32Le(readBuf);
+    free(readBuf);
+    if ok == 0 {
+        return Result::Err(SerialError::IoFailed("serial: ReadFile failed"));
+    }
+    return Result::Ok(got);
+}
+
+pub fn win32SerialFlush(int handle, bool isInput) => Result<int, SerialError> {
+    if !winSerInit() || gWinSer.fnPurgeComm == null { return Result::Err(SerialError::Unsupported); }
+    int flags = if isInput { WIN_PURGE_RX } else { WIN_PURGE_TX };
+    if (ffiCall2(gWinSer.fnPurgeComm, handle, flags) & 0xFFFFFFFF) == 0 {
+        return Result::Err(SerialError::IoFailed("serial: PurgeComm failed"));
+    }
+    return Result::Ok(0);
+}
+
+pub fn win32SerialBytesAvailable(int handle) => Result<int, SerialError> {
+    if !winSerInit() || gWinSer.fnClearCommError == null { return Result::Err(SerialError::Unsupported); }
+    *u8 errs = allocZeroed<u8>(4);
+    *u8 stat = allocZeroed<u8>(16); // COMSTAT is 12 bytes
+    if errs == null || stat == null {
+        if errs != null { free(errs); }
+        if stat != null { free(stat); }
+        return Result::Err(SerialError::OutOfMemory);
+    }
+    int ok = ffiCall3(gWinSer.fnClearCommError, handle, errs as int, stat as int) & 0xFFFFFFFF;
+    int cbIn = zx_core::readU32Le(&stat[4]);
+    free(errs);
+    free(stat);
+    if ok == 0 { return Result::Err(SerialError::IoFailed("serial: ClearCommError failed")); }
+    return Result::Ok(cbIn);
+}
+
+pub fn win32SerialSetLine(int handle, bool isDtr, bool level) => Result<int, SerialError> {
+    if !winSerInit() || gWinSer.fnEscapeCommFunction == null { return Result::Err(SerialError::Unsupported); }
+    int code = if isDtr {
+        if level { WIN_SETDTR } else { WIN_CLRDTR }
+    } else {
+        if level { WIN_SETRTS } else { WIN_CLRRTS }
+    };
+    if (ffiCall2(gWinSer.fnEscapeCommFunction, handle, code) & 0xFFFFFFFF) == 0 {
+        return Result::Err(SerialError::IoFailed("serial: EscapeCommFunction failed"));
+    }
+    return Result::Ok(0);
+}
+
+pub fn win32SerialModemStatus(int handle) => Result<SerialModemStatus, SerialError> {
+    if !winSerInit() || gWinSer.fnGetCommModemStatus == null { return Result::Err(SerialError::Unsupported); }
+    *u8 stBuf = allocZeroed<u8>(4);
+    if stBuf == null { return Result::Err(SerialError::OutOfMemory); }
+    int ok = ffiCall2(gWinSer.fnGetCommModemStatus, handle, stBuf as int) & 0xFFFFFFFF;
+    int st = zx_core::readU32Le(stBuf);
+    free(stBuf);
+    if ok == 0 { return Result::Err(SerialError::IoFailed("serial: GetCommModemStatus failed")); }
+    return Result::Ok(SerialModemStatus {
+        cts: (st & WIN_MS_CTS_ON) != 0,
+        dsr: (st & WIN_MS_DSR_ON) != 0,
+        dcd: (st & WIN_MS_RLSD_ON) != 0,
+        ri: (st & WIN_MS_RING_ON) != 0,
+    });
+}
+
+/// Lists available COM ports into `outLines` separated by `'\n'` via Windows registry.
+pub fn win32SerialListPorts(*ByteBuf outLines) => Result<int, SerialError> {
+    if outLines == null { return Result::Err(SerialError::InvalidConfig("null buffer")); }
+    outLines.clear();
+    if !winSerInit() || gWinSer.fnRegOpenKeyExW == null || gWinSer.fnRegEnumValueW == null || gWinSer.fnRegCloseKey == null {
+        return Result::Ok(0);
+    }
+    *u8 subKey = winAsciiToUtf16("HARDWARE\\DEVICEMAP\\SERIALCOMM");
+    *u8 hKeySlot = allocZeroed<u8>(8);
+    if subKey == null || hKeySlot == null {
+        if subKey != null { free(subKey); }
+        if hKeySlot != null { free(hKeySlot); }
+        return Result::Err(SerialError::OutOfMemory);
+    }
+    int rc = ffiCall5(gWinSer.fnRegOpenKeyExW, WIN_HKEY_LOCAL_MACHINE, subKey as int, 0, WIN_KEY_READ, hKeySlot as int) & 0xFFFFFFFF;
+    free(subKey);
+    if rc != 0 {
+        free(hKeySlot);
+        return Result::Ok(0); // No serial ports registered.
+    }
+    int hKey = *(hKeySlot as *int);
+    free(hKeySlot);
+
+    *u8 valName = allocZeroed<u8>(512);
+    *u8 nameLen = allocZeroed<u8>(4);
+    *u8 dataBuf = allocZeroed<u8>(512);
+    *u8 dataLen = allocZeroed<u8>(4);
+    *int args = allocZeroed<int>(8);
+    if valName == null || nameLen == null || dataBuf == null || dataLen == null || args == null {
+        if valName != null { free(valName); }
+        if nameLen != null { free(nameLen); }
+        if dataBuf != null { free(dataBuf); }
+        if dataLen != null { free(dataLen); }
+        if args != null { free(args as *u8); }
+        ffiCall1(gWinSer.fnRegCloseKey, hKey);
+        return Result::Err(SerialError::OutOfMemory);
+    }
+    int count = 0;
+    int idx = 0;
+    loop {
+        zx_core::writeU32Le(nameLen, 255);
+        zx_core::writeU32Le(dataLen, 510);
+        args[0] = hKey;
+        args[1] = idx;
+        args[2] = valName as int;
+        args[3] = nameLen as int;
+        args[4] = 0;
+        args[5] = 0;
+        args[6] = dataBuf as int;
+        args[7] = dataLen as int;
+        int er = ffi_call_abi(gWinSer.fnRegEnumValueW, args, null, 8) & 0xFFFFFFFF;
+        if er != 0 { break; }
+        int dBytes = zx_core::readU32Le(dataLen);
+        if count > 0 { outLines.pushByte(10); }
+        int p = 0;
+        while p + 1 < dBytes {
+            int ch = zx_core::readU16Le(&dataBuf[p]);
+            if ch == 0 { break; }
+            outLines.pushByte(if ch < 128 { ch as u8 } else { 63 });
+            p += 2;
+        }
+        count += 1;
+        idx += 1;
+    }
+    free(valName); free(nameLen); free(dataBuf); free(dataLen); free(args as *u8);
+    ffiCall1(gWinSer.fnRegCloseKey, hKey);
+    return Result::Ok(count);
+}

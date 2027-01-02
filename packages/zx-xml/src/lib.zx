@@ -1,0 +1,31 @@
+//! Official Zynx Safe XML 1.0 Library (`zx-xml` 0.1.0).
+//!
+//! Flat-arena DOM, slash-path queries, fluent builder, and strict XXE/Billion-Laughs protection.
+//!
+//! Quickstart:
+//! ```zynx
+//! import "zx-core" as zx_core;
+//! import "zx-xml" as zx_xml;
+//!
+//! XmlDoc doc = XmlDoc();
+//! zx_xml::parse("<cfg><host>127.0.0.1</host><port>8080</port></cfg>", &doc);
+//! str host = doc.textOf("cfg/host");
+//! int port = doc.intOf("cfg/port", 80);
+//! ```
+
+import "std/mem";
+import "std/result";
+import "zx-core" as zx_core;
+import "./dom";
+import "./parser";
+import "./builder";
+
+/// Parses XML 1.0 text into `outDoc` using safe default limits (XXE/DTD disabled).
+pub fn parse(str input, *XmlDoc outDoc) => Result<int, XmlError> {
+    return xmlParseWithLimits(input, xmlDefaultLimits(), outDoc);
+}
+
+/// Parses XML 1.0 text into `outDoc` with custom limits.
+pub fn parseWithLimits(str input, XmlLimits limits, *XmlDoc outDoc) => Result<int, XmlError> {
+    return xmlParseWithLimits(input, limits, outDoc);
+}

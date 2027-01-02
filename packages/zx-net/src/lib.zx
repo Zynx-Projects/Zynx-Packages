@@ -1,0 +1,37 @@
+//! Official Zynx Ergonomic Networking Library (`zx-net` 0.1.0).
+//!
+//! Built on stock `Zynx v0.7.0` `std/net` + `zx-dns 0.2.0` (CI-safe with released v0.7.0).
+//! Adds unified `"host:port"` / IPv6 endpoints, full-platform `SO_REUSEADDR` / `TCP_NODELAY` /
+//! `shutdown` / `localPort()`, RAII `NetStream` (`sendAll`, `recvExact`, `readLine`, `readAll`),
+//! `NetListener`, `NetUdp`, and `ByteTransport` / `MemPipe`.
+//!
+//! Quickstart:
+//! ```zynx
+//! import "zx-core" as zx_core;
+//! import "zx-net" as zx_net;
+//!
+//! NetStream s = NetStream();
+//! s.connect("example.com:80", 5000);
+//! s.sendAll("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n", 5000);
+//! ByteBuf resp = ByteBuf();
+//! s.readAll(&resp, 1048576, 5000);
+//! ```
+
+import "std/mem";
+import "std/net";
+import "std/result";
+import "zx-core" as zx_core;
+import "zx-dns" as zx_dns;
+import "./addr";
+import "./socket_os";
+import "./transport";
+import "./stream";
+import "./listener";
+
+/// Convenience top-level TCP connect helper populating `outStream`.
+pub fn tcpConnectInto(str endpoint, *NetStream outStream, int timeoutMs = 10000) => Result<int, NetError> {
+    if outStream == null {
+        return Result::Err(NetError::IoFailed("net: null outStream"));
+    }
+    return outStream.connect(endpoint, timeoutMs);
+}

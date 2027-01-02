@@ -1,0 +1,206 @@
+//! RFC 1950 (zlib) and RFC 1952 (gzip) container codecs for `zx-zlib`.
+
+import "std/mem";
+import "std/result";
+import "zx-core" as zx_core;
+import "./checksum";
+import "./inflate";
+import "./deflate";
+
+/// Compresses `src[0..srcLen)` into an RFC 1950 zlib stream inside `out` (clears `out` first).
+pub fn zlibCompressInto(*u8 src, int srcLen, int level, *ByteBuf out) => Result<int, ZlibError> {
+    if out == null || srcLen < 0 || (srcLen > 0 && src == null) {
+        return Result::Err(ZlibError::InvalidInput);
+    }
+    out.clear();
+    int lvl = if level < 0 { 0 } else if level > 9 { 9 } else { level };
+    int flevel = if lvl == 0 { 0 } else if lvl <= 2 { 1 } else if lvl <= 6 { 2 } else { 3 };
+    int cmf = 0x78; // CM=8 (DEFLATE), CINFO=7 (32 KiB window)
+    int flg = flevel << 6;
+    int check = (cmf * 256 + flg) % 31;
+    if check != 0 {
+        flg += 31 - check;
+    }
+    match out.pushByte(cmf as u8) { Ok(_) => {}, Err(_) => { return Result::Err(ZlibError::OutOfMemory); }, }
+    match out.pushByte(flg as u8) { Ok(_) => {}, Err(_) => { return Result::Err(ZlibError::OutOfMemory); }, }
+    match deflateRawAppend(src, srcLen, lvl, out) {
+        Ok(_) => {},
+        Err(e) => { out.clear(); return Result::Err(e); },
+    }
+    int adler = adler32Raw(src, srcLen);
+    match out.reserve(4) {
+        Ok(_) => {},
+        Err(_) => { out.clear(); return Result::Err(ZlibError::OutOfMemory); },
+    }
+    zx_core::writeU32Be(&out.data[out.len], adler);
+    out.len += 4;
+    return Result::Ok(out.len);
+}
+
+/// Decompresses an RFC 1950 zlib stream into `out` (clears `out` first).
+pub fn zlibDecompressInto(*u8 src, int srcLen, *ByteBuf out, int maxOutputBytes) => Result<int, ZlibError> {
+    if out == null || srcLen < 0 || (srcLen > 0 && src == null) || maxOutputBytes < 0 {
+        return Result::Err(ZlibError::InvalidInput);
+    }
+    out.clear();
+    if srcLen < 6 {
+        return Result::Err(ZlibError::Truncated);
+    }
+    int cmf = src[0] as int;
+    int flg = src[1] as int;
+    if (cmf & 0x0F) != 8 || zx_core::u32r(cmf, 4) > 7 {
+        return Result::Err(ZlibError::InvalidHeader);
+    }
+    if ((cmf * 256 + flg) % 31) != 0 {
+        return Result::Err(ZlibError::InvalidHeader);
+    }
+    if (flg & 0x20) != 0 {
+        return Result::Err(ZlibError::UnsupportedDict);
+    }
+    int consumed = match inflateRawPrefixInto(&src[2], srcLen - 6, out, maxOutputBytes) {
+        Ok(n) => n,
+        Err(e) => { out.clear(); return Result::Err(e); },
+    };
+    int trailOff = 2 + consumed;
+    if trailOff + 4 > srcLen {
+        out.clear();
+        return Result::Err(ZlibError::Truncated);
+    }
+    if trailOff + 4 != srcLen {
+        out.clear();
+        return Result::Err(ZlibError::TrailingBytes);
+    }
+    int expected = zx_core::readU32Be(&src[trailOff]) & 0xFFFFFFFF;
+    int actual = adler32Raw(out.data, out.len) & 0xFFFFFFFF;
+    if actual != expected {
+        out.clear();
+        return Result::Err(ZlibError::ChecksumMismatch);
+    }
+    return Result::Ok(out.len);
+}
+
+/// Compresses `src[0..srcLen)` into an RFC 1952 gzip stream inside `out` (clears `out` first).
+pub fn gzipCompressInto(*u8 src, int srcLen, int level, *ByteBuf out) => Result<int, ZlibError> {
+    if out == null || srcLen < 0 || (srcLen > 0 && src == null) {
+        return Result::Err(ZlibError::InvalidInput);
+    }
+    out.clear();
+    int lvl = if level < 0 { 0 } else if level > 9 { 9 } else { level };
+    match out.reserve(10) {
+        Ok(_) => {},
+        Err(_) => { return Result::Err(ZlibError::OutOfMemory); },
+    }
+    out.data[0] = 0x1F;
+    out.data[1] = 0x8B;
+    out.data[2] = 0x08; // DEFLATE
+    out.data[3] = 0x00; // FLG
+    out.data[4] = 0; out.data[5] = 0; out.data[6] = 0; out.data[7] = 0; // MTIME = 0 (deterministic)
+    out.data[8] = if lvl >= 9 { 2 } else if lvl <= 1 { 4 } else { 0 };
+    out.data[9] = 0xFF; // OS unknown
+    out.len = 10;
+
+    match deflateRawAppend(src, srcLen, lvl, out) {
+        Ok(_) => {},
+        Err(e) => { out.clear(); return Result::Err(e); },
+    }
+    int crc = crc32Raw(src, srcLen);
+    int isize = srcLen & 0xFFFFFFFF;
+    match out.reserve(8) {
+        Ok(_) => {},
+        Err(_) => { out.clear(); return Result::Err(ZlibError::OutOfMemory); },
+    }
+    zx_core::writeU32Le(&out.data[out.len], crc);
+    zx_core::writeU32Le(&out.data[out.len + 4], isize);
+    out.len += 8;
+    return Result::Ok(out.len);
+}
+
+/// Decompresses an RFC 1952 gzip stream (including concatenated multi-member gzip) into `out`.
+pub fn gzipDecompressInto(*u8 src, int srcLen, *ByteBuf out, int maxOutputBytes) => Result<int, ZlibError> {
+    if out == null || srcLen < 0 || (srcLen > 0 && src == null) || maxOutputBytes < 0 {
+        return Result::Err(ZlibError::InvalidInput);
+    }
+    out.clear();
+    if srcLen < 18 {
+        return Result::Err(ZlibError::Truncated);
+    }
+    int pos = 0;
+    while pos < srcLen {
+        if pos + 18 > srcLen {
+            out.clear();
+            return Result::Err(ZlibError::Truncated);
+        }
+        int hdrStart = pos;
+        if (src[pos] as int) != 0x1F || (src[pos + 1] as int) != 0x8B || (src[pos + 2] as int) != 0x08 {
+            out.clear();
+            return Result::Err(ZlibError::InvalidHeader);
+        }
+        int flg = src[pos + 3] as int;
+        if (flg & 0xE0) != 0 {
+            out.clear();
+            return Result::Err(ZlibError::InvalidHeader);
+        }
+        pos += 10;
+        if (flg & 0x04) != 0 { // FEXTRA
+            if pos + 2 > srcLen { out.clear(); return Result::Err(ZlibError::Truncated); }
+            int xlen = zx_core::readU16Le(&src[pos]);
+            pos += 2;
+            if pos + xlen > srcLen { out.clear(); return Result::Err(ZlibError::Truncated); }
+            pos += xlen;
+        }
+        if (flg & 0x08) != 0 { // FNAME
+            while pos < srcLen && src[pos] != 0 { pos += 1; }
+            if pos >= srcLen { out.clear(); return Result::Err(ZlibError::Truncated); }
+            pos += 1;
+        }
+        if (flg & 0x10) != 0 { // FCOMMENT
+            while pos < srcLen && src[pos] != 0 { pos += 1; }
+            if pos >= srcLen { out.clear(); return Result::Err(ZlibError::Truncated); }
+            pos += 1;
+        }
+        if (flg & 0x02) != 0 { // FHCRC
+            if pos + 2 > srcLen { out.clear(); return Result::Err(ZlibError::Truncated); }
+            int expectedHcrc = zx_core::readU16Le(&src[pos]);
+            int actualHcrc = crc32Raw(&src[hdrStart], pos - hdrStart) & 0xFFFF;
+            if actualHcrc != expectedHcrc {
+                out.clear();
+                return Result::Err(ZlibError::ChecksumMismatch);
+            }
+            pos += 2;
+        }
+        int memberOutStart = out.len;
+        int remMax = maxOutputBytes - memberOutStart;
+        if remMax < 0 {
+            out.clear();
+            return Result::Err(ZlibError::OutputTooLarge);
+        }
+        if pos + 8 > srcLen {
+            out.clear();
+            return Result::Err(ZlibError::Truncated);
+        }
+        int consumed = match inflateRawPrefixInto(&src[pos], srcLen - pos - 8, out, remMax) {
+            Ok(n) => n,
+            Err(e) => { out.clear(); return Result::Err(e); },
+        };
+        pos += consumed;
+        if pos + 8 > srcLen {
+            out.clear();
+            return Result::Err(ZlibError::Truncated);
+        }
+        int expectedCrc = zx_core::readU32Le(&src[pos]) & 0xFFFFFFFF;
+        int expectedSize = zx_core::readU32Le(&src[pos + 4]) & 0xFFFFFFFF;
+        pos += 8;
+
+        int memberLen = out.len - memberOutStart;
+        int actualCrc = crc32Raw(&out.data[memberOutStart], memberLen) & 0xFFFFFFFF;
+        if actualCrc != expectedCrc {
+            out.clear();
+            return Result::Err(ZlibError::ChecksumMismatch);
+        }
+        if (memberLen & 0xFFFFFFFF) != expectedSize {
+            out.clear();
+            return Result::Err(ZlibError::LengthMismatch);
+        }
+    }
+    return Result::Ok(out.len);
+}

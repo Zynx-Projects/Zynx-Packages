@@ -1,0 +1,170 @@
+import "std/console";
+import "std/mem";
+import "std/result";
+import "zx-core" as zx_core;
+import "zx-zlib" as zx_zlib;
+
+fn decodeHex(str hex, *ByteBuf out) => bool {
+    out.clear();
+    if (hex.len & 1) != 0 { return false; }
+    int i = 0;
+    while i < hex.len {
+        int hi = zx_core::hexNibbleValue(hex[i]);
+        int lo = zx_core::hexNibbleValue(hex[i + 1]);
+        if hi < 0 || lo < 0 { return false; }
+        match out.pushByte(((hi << 4) | lo) as u8) {
+            Ok(_) => {},
+            Err(_) => { return false; },
+        }
+        i += 1;
+        i += 1;
+    }
+    return true;
+}
+
+fn bufEqStr(*ByteBuf b, str s) => bool {
+    if b.len != s.len { return false; }
+    if s.len == 0 { return true; }
+    return zx_core::ctEqualRaw(b.data, s.ptr, s.len);
+}
+
+fn bufEqBuf(*ByteBuf a, *ByteBuf b) => bool {
+    if a.len != b.len { return false; }
+    if a.len == 0 { return true; }
+    return zx_core::ctEqualRaw(a.data, b.data, a.len);
+}
+
+fn main() => int {
+    // 1. CRC-32 & Adler-32 standard vectors.
+    if crc32Str("123456789") != 0xCBF43926 { println("FAIL crc32"); return 1; }
+    if adler32Str("123456789") != 0x091E01DE { println("FAIL adler32 123456789"); return 2; }
+    if adler32Str("Wikipedia") != 0x11E60398 { println("FAIL adler32 Wikipedia"); return 3; }
+
+    Crc32 crc = Crc32();
+    crc.updateStr("1234");
+    crc.updateStr("56789");
+    if crc.value() != 0xCBF43926 { println("FAIL Crc32 stream"); return 4; }
+
+    Adler32 adl = Adler32();
+    adl.updateStr("Wiki");
+    adl.updateStr("pedia");
+    if adl.value() != 0x11E60398 { println("FAIL Adler32 stream"); return 5; }
+
+    // 2. Python zlib & concatenated multi-member gzip (with FNAME) cross-check vectors.
+    ByteBuf pyZ = ByteBuf();
+    if !decodeHex("789cf348cdc9c9d75188aaccab5054f018991c003ecd5489", &pyZ) { return 6; }
+    ByteBuf out = ByteBuf();
+    match zx_zlib::decompressInto(pyZ.data, pyZ.len, &out) {
+        Ok(n) => {
+            ByteBuf exp = ByteBuf();
+            int k = 0;
+            while k < 20 { exp.pushStr("Hello, Zynx! "); k += 1; }
+            if !bufEqBuf(&out, &exp) { println("FAIL py zlib content"); return 7; }
+        },
+        Err(e) => { println(zlibErrorMessage(e)); return 8; },
+    }
+
+    ByteBuf pyGz = ByteBuf();
+    if !decodeHex("1f8b08080000000002ff746573742e747874004bcc29c84854484a2d4954484fcccd4d5400001e27eeef110000001f8b08000000000002ff4b49cd294954482d28ceccc9cf530400db7bfa600e000000", &pyGz) { return 9; }
+    match zx_zlib::gunzipInto(pyGz.data, pyGz.len, &out) {
+        Ok(_) => {
+            if !bufEqStr(&out, "alpha beta gamma delta epsilon!") { println("FAIL py multi gzip"); return 10; }
+        },
+        Err(e) => { println(zlibErrorMessage(e)); return 11; },
+    }
+
+    // 3. Round-trips: empty, 1-byte, repetitive, pseudo-random incompressible, >70 KiB multi-block.
+    ByteBuf comp = ByteBuf();
+    ByteBuf decomp = ByteBuf();
+
+    match zx_zlib::gzipStr("", &comp) { Ok(_) => {}, Err(_) => { return 12; }, }
+    match zx_zlib::gunzipInto(comp.data, comp.len, &decomp) { Ok(n) => { if n != 0 { return 13; } }, Err(_) => { return 14; }, }
+
+    match zx_zlib::compressStr("X", &comp) { Ok(_) => {}, Err(_) => { return 15; }, }
+    match zx_zlib::decompressInto(comp.data, comp.len, &decomp) { Ok(_) => { if !bufEqStr(&decomp, "X") { return 16; } }, Err(_) => { return 17; }, }
+
+    // Repetitive across levels 0, 1, 6, 9.
+    ByteBuf big = ByteBuf();
+    int r = 0;
+    while r < 4000 {
+        big.pushStr("The quick brown fox jumps over the lazy dog! 0123456789\n");
+        r += 1;
+    }
+    int lvl = 0;
+    while lvl <= 9 {
+        if lvl == 0 || lvl == 1 || lvl == 6 || lvl == 9 {
+            match zx_zlib::compressInto(big.data, big.len, &comp, lvl) {
+                Ok(_) => {},
+                Err(e) => { println(zlibErrorMessage(e)); return 18; },
+            }
+            if lvl >= 1 && comp.len >= big.len / 2 { println("FAIL ratio"); return 19; }
+            match zx_zlib::decompressInto(comp.data, comp.len, &decomp) {
+                Ok(_) => { if !bufEqBuf(&decomp, &big) { println("FAIL roundtrip big"); return 20; } },
+                Err(e) => { println(zlibErrorMessage(e)); return 21; },
+            }
+        }
+        lvl += 1;
+    }
+
+    // Incompressible pseudo-random > 70 KiB (exercises multi-block & stored fallback).
+    ByteBuf rnd = ByteBuf();
+    int seed = 0x12345678;
+    int idx = 0;
+    while idx < 72000 {
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+        rnd.pushByte(((seed >> 16) & 0xFF) as u8);
+        idx += 1;
+    }
+    match zx_zlib::gzipInto(rnd.data, rnd.len, &comp, 6) {
+        Ok(_) => {},
+        Err(_) => { return 22; },
+    }
+    match zx_zlib::gunzipInto(comp.data, comp.len, &decomp) {
+        Ok(_) => { if !bufEqBuf(&decomp, &rnd) { println("FAIL rnd roundtrip"); return 23; } },
+        Err(_) => { return 24; },
+    }
+
+    // 4. Streaming Deflater / Inflater.
+    Deflater def = Deflater(6);
+    def.feed("hello ".ptr, 6);
+    def.feed("streaming zlib!".ptr, 15);
+    match def.finishGzip(&comp) { Ok(_) => {}, Err(_) => { return 25; }, }
+    Inflater inf = Inflater(1024);
+    inf.feed(comp.data, comp.len / 2);
+    inf.feed(&comp.data[comp.len / 2], comp.len - (comp.len / 2));
+    match inf.finishGzip(&decomp) {
+        Ok(_) => { if !bufEqStr(&decomp, "hello streaming zlib!") { return 26; } },
+        Err(_) => { return 27; },
+    }
+
+    // 5. Security & integrity rejections: checksum flip, trailing byte, FDICT, bomb cap.
+    pyZ.data[pyZ.len - 1] = pyZ.data[pyZ.len - 1] ^ 0x01;
+    match zx_zlib::decompressInto(pyZ.data, pyZ.len, &decomp) { Ok(_) => { return 28; }, Err(_) => {}, }
+
+    match zx_zlib::compressInto(big.data, big.len, &comp) { Ok(_) => {}, Err(_) => { return 29; }, }
+    match zx_zlib::decompressInto(comp.data, comp.len, &decomp, 100) {
+        Ok(_) => { println("FAIL bomb cap"); return 30; },
+        Err(_) => {},
+    }
+
+    // Trailing garbage rejected.
+    comp.pushByte(0xAA);
+    match zx_zlib::decompressInto(comp.data, comp.len, &decomp) { Ok(_) => { return 31; }, Err(_) => {}, }
+
+    // Preset dict flag (FDICT = 0x20) rejected.
+    *u8 fdict = allocZeroed<u8>(6);
+    fdict[0] = 0x78; fdict[1] = 0xBB; // 0x78BB % 31 == 0, FDICT set
+    bool fdictRejected = match zx_zlib::decompressInto(fdict, 6, &decomp) { Ok(_) => false, Err(_) => true };
+    free(fdict);
+    if !fdictRejected { return 32; }
+
+    // Raw deflate round-trip.
+    match zx_zlib::deflateRawInto(big.data, 1024, &comp) { Ok(_) => {}, Err(_) => { return 33; }, }
+    match inflateRawInto(comp.data, comp.len, &decomp, ZLIB_DEFAULT_MAX_OUTPUT) {
+        Ok(n) => { if n != 1024 || !zx_core::ctEqualRaw(decomp.data, big.data, 1024) { return 34; } },
+        Err(_) => { return 35; },
+    }
+
+    println("zx-zlib: OK");
+    return 0;
+}

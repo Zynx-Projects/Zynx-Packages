@@ -1,0 +1,126 @@
+import "std/console";
+import "std/mem";
+import "std/net";
+import "std/result";
+import "std/sync";
+import "std/thread";
+import "zx-core" as zx_core;
+import "zx-net" as zx_net;
+
+struct NetSrvState {
+    int port;
+    int ready;
+    int ok;
+}
+
+fn srvWorker(*u8 raw) => void {
+    *NetSrvState st = raw as *NetSrvState;
+    NetListener ln = NetListener();
+    match ln.bind("127.0.0.1:0") {
+        Ok(_) => {},
+        Err(_) => { atomic_add(&st.ready, 1); return; },
+    }
+    st.port = ln.localPort();
+    atomic_add(&st.ready, 1);
+    NetStream conn = NetStream();
+    match ln.acceptInto(&conn, 3000) {
+        Ok(_) => {
+            conn.setNoDelay(true);
+            ByteBuf line = ByteBuf();
+            bool got = match conn.readLine(&line, 1024, 2000) { Ok(v) => v, Err(_) => false };
+            *u8 ex = allocZeroed<u8>(4);
+            bool exOk = match conn.recvExact(ex, 4, 2000) { Ok(n) => n == 4, Err(_) => false };
+            if got && str_from_parts(line.data, line.len) == "hello net" && exOk && str_from_parts(ex, 4) == "PING" {
+                conn.sendAll("WORLD\r\nPONG", 2000);
+                conn.shutdownWrite();
+                st.ok = 1;
+            }
+            free(ex);
+        },
+        Err(_) => {},
+    }
+}
+
+fn main() => int {
+    // 1. Endpoint parsing (IPv4, IPv6 bracketed, hostname, default port, invalid rejection).
+    Endpoint ep = Endpoint();
+    match parseEndpoint("127.0.0.1:8080", &ep) {
+        Ok(p) => { if p != 8080 || !ep.hasIp() { return 1; } },
+        Err(_) => { return 2; },
+    }
+    match parseEndpoint("[::1]:443", &ep) {
+        Ok(p) => { if p != 443 || !ep.hasIp() || ep.host() != "::1" { return 3; } },
+        Err(_) => { return 4; },
+    }
+    match parseEndpointDefault("example.com", 80, &ep) {
+        Ok(p) => { if p != 80 || ep.hasIp() || ep.host() != "example.com" { return 5; } },
+        Err(_) => { return 6; },
+    }
+    match parseEndpoint("127.0.0.1:99999", &ep) { Ok(_) => { return 7; }, Err(_) => {}, }
+    match parseEndpoint("bad..host:80", &ep) { Ok(_) => { return 8; }, Err(_) => {}, }
+
+    // 2. IPv6 sockaddr round-trip.
+    Ipv6Addr v6 = match parseIpv6("2001:db8::1") { Ok(v) => v, Err(_) => { return 9; }, };
+    *u8 s6 = allocZeroed<u8>(28);
+    znetEncodeSockAddrV6(s6, v6, 8443);
+    bool s6Ok = match znetDecodeSockAddr(s6, 28) {
+        Ok(sa) => sa.port == 8443 && match sa.ip { V6(ip) => ipv6Eq(ip, v6), V4(_) => false },
+        Err(_) => false,
+    };
+    free(s6);
+    if !s6Ok { return 10; }
+
+    // 3. MemPipe bidirectional test.
+    MemPipe pipe = MemPipe();
+    ByteTransport ta = pipe.endA();
+    ByteTransport tb = pipe.endB();
+    if ta.writeFn(ta.ctx, "abc".ptr, 3, 0) != 3 { return 11; }
+    *u8 pb = allocZeroed<u8>(8);
+    if tb.readFn(tb.ctx, pb, 8, 0) != 3 || str_from_parts(pb, 3) != "abc" { free(pb); return 12; }
+    ta.closeFn(ta.ctx);
+    if tb.readFn(tb.ctx, pb, 8, 0) != 0 { free(pb); return 13; }
+    free(pb);
+
+    // 4. Loopback UDP via NetUdp.
+    NetUdp uSrv = NetUdp();
+    NetUdp uCli = NetUdp();
+    match uSrv.bind("127.0.0.1:0") { Ok(_) => {}, Err(_) => { return 14; }, }
+    match uCli.bind("127.0.0.1:0") { Ok(_) => {}, Err(_) => { return 15; }, }
+    ByteBuf dst = ByteBuf();
+    dst.pushStr("127.0.0.1:");
+    dst.pushInt(uSrv.localPort());
+    match uCli.sendTo(str_from_parts(dst.data, dst.len), "udp-ok") { Ok(n) => { if n != 6 { return 16; } }, Err(_) => { return 17; }, }
+    ByteBuf uin = ByteBuf();
+    SocketAddr from = SocketAddr { ip: IpAddr::V4(Ipv4Addr { a: 0, b: 0, c: 0, d: 0 }), port: 0 };
+    match uSrv.recvFrom(&uin, 64, 1000, &from) {
+        Ok(n) => { if n != 6 || str_from_parts(uin.data, n) != "udp-ok" || from.port != uCli.localPort() { return 18; } },
+        Err(_) => { return 19; },
+    }
+
+    // 5. Loopback TCP via NetListener + NetStream + tcpConnectInto.
+    NetSrvState st = NetSrvState { port: 0, ready: 0, ok: 0 };
+    Thread t = spawn_thread(srvWorker, (&st) as *u8);
+    int spins = 0;
+    while atomic_add(&st.ready, 0) == 0 && spins < 500 { sleep_ms(1); spins += 1; }
+    if st.port <= 0 { join_thread(t); return 20; }
+    ByteBuf epStr = ByteBuf();
+    epStr.pushStr("127.0.0.1:");
+    epStr.pushInt(st.port);
+    NetStream cli = NetStream();
+    match zx_net::tcpConnectInto(str_from_parts(epStr.data, epStr.len), &cli, 2000) {
+        Ok(_) => {},
+        Err(e) => { println(netErrorMessage(e)); join_thread(t); return 21; },
+    }
+    if cli.localPort() <= 0 || !cli.setNoDelay(true) { join_thread(t); return 22; }
+    match cli.sendAll("hello net\r\nPING", 2000) { Ok(_) => {}, Err(_) => { join_thread(t); return 23; }, }
+    ByteBuf all = ByteBuf();
+    match cli.readAll(&all, 1024, 2000) {
+        Ok(_) => { if str_from_parts(all.data, all.len) != "WORLD\r\nPONG" { join_thread(t); return 24; } },
+        Err(e) => { println(netErrorMessage(e)); join_thread(t); return 25; },
+    }
+    join_thread(t);
+    if st.ok != 1 { return 26; }
+
+    println("zx-net: OK");
+    return 0;
+}

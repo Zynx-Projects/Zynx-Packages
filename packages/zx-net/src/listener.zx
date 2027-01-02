@@ -1,0 +1,169 @@
+//! Ergonomic RAII dual-stack TCP listener (`NetListener`) and UDP socket (`NetUdp`).
+
+import "std/mem";
+import "std/net";
+import "std/result";
+import "zx-core" as zx_core;
+import "./addr";
+import "./socket_os";
+import "./stream";
+
+/// High-level RAII TCP server listener supporting IPv4 & IPv6 with `SO_REUSEADDR` on all OSes.
+pub class NetListener {
+    private int fd;
+
+    pub NetListener() {
+        this.fd = -1;
+    }
+
+    ~NetListener() {
+        this.close();
+    }
+
+    pub fn rawFd() => int => this.fd;
+    pub fn isOpen() => bool => this.fd >= 0;
+
+    /// Binds to `"127.0.0.1:0"`, `"0.0.0.0:8080"`, or `"[::1]:8080"` and begins listening.
+    pub fn bind(str endpoint) => Result<int, NetError> {
+        return this.bindWithBacklog(endpoint, 32);
+    }
+
+    pub fn bindWithBacklog(str endpoint, int backlog) => Result<int, NetError> {
+        Endpoint ep = Endpoint();
+        match parseEndpoint(endpoint, &ep) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        SocketAddr sa = match resolveEndpoint(&ep, 5000) {
+            Ok(v) => v,
+            Err(e) => { return Result::Err(e); },
+        };
+        int dom = match sa.ip { V4(_) => AF_INET, V6(_) => znetAfInet6() };
+        int sock = znetSocket(dom, SOCK_STREAM, IPPROTO_TCP);
+        if sock < 0 { return Result::Err(NetError::BindFailed("net: socket() failed")); }
+        znetSetReuseAddr(sock, true);
+        if dom == znetAfInet6() {
+            znetSetV6Only(sock, true);
+        }
+        match znetBind(sock, sa) {
+            Ok(_) => {},
+            Err(e) => { znetClose(sock); return Result::Err(e); },
+        }
+        match znetListen(sock, backlog) {
+            Ok(_) => {},
+            Err(e) => { znetClose(sock); return Result::Err(e); },
+        }
+        this.close();
+        this.fd = sock;
+        return Result::Ok(sock);
+    }
+
+    /// Binds to `0.0.0.0:port`.
+    pub fn bindAny(int port) => Result<int, NetError> {
+        ByteBuf s = ByteBuf();
+        s.pushStr("0.0.0.0:");
+        s.pushInt(port);
+        return this.bind(str_from_parts(s.data, s.len));
+    }
+
+    pub fn localAddr() => Result<SocketAddr, NetError> => znetQueryAddr(this.fd, false);
+
+    pub fn localPort() => int {
+        return match this.localAddr() { Ok(sa) => sa.port, Err(_) => -1 };
+    }
+
+    /// Accepts one incoming connection into `outStream` (`timeoutMs = 0` blocks indefinitely).
+    pub fn acceptInto(*NetStream outStream, int timeoutMs) => Result<int, NetError> {
+        if this.fd < 0 { return Result::Err(NetError::Closed); }
+        if outStream == null { return Result::Err(NetError::IoFailed("net: null outStream")); }
+        if timeoutMs > 0 {
+            int rev = pollOne(this.fd, POLL_IN, timeoutMs);
+            if rev == 0 { return Result::Err(NetError::Timeout); }
+            if rev < 0 { return Result::Err(NetError::IoFailed("net: poll failed on accept")); }
+        }
+        int cfd = znetAccept(this.fd);
+        if cfd < 0 { return Result::Err(NetError::IoFailed("net: accept() failed")); }
+        outStream.adoptFd(cfd);
+        return Result::Ok(cfd);
+    }
+
+    pub fn close() => void {
+        if this.fd >= 0 {
+            znetClose(this.fd);
+            this.fd = -1;
+        }
+    }
+}
+
+/// High-level RAII dual-stack UDP datagram socket.
+pub class NetUdp {
+    private int fd;
+
+    pub NetUdp() {
+        this.fd = -1;
+    }
+
+    ~NetUdp() {
+        this.close();
+    }
+
+    pub fn rawFd() => int => this.fd;
+    pub fn isOpen() => bool => this.fd >= 0;
+
+    pub fn bind(str endpoint) => Result<int, NetError> {
+        Endpoint ep = Endpoint();
+        match parseEndpoint(endpoint, &ep) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        SocketAddr sa = match resolveEndpoint(&ep, 5000) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+        int dom = match sa.ip { V4(_) => AF_INET, V6(_) => znetAfInet6() };
+        int sock = znetSocket(dom, SOCK_DGRAM, IPPROTO_UDP);
+        if sock < 0 { return Result::Err(NetError::BindFailed("net: udp socket() failed")); }
+        if dom == znetAfInet6() { znetSetV6Only(sock, true); }
+        match znetBind(sock, sa) {
+            Ok(_) => {},
+            Err(e) => { znetClose(sock); return Result::Err(e); },
+        }
+        this.close();
+        this.fd = sock;
+        return Result::Ok(sock);
+    }
+
+    pub fn localPort() => int {
+        return match znetQueryAddr(this.fd, false) { Ok(sa) => sa.port, Err(_) => -1 };
+    }
+
+    pub fn sendTo(str endpoint, str data) => Result<int, NetError> {
+        if this.fd < 0 { return Result::Err(NetError::Closed); }
+        Endpoint ep = Endpoint();
+        match parseEndpoint(endpoint, &ep) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        SocketAddr sa = match resolveEndpoint(&ep, 5000) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+        int sent = znetSendTo(this.fd, data.ptr, data.len, sa);
+        if sent < 0 { return Result::Err(NetError::IoFailed("net: sendTo() failed")); }
+        return Result::Ok(sent);
+    }
+
+    pub fn recvFrom(*ByteBuf out, int maxBytes, int timeoutMs, *SocketAddr srcOut) => Result<int, NetError> {
+        if this.fd < 0 { return Result::Err(NetError::Closed); }
+        if out == null || maxBytes <= 0 { return Result::Err(NetError::IoFailed("net: invalid recvFrom args")); }
+        if timeoutMs > 0 {
+            int rev = pollOne(this.fd, POLL_IN, timeoutMs);
+            if rev == 0 { return Result::Err(NetError::Timeout); }
+            if rev < 0 { return Result::Err(NetError::IoFailed("net: poll failed on recvFrom")); }
+        }
+        out.clear();
+        match out.reserve(maxBytes) {
+            Ok(_) => {},
+            Err(_) => { return Result::Err(NetError::OutOfMemory); },
+        }
+        int n = znetRecvFrom(this.fd, out.data, maxBytes, srcOut);
+        if n < 0 { return Result::Err(NetError::IoFailed("net: recvFrom() failed")); }
+        out.len = n;
+        return Result::Ok(n);
+    }
+
+    pub fn close() => void {
+        if this.fd >= 0 {
+            znetClose(this.fd);
+            this.fd = -1;
+        }
+    }
+}

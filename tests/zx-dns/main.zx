@@ -381,6 +381,48 @@ fn testUdpAndTcpFallbackLoopback() => bool {
     return (tcpIp.a as int) == 198 && (tcpIp.b as int) == 51 && (tcpIp.c as int) == 100 && (tcpIp.d as int) == 99;
 }
 
+fn testAaaaAndErgonomics() => bool {
+    // Error message helper.
+    if zx_dns::dnsErrorMessage(DnsError::NxDomain).len == 0 { return false; }
+
+    // AAAA query encode + synthetic response decode (2001:db8::1).
+    *u8 pkt = allocZeroed<u8>(128);
+    if pkt == null { return false; }
+    int qLen = match zx_dns::encodeDnsQuery("v6.example", 0x4321, DNS_TYPE_AAAA, pkt, 128) {
+        Ok(n) => n,
+        Err(_) => { free(pkt); return false; },
+    };
+    pkt[2] = 0x81; pkt[3] = 0x80; // QR=1, RD=1, RA=1
+    pkt[6] = 0x00; pkt[7] = 0x01; // ANCOUNT=1
+    int pos = qLen;
+    pkt[pos] = 0xC0; pkt[pos + 1] = 0x0C; pos += 2; // ptr to qname
+    pkt[pos] = 0x00; pkt[pos + 1] = 0x1C; pos += 2; // AAAA (28)
+    pkt[pos] = 0x00; pkt[pos + 1] = 0x01; pos += 2; // IN
+    pkt[pos] = 0x00; pkt[pos + 1] = 0x00; pkt[pos + 2] = 0x00; pkt[pos + 3] = 0x3C; pos += 4;
+    pkt[pos] = 0x00; pkt[pos + 1] = 0x10; pos += 2; // rdlen = 16
+    pkt[pos] = 0x20; pkt[pos + 1] = 0x01; pkt[pos + 2] = 0x0D; pkt[pos + 3] = 0xB8;
+    pkt[pos + 15] = 0x01;
+    pos += 16;
+
+    bool ok = match zx_dns::decodeDnsAAAARecord(pkt, pos, 0x4321, "v6.example") {
+        Ok(ip6) => (ip6.s0 as int) == 0x2001 && (ip6.s1 as int) == 0x0DB8 && (ip6.s7 as int) == 1,
+        Err(_) => false,
+    };
+    free(pkt);
+    if !ok { return false; }
+
+    // resolveHost fast-paths for literal IPv4 and IPv6.
+    bool v4Ok = match zx_dns::resolveHost("127.0.0.1") {
+        Ok(ip) => match ip { V4(a) => (a.a as int) == 127, V6(_) => false },
+        Err(_) => false,
+    };
+    bool v6Ok = match zx_dns::resolveHost("::1") {
+        Ok(ip) => match ip { V6(a) => (a.s7 as int) == 1, V4(_) => false },
+        Err(_) => false,
+    };
+    return v4Ok && v6Ok;
+}
+
 fn main() => int {
     if !testNameValidationAndEncode() {
         println("FAIL: name/encode");
@@ -397,6 +439,10 @@ fn main() => int {
     if !testUdpAndTcpFallbackLoopback() {
         println("FAIL: udp/tcp loopback");
         return 4;
+    }
+    if !testAaaaAndErgonomics() {
+        println("FAIL: aaaa/ergonomics");
+        return 5;
     }
     println("zx-dns: ALL PASS");
     return 0;

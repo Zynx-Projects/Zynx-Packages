@@ -1,0 +1,576 @@
+//! Flat arena DOM representation for `zx-xml`.
+//! All nodes, attributes, and decoded text live in contiguous arrays owned by `XmlDoc`,
+//! guaranteeing deterministic single-destructor cleanup with zero dangling child pointers.
+
+import "std/mem";
+import "std/result";
+import "zx-core" as zx_core;
+
+/// Sentinel node/attribute index representing "not present".
+pub val int XML_NONE = -1;
+
+pub val int XML_NODE_ELEMENT = 1;
+pub val int XML_NODE_TEXT = 2;
+pub val int XML_NODE_CDATA = 3;
+pub val int XML_NODE_COMMENT = 4;
+pub val int XML_NODE_PI = 5;
+
+/// Public struct carrying XML syntax error location.
+pub struct XmlSyntaxError {
+    str msg;
+    int line;
+    int col;
+}
+
+/// Error variants returned by `zx-xml`.
+pub enum XmlError {
+    InvalidInput,
+    SyntaxError(XmlSyntaxError),
+    EntityNotAllowed(int),
+    DtdNotAllowed(int),
+    LimitExceeded(str),
+    OutOfMemory,
+}
+
+/// Returns a static human-readable message for an `XmlError` (no `str_free` needed).
+pub fn xmlErrorMessage(XmlError e) => str {
+    return match e {
+        InvalidInput => "xml: invalid input",
+        SyntaxError(se) => se.msg,
+        EntityNotAllowed(_) => "xml: custom entity expansion is disabled for security",
+        DtdNotAllowed(_) => "xml: external DTD/DOCTYPE is disabled for security",
+        LimitExceeded(msg) => msg,
+        OutOfMemory => "xml: out of memory",
+    };
+}
+
+/// Helper constructing an `XmlError::SyntaxError`.
+pub fn xmlSynErr(str msg, int line, int col) => XmlError {
+    return XmlError::SyntaxError(XmlSyntaxError { msg: msg, line: line, col: col });
+}
+
+/// Configurable safety limits enforced during XML parsing.
+pub struct XmlLimits {
+    int maxDepth;
+    int maxNodes;
+    int maxAttrsPerElem;
+    int maxInputBytes;
+    int maxTextBytes;
+}
+
+/// Returns conservative default parsing limits.
+pub fn xmlDefaultLimits() => XmlLimits {
+    return XmlLimits {
+        maxDepth: 128,
+        maxNodes: 100000,
+        maxAttrsPerElem: 256,
+        maxInputBytes: 16777216,
+        maxTextBytes: 8388608,
+    };
+}
+
+struct XmlNode {
+    int kind;
+    int nameOff;
+    int nameLen;
+    int valOff;
+    int valLen;
+    int parent;
+    int firstChild;
+    int lastChild;
+    int nextSibling;
+    int firstAttr;
+    int lastAttr;
+    int attrCount;
+}
+
+struct XmlAttr {
+    int nameOff;
+    int nameLen;
+    int valOff;
+    int valLen;
+    int nextAttr;
+}
+
+/// Owning flat-arena XML document.
+pub class XmlDoc {
+    private *XmlNode nodes;
+    private int nodeCountVal;
+    private int nodeCap;
+    private *XmlAttr attrs;
+    private int attrCountVal;
+    private int attrCap;
+    private ByteBuf pool;
+    private int rootId;
+
+    pub XmlDoc() {
+        this.nodes = null;
+        this.nodeCountVal = 0;
+        this.nodeCap = 0;
+        this.attrs = null;
+        this.attrCountVal = 0;
+        this.attrCap = 0;
+        this.pool = ByteBuf();
+        this.rootId = XML_NONE;
+    }
+
+    ~XmlDoc() {
+        if this.nodes != null { free(this.nodes as *u8); this.nodes = null; }
+        if this.attrs != null { free(this.attrs as *u8); this.attrs = null; }
+        this.nodeCountVal = 0;
+        this.nodeCap = 0;
+        this.attrCountVal = 0;
+        this.attrCap = 0;
+        this.rootId = XML_NONE;
+    }
+
+    /// Resets the document while retaining allocated capacity for reuse.
+    pub fn clear() => void {
+        this.nodeCountVal = 0;
+        this.attrCountVal = 0;
+        this.pool.clear();
+        this.rootId = XML_NONE;
+    }
+
+    pub fn setRoot(int id) => void {
+        this.rootId = id;
+    }
+
+    /// Returns the root element node ID (`XML_NONE` if empty).
+    pub fn root() => int => this.rootId;
+
+    /// Returns total allocated node count.
+    pub fn nodeCount() => int => this.nodeCountVal;
+
+    pub fn intern(*u8 src, int len, *int offOut, *int lenOut) => Result<int, XmlError> {
+        int off = this.pool.len;
+        if len > 0 {
+            if src == null {
+                return Result::Err(XmlError::InvalidInput);
+            }
+            match this.pool.pushBytes(src, len) {
+                Ok(_) => {},
+                Err(_) => { return Result::Err(XmlError::OutOfMemory); },
+            }
+        }
+        *offOut = off;
+        *lenOut = len;
+        return Result::Ok(off);
+    }
+
+    pub fn addNode(int kind, int parentId, int nameOff, int nameLen, int valOff, int valLen) => Result<int, XmlError> {
+        if this.nodeCountVal >= this.nodeCap {
+            int ncap = if this.nodeCap <= 0 { 64 } else { this.nodeCap * 2 };
+            int esz = sizeof(XmlNode);
+            if esz <= 0 || ncap > zx_core::MAX_I64 / esz {
+                return Result::Err(XmlError::OutOfMemory);
+            }
+            *XmlNode np = if this.nodes == null {
+                alloc(ncap * esz) as *XmlNode
+            } else {
+                realloc_bytes(this.nodes as *u8, ncap * esz) as *XmlNode
+            };
+            if np == null { return Result::Err(XmlError::OutOfMemory); }
+            this.nodes = np;
+            this.nodeCap = ncap;
+        }
+        int id = this.nodeCountVal;
+        this.nodes[id] = XmlNode {
+            kind: kind,
+            nameOff: nameOff,
+            nameLen: nameLen,
+            valOff: valOff,
+            valLen: valLen,
+            parent: parentId,
+            firstChild: XML_NONE,
+            lastChild: XML_NONE,
+            nextSibling: XML_NONE,
+            firstAttr: XML_NONE,
+            lastAttr: XML_NONE,
+            attrCount: 0,
+        };
+        this.nodeCountVal += 1;
+        if parentId >= 0 && parentId < id {
+            if this.nodes[parentId].firstChild == XML_NONE {
+                this.nodes[parentId].firstChild = id;
+                this.nodes[parentId].lastChild = id;
+            } else {
+                int tail = this.nodes[parentId].lastChild;
+                this.nodes[tail].nextSibling = id;
+                this.nodes[parentId].lastChild = id;
+            }
+        }
+        return Result::Ok(id);
+    }
+
+    pub fn addAttr(int nodeId, int nameOff, int nameLen, int valOff, int valLen) => Result<int, XmlError> {
+        if nodeId < 0 || nodeId >= this.nodeCountVal {
+            return Result::Err(XmlError::InvalidInput);
+        }
+        if this.attrCountVal >= this.attrCap {
+            int ncap = if this.attrCap <= 0 { 64 } else { this.attrCap * 2 };
+            int esz = sizeof(XmlAttr);
+            if esz <= 0 || ncap > zx_core::MAX_I64 / esz {
+                return Result::Err(XmlError::OutOfMemory);
+            }
+            *XmlAttr np = if this.attrs == null {
+                alloc(ncap * esz) as *XmlAttr
+            } else {
+                realloc_bytes(this.attrs as *u8, ncap * esz) as *XmlAttr
+            };
+            if np == null { return Result::Err(XmlError::OutOfMemory); }
+            this.attrs = np;
+            this.attrCap = ncap;
+        }
+        int aid = this.attrCountVal;
+        this.attrs[aid] = XmlAttr {
+            nameOff: nameOff,
+            nameLen: nameLen,
+            valOff: valOff,
+            valLen: valLen,
+            nextAttr: XML_NONE,
+        };
+        this.attrCountVal += 1;
+        if this.nodes[nodeId].firstAttr == XML_NONE {
+            this.nodes[nodeId].firstAttr = aid;
+            this.nodes[nodeId].lastAttr = aid;
+        } else {
+            int tail = this.nodes[nodeId].lastAttr;
+            this.attrs[tail].nextAttr = aid;
+            this.nodes[nodeId].lastAttr = aid;
+        }
+        this.nodes[nodeId].attrCount += 1;
+        return Result::Ok(aid);
+    }
+
+    private fn poolSlice(int off, int len) => str {
+        if len <= 0 || this.pool.data == null || off < 0 || off + len > this.pool.len {
+            return "";
+        }
+        return str_from_parts(&this.pool.data[off], len);
+    }
+
+    pub fn kind(int id) => int {
+        if id < 0 || id >= this.nodeCountVal { return 0; }
+        return this.nodes[id].kind;
+    }
+
+    pub fn parent(int id) => int {
+        if id < 0 || id >= this.nodeCountVal { return XML_NONE; }
+        return this.nodes[id].parent;
+    }
+
+    /// Returns element tag or PI target name (borrowed slice valid while `XmlDoc` is alive).
+    pub fn tag(int id) => str {
+        if id < 0 || id >= this.nodeCountVal { return ""; }
+        return this.poolSlice(this.nodes[id].nameOff, this.nodes[id].nameLen);
+    }
+
+    /// Returns the namespace prefix before `':'`, or `""` if none.
+    pub fn nsPrefix(int id) => str {
+        str t = this.tag(id);
+        int i = 0;
+        while i < t.len {
+            if t[i] == 58 {
+                return if i > 0 { str_from_parts(t.ptr, i) } else { "" };
+            }
+            i += 1;
+        }
+        return "";
+    }
+
+    /// Returns the local tag name after `':'` (or full tag when unprefixed).
+    pub fn localName(int id) => str {
+        str t = this.tag(id);
+        int i = 0;
+        while i < t.len {
+            if t[i] == 58 {
+                return if i + 1 < t.len { str_from_parts(&t.ptr[i + 1], t.len - i - 1) } else { "" };
+            }
+            i += 1;
+        }
+        return t;
+    }
+
+    /// Returns node value (for Text / CData / Comment / PI).
+    pub fn value(int id) => str {
+        if id < 0 || id >= this.nodeCountVal { return ""; }
+        return this.poolSlice(this.nodes[id].valOff, this.nodes[id].valLen);
+    }
+
+    pub fn firstChild(int id) => int {
+        if id < 0 || id >= this.nodeCountVal { return XML_NONE; }
+        return this.nodes[id].firstChild;
+    }
+
+    pub fn nextSibling(int id) => int {
+        if id < 0 || id >= this.nodeCountVal { return XML_NONE; }
+        return this.nodes[id].nextSibling;
+    }
+
+    pub fn attrCount(int id) => int {
+        if id < 0 || id >= this.nodeCountVal { return 0; }
+        return this.nodes[id].attrCount;
+    }
+
+    pub fn firstAttr(int id) => int {
+        if id < 0 || id >= this.nodeCountVal { return XML_NONE; }
+        return this.nodes[id].firstAttr;
+    }
+
+    pub fn nextAttr(int aid) => int {
+        if aid < 0 || aid >= this.attrCountVal { return XML_NONE; }
+        return this.attrs[aid].nextAttr;
+    }
+
+    pub fn attrNameById(int aid) => str {
+        if aid < 0 || aid >= this.attrCountVal { return ""; }
+        return this.poolSlice(this.attrs[aid].nameOff, this.attrs[aid].nameLen);
+    }
+
+    pub fn attrValueById(int aid) => str {
+        if aid < 0 || aid >= this.attrCountVal { return ""; }
+        return this.poolSlice(this.attrs[aid].valOff, this.attrs[aid].valLen);
+    }
+
+    pub fn hasAttr(int id, str name) => bool {
+        int a = this.firstAttr(id);
+        while a != XML_NONE {
+            if this.attrNameById(a) == name {
+                return true;
+            }
+            a = this.nextAttr(a);
+        }
+        return false;
+    }
+
+    /// Returns the attribute value for `name`, or `""` if absent.
+    pub fn attr(int id, str name) => str {
+        int a = this.firstAttr(id);
+        while a != XML_NONE {
+            if this.attrNameById(a) == name {
+                return this.attrValueById(a);
+            }
+            a = this.nextAttr(a);
+        }
+        return "";
+    }
+
+    /// Returns the attribute value for `name`, or `fallback` if absent.
+    pub fn attrOr(int id, str name, str fallback) => str {
+        int a = this.firstAttr(id);
+        while a != XML_NONE {
+            if this.attrNameById(a) == name {
+                return this.attrValueById(a);
+            }
+            a = this.nextAttr(a);
+        }
+        return fallback;
+    }
+
+    /// Parses an integer attribute, returning `fallback` if missing or invalid.
+    pub fn attrInt(int id, str name, int fallback) => int {
+        if !this.hasAttr(id, name) { return fallback; }
+        return xmlParseIntSimple(this.attr(id, name), fallback);
+    }
+
+    /// Parses a boolean attribute (`"true"`/`"1"`/`"yes"`, `"false"`/`"0"`/`"no"`).
+    pub fn attrBool(int id, str name, bool fallback) => bool {
+        if !this.hasAttr(id, name) { return fallback; }
+        return xmlParseBoolSimple(this.attr(id, name), fallback);
+    }
+
+    /// Finds the first direct child element matching `tagName`.
+    pub fn child(int id, str tagName) => int {
+        int c = this.firstChild(id);
+        while c != XML_NONE {
+            if this.nodes[c].kind == XML_NODE_ELEMENT && this.tag(c) == tagName {
+                return c;
+            }
+            c = this.nodes[c].nextSibling;
+        }
+        return XML_NONE;
+    }
+
+    /// Counts direct child elements matching `tagName` (or all element children if `tagName == ""`).
+    pub fn childCount(int id, str tagName) => int {
+        int cnt = 0;
+        int c = this.firstChild(id);
+        while c != XML_NONE {
+            if this.nodes[c].kind == XML_NODE_ELEMENT && (tagName.len == 0 || this.tag(c) == tagName) {
+                cnt += 1;
+            }
+            c = this.nodes[c].nextSibling;
+        }
+        return cnt;
+    }
+
+    /// Finds a descendant element via a slash-separated path relative to `startId` (e.g. `"database/host"`).
+    pub fn findFrom(int startId, str path) => int {
+        if startId == XML_NONE || path.len == 0 {
+            return XML_NONE;
+        }
+        int cur = startId;
+        int i = 0;
+        while i < path.len {
+            while i < path.len && path[i] == 47 { i += 1; }
+            if i >= path.len { break; }
+            int segStart = i;
+            while i < path.len && path[i] != 47 { i += 1; }
+            str seg = str_from_parts(&path.ptr[segStart], i - segStart);
+            cur = this.child(cur, seg);
+            if cur == XML_NONE {
+                return XML_NONE;
+            }
+        }
+        return cur;
+    }
+
+    /// Finds an element starting from the root (accepts `"root/child/leaf"`).
+    pub fn find(str path) => int {
+        if this.rootId == XML_NONE || path.len == 0 {
+            return XML_NONE;
+        }
+        int i = 0;
+        while i < path.len && path[i] == 47 { i += 1; }
+        int segStart = i;
+        while i < path.len && path[i] != 47 { i += 1; }
+        if i <= segStart { return XML_NONE; }
+        str first = str_from_parts(&path.ptr[segStart], i - segStart);
+        if this.tag(this.rootId) != first {
+            return XML_NONE;
+        }
+        if i >= path.len {
+            return this.rootId;
+        }
+        return this.findFrom(this.rootId, str_from_parts(&path.ptr[i + 1], path.len - i - 1));
+    }
+
+    /// Returns direct text/CDATA slice if the element has a single text/CDATA child, else `""`.
+    pub fn text(int id) => str {
+        if id < 0 || id >= this.nodeCountVal { return ""; }
+        int k = this.nodes[id].kind;
+        if k == XML_NODE_TEXT || k == XML_NODE_CDATA {
+            return this.value(id);
+        }
+        int c = this.nodes[id].firstChild;
+        while c != XML_NONE {
+            int ck = this.nodes[c].kind;
+            if ck == XML_NODE_TEXT || ck == XML_NODE_CDATA {
+                return this.value(c);
+            }
+            c = this.nodes[c].nextSibling;
+        }
+        return "";
+    }
+
+    /// Appends all direct text and CDATA child content of `id` into `out`.
+    pub fn textInto(int id, *ByteBuf out) => Result<int, XmlError> {
+        if id < 0 || id >= this.nodeCountVal || out == null {
+            return Result::Err(XmlError::InvalidInput);
+        }
+        int k = this.nodes[id].kind;
+        if k == XML_NODE_TEXT || k == XML_NODE_CDATA {
+            str v = this.value(id);
+            return match out.pushStr(v) {
+                Ok(n) => Result::Ok(n),
+                Err(_) => Result::Err(XmlError::OutOfMemory),
+            };
+        }
+        int c = this.nodes[id].firstChild;
+        while c != XML_NONE {
+            int ck = this.nodes[c].kind;
+            if ck == XML_NODE_TEXT || ck == XML_NODE_CDATA {
+                match out.pushStr(this.value(c)) {
+                    Ok(_) => {},
+                    Err(_) => { return Result::Err(XmlError::OutOfMemory); },
+                }
+            }
+            c = this.nodes[c].nextSibling;
+        }
+        return Result::Ok(out.len);
+    }
+
+    /// Returns the text of the element located at `path` (e.g. `"cfg/host"`), or `""`.
+    pub fn textOf(str path) => str {
+        int id = this.find(path);
+        if id == XML_NONE { return ""; }
+        return this.text(id);
+    }
+
+    /// Parses the text of the element at `path` as an integer, returning `fallback` on miss/error.
+    pub fn intOf(str path, int fallback) => int {
+        int id = this.find(path);
+        if id == XML_NONE { return fallback; }
+        return xmlParseIntSimple(this.text(id), fallback);
+    }
+
+    /// Parses the text of the element at `path` as a boolean, returning `fallback` on miss/error.
+    pub fn boolOf(str path, bool fallback) => bool {
+        int id = this.find(path);
+        if id == XML_NONE { return fallback; }
+        return xmlParseBoolSimple(this.text(id), fallback);
+    }
+
+    /// Resolves an XML namespace URI bound to `prefix` (empty `""` for default `xmlns`) by walking ancestors.
+    pub fn resolveNs(int id, str prefix) => str {
+        int cur = id;
+        while cur != XML_NONE {
+            int a = this.firstAttr(cur);
+            while a != XML_NONE {
+                str an = this.attrNameById(a);
+                if prefix.len == 0 {
+                    if an == "xmlns" { return this.attrValueById(a); }
+                } else {
+                    if an.len == 6 + prefix.len && an[0] == 120 && an[1] == 109 && an[2] == 108 && an[3] == 110 && an[4] == 115 && an[5] == 58 {
+                        if str_from_parts(&an.ptr[6], prefix.len) == prefix {
+                            return this.attrValueById(a);
+                        }
+                    }
+                }
+                a = this.nextAttr(a);
+            }
+            cur = this.parent(cur);
+        }
+        return "";
+    }
+}
+
+fn xmlParseIntSimple(str s, int fallback) => int {
+    int lo = 0;
+    int hi = s.len;
+    while lo < hi && zx_core::asciiIsSpace(s[lo]) { lo += 1; }
+    while hi > lo && zx_core::asciiIsSpace(s[hi - 1]) { hi -= 1; }
+    if lo >= hi { return fallback; }
+    bool neg = false;
+    if s[lo] == 45 { neg = true; lo += 1; }
+    else if s[lo] == 43 { lo += 1; }
+    if lo >= hi { return fallback; }
+    int acc = 0;
+    while lo < hi {
+        u8 ch = s[lo];
+        if !zx_core::asciiIsDigit(ch) { return fallback; }
+        int d = (ch - 48) as int;
+        if neg {
+            if acc < (zx_core::MIN_I64 + d) / 10 { return fallback; }
+            acc = acc * 10 - d;
+        } else {
+            if acc > (zx_core::MAX_I64 - d) / 10 { return fallback; }
+            acc = acc * 10 + d;
+        }
+        lo += 1;
+    }
+    return acc;
+}
+
+fn xmlParseBoolSimple(str s, bool fallback) => bool {
+    int lo = 0;
+    int hi = s.len;
+    while lo < hi && zx_core::asciiIsSpace(s[lo]) { lo += 1; }
+    while hi > lo && zx_core::asciiIsSpace(s[hi - 1]) { hi -= 1; }
+    if lo >= hi { return fallback; }
+    str t = str_from_parts(&s.ptr[lo], hi - lo);
+    if zx_core::asciiEqIgnoreCase(t, "true") || t == "1" || zx_core::asciiEqIgnoreCase(t, "yes") { return true; }
+    if zx_core::asciiEqIgnoreCase(t, "false") || t == "0" || zx_core::asciiEqIgnoreCase(t, "no") { return false; }
+    return fallback;
+}

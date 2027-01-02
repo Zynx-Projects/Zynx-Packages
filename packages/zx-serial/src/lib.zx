@@ -1,0 +1,328 @@
+//! Official Zynx Cross-Platform Serial Port Library (`zx-serial` 0.1.0).
+//!
+//! Pure-Zynx OS backends (zero C dependencies):
+//! - Windows x64: `kernel32.dll` (`COM` ports, auto `\\.\COMn`, `DCB`, `COMMTIMEOUTS`) + registry enumeration;
+//! - Linux x64 / ARM64: `linux_syscall6` (`termios2` `BOTHER`, `poll`/`ppoll`, `/dev/tty*` enumeration);
+//! - macOS ARM64: `libSystem.B.dylib` (Darwin `termios` + `IOSSIOSPEED`, `/dev/cu.*` enumeration).
+//!
+//! Quickstart:
+//! ```zynx
+//! import "zx-core" as zx_core;
+//! import "zx-serial" as zx_serial;
+//!
+//! SerialPort sp = SerialPort();
+//! sp.open("COM3", 115200);
+//! sp.writeStr("AT\r\n");
+//! ByteBuf line = ByteBuf();
+//! sp.readLine(&line, 1000);
+//! ```
+
+import "std/mem";
+import "std/os";
+import "std/result";
+import "std/time";
+import "zx-core" as zx_core;
+import "./types";
+import "./backend_win32";
+import "./backend_linux";
+import "./backend_macos";
+
+/// Lists available serial ports on the host OS (newline-delimited into `outLines`).
+/// Returns the number of discovered ports.
+pub fn listPorts(*ByteBuf outLines) => Result<int, SerialError> {
+    int os = os_id();
+    if os == OS_WINDOWS { return win32SerialListPorts(outLines); }
+    if os == OS_LINUX { return linuxSerialListPorts(outLines); }
+    if os == OS_MACOS { return macosSerialListPorts(outLines); }
+    return Result::Err(SerialError::Unsupported);
+}
+
+/// Cross-platform RAII serial port handle.
+pub class SerialPort {
+    private int handle;
+    private bool isOpenFlag;
+    private int defaultTimeoutMs;
+    private ByteBuf rxBuf;
+    private int rxPos;
+
+    pub SerialPort() {
+        this.handle = -1;
+        this.isOpenFlag = false;
+        this.defaultTimeoutMs = 1000;
+        this.rxBuf = ByteBuf();
+        this.rxPos = 0;
+    }
+
+    ~SerialPort() {
+        this.close();
+    }
+
+    /// Returns `true` if the port is currently open.
+    pub fn isOpen() => bool => this.isOpenFlag;
+
+    /// Opens a serial port using standard `8N1` framing at `baudRate` (1000 ms default timeout).
+    pub fn open(str portName, int baudRate) => Result<int, SerialError> {
+        return this.openWithConfig(portName, serialConfig(baudRate));
+    }
+
+    /// Opens a serial port with an explicit `SerialConfig`.
+    pub fn openWithConfig(str portName, SerialConfig cfg) => Result<int, SerialError> {
+        if portName.len == 0 {
+            return Result::Err(SerialError::InvalidPortName);
+        }
+        match serialValidateConfig(cfg) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        this.close();
+        int os = os_id();
+        Result<int, SerialError> res = if os == OS_WINDOWS {
+            win32SerialOpen(portName, cfg)
+        } else if os == OS_LINUX {
+            linuxSerialOpen(portName, cfg)
+        } else if os == OS_MACOS {
+            macosSerialOpen(portName, cfg)
+        } else {
+            Result::Err(SerialError::Unsupported)
+        };
+        return match res {
+            Ok(h) => {
+                this.handle = h;
+                this.isOpenFlag = true;
+                this.defaultTimeoutMs = cfg.timeoutMs;
+                Result::Ok(h)
+            },
+            Err(e) => Result::Err(e),
+        };
+    }
+
+    /// Closes the serial port (idempotent).
+    pub fn close() => void {
+        if !this.isOpenFlag { return; }
+        int os = os_id();
+        if os == OS_WINDOWS { win32SerialClose(this.handle); }
+        else if os == OS_LINUX { linuxSerialClose(this.handle); }
+        else if os == OS_MACOS { macosSerialClose(this.handle); }
+        this.handle = -1;
+        this.isOpenFlag = false;
+        this.rxBuf.clear();
+        this.rxPos = 0;
+    }
+
+    /// Writes all `len` bytes from `data`.
+    pub fn writeAll(*u8 data, int len) => Result<int, SerialError> {
+        if !this.isOpenFlag { return Result::Err(SerialError::Closed); }
+        if len < 0 || (len > 0 && data == null) { return Result::Err(SerialError::InvalidConfig("invalid buffer")); }
+        int os = os_id();
+        int sent = 0;
+        while sent < len {
+            Result<int, SerialError> r = if os == OS_WINDOWS {
+                win32SerialWrite(this.handle, &data[sent], len - sent)
+            } else if os == OS_LINUX {
+                linuxSerialWrite(this.handle, &data[sent], len - sent, this.defaultTimeoutMs)
+            } else if os == OS_MACOS {
+                macosSerialWrite(this.handle, &data[sent], len - sent, this.defaultTimeoutMs)
+            } else {
+                Result::Err(SerialError::Unsupported)
+            };
+            int n = match r {
+                Ok(v) => v,
+                Err(e) => { return Result::Err(e); },
+            };
+            if n == 0 {
+                return Result::Err(SerialError::Timeout);
+            }
+            sent += n;
+        }
+        return Result::Ok(sent);
+    }
+
+    /// Writes the entire string `s` to the serial port.
+    pub fn writeStr(str s) => Result<int, SerialError> {
+        if s.len == 0 { return Result::Ok(0); }
+        return this.writeAll(s.ptr, s.len);
+    }
+
+    /// Writes a single byte `b`.
+    pub fn writeByte(u8 b) => Result<int, SerialError> {
+        u8 tmp = b;
+        return this.writeAll(&tmp, 1);
+    }
+
+    /// Reads up to `maxLen` bytes into `buf` (drains internal line-buffer first).
+    pub fn readSome(*u8 buf, int maxLen, int timeoutMs) => Result<int, SerialError> {
+        if !this.isOpenFlag { return Result::Err(SerialError::Closed); }
+        if buf == null || maxLen <= 0 { return Result::Err(SerialError::InvalidConfig("invalid read buffer")); }
+        if this.rxPos < this.rxBuf.len {
+            int avail = this.rxBuf.len - this.rxPos;
+            int take = if avail < maxLen { avail } else { maxLen };
+            copy_bytes(buf, &this.rxBuf.data[this.rxPos], take);
+            this.rxPos += take;
+            if this.rxPos >= this.rxBuf.len {
+                this.rxBuf.clear();
+                this.rxPos = 0;
+            }
+            return Result::Ok(take);
+        }
+        int os = os_id();
+        if os == OS_WINDOWS { return win32SerialRead(this.handle, buf, maxLen); }
+        if os == OS_LINUX { return linuxSerialRead(this.handle, buf, maxLen, timeoutMs); }
+        if os == OS_MACOS { return macosSerialRead(this.handle, buf, maxLen, timeoutMs); }
+        return Result::Err(SerialError::Unsupported);
+    }
+
+    /// Reads exactly `need` bytes into `buf` before `timeoutMs` expires.
+    pub fn readExact(*u8 buf, int need, int timeoutMs) => Result<int, SerialError> {
+        if need == 0 { return Result::Ok(0); }
+        if buf == null || need < 0 { return Result::Err(SerialError::InvalidConfig("invalid buffer")); }
+        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
+        int got = 0;
+        while got < need {
+            int remMs = timeoutMs;
+            if deadlineNs > 0 {
+                remMs = (deadlineNs - monotonicNs()) / 1000000;
+                if remMs <= 0 { return Result::Err(SerialError::Timeout); }
+            }
+            int n = match this.readSome(&buf[got], need - got, remMs) {
+                Ok(v) => v,
+                Err(e) => { return Result::Err(e); },
+            };
+            if n == 0 && deadlineNs > 0 && monotonicNs() >= deadlineNs {
+                return Result::Err(SerialError::Timeout);
+            }
+            got += n;
+        }
+        return Result::Ok(got);
+    }
+
+    /// Reads bytes until `delim` is encountered (strips `delim`, and strips `\r` before `\n`).
+    pub fn readUntil(u8 delim, *ByteBuf out, int maxBytes, int timeoutMs) => Result<int, SerialError> {
+        if !this.isOpenFlag { return Result::Err(SerialError::Closed); }
+        if out == null || maxBytes <= 0 { return Result::Err(SerialError::InvalidConfig("invalid readUntil args")); }
+        out.clear();
+        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
+        *u8 tmp = alloc(256);
+        if tmp == null { return Result::Err(SerialError::OutOfMemory); }
+        loop {
+            while this.rxPos < this.rxBuf.len {
+                u8 ch = this.rxBuf.data[this.rxPos];
+                this.rxPos += 1;
+                if ch == delim {
+                    if this.rxPos >= this.rxBuf.len {
+                        this.rxBuf.clear();
+                        this.rxPos = 0;
+                    }
+                    if delim == 10 && out.len > 0 && out.data[out.len - 1] == 13 {
+                        out.len -= 1;
+                    }
+                    free(tmp);
+                    return Result::Ok(out.len);
+                }
+                if out.len >= maxBytes {
+                    free(tmp);
+                    return Result::Err(SerialError::IoFailed("serial: frame exceeds maxBytes"));
+                }
+                match out.pushByte(ch) {
+                    Ok(_) => {},
+                    Err(_) => { free(tmp); return Result::Err(SerialError::OutOfMemory); },
+                }
+            }
+            this.rxBuf.clear();
+            this.rxPos = 0;
+            int remMs = timeoutMs;
+            if deadlineNs > 0 {
+                remMs = (deadlineNs - monotonicNs()) / 1000000;
+                if remMs <= 0 { free(tmp); return Result::Err(SerialError::Timeout); }
+            }
+            int n = match this.readSome(tmp, 256, remMs) {
+                Ok(v) => v,
+                Err(e) => { free(tmp); return Result::Err(e); },
+            };
+            if n == 0 {
+                if deadlineNs > 0 && monotonicNs() >= deadlineNs {
+                    free(tmp);
+                    return Result::Err(SerialError::Timeout);
+                }
+                continue;
+            }
+            match this.rxBuf.pushBytes(tmp, n) {
+                Ok(_) => {},
+                Err(_) => { free(tmp); return Result::Err(SerialError::OutOfMemory); },
+            }
+        }
+    }
+
+    /// Reads one LF/CRLF-terminated line into `out` (up to 64 KiB).
+    pub fn readLine(*ByteBuf out, int timeoutMs) => Result<int, SerialError> {
+        return this.readUntil(10, out, 65536, timeoutMs);
+    }
+
+    /// Discards unread bytes in the OS receive buffer and internal pre-read buffer.
+    pub fn flushInput() => Result<int, SerialError> {
+        if !this.isOpenFlag { return Result::Err(SerialError::Closed); }
+        this.rxBuf.clear();
+        this.rxPos = 0;
+        int os = os_id();
+        if os == OS_WINDOWS { return win32SerialFlush(this.handle, true); }
+        if os == OS_LINUX { return linuxSerialFlush(this.handle, true); }
+        if os == OS_MACOS { return macosSerialFlush(this.handle, true); }
+        return Result::Err(SerialError::Unsupported);
+    }
+
+    /// Discards queued bytes in the OS transmit buffer.
+    pub fn flushOutput() => Result<int, SerialError> {
+        if !this.isOpenFlag { return Result::Err(SerialError::Closed); }
+        int os = os_id();
+        if os == OS_WINDOWS { return win32SerialFlush(this.handle, false); }
+        if os == OS_LINUX { return linuxSerialFlush(this.handle, false); }
+        if os == OS_MACOS { return macosSerialFlush(this.handle, false); }
+        return Result::Err(SerialError::Unsupported);
+    }
+
+    /// Returns the number of bytes ready to read (internal buffer + OS queue).
+    pub fn bytesAvailable() => Result<int, SerialError> {
+        if !this.isOpenFlag { return Result::Err(SerialError::Closed); }
+        int local = if this.rxPos < this.rxBuf.len { this.rxBuf.len - this.rxPos } else { 0 };
+        int os = os_id();
+        Result<int, SerialError> r = if os == OS_WINDOWS {
+            win32SerialBytesAvailable(this.handle)
+        } else if os == OS_LINUX {
+            linuxSerialBytesAvailable(this.handle)
+        } else if os == OS_MACOS {
+            macosSerialBytesAvailable(this.handle)
+        } else {
+            Result::Err(SerialError::Unsupported)
+        };
+        return match r {
+            Ok(n) => Result::Ok(local + n),
+            Err(e) => Result::Err(e),
+        };
+    }
+
+    pub fn setDtr(bool asserted) => Result<int, SerialError> {
+        if !this.isOpenFlag { return Result::Err(SerialError::Closed); }
+        int os = os_id();
+        if os == OS_WINDOWS { return win32SerialSetLine(this.handle, true, asserted); }
+        if os == OS_LINUX { return linuxSerialSetLine(this.handle, true, asserted); }
+        if os == OS_MACOS { return macosSerialSetLine(this.handle, true, asserted); }
+        return Result::Err(SerialError::Unsupported);
+    }
+
+    pub fn setRts(bool asserted) => Result<int, SerialError> {
+        if !this.isOpenFlag { return Result::Err(SerialError::Closed); }
+        int os = os_id();
+        if os == OS_WINDOWS { return win32SerialSetLine(this.handle, false, asserted); }
+        if os == OS_LINUX { return linuxSerialSetLine(this.handle, false, asserted); }
+        if os == OS_MACOS { return macosSerialSetLine(this.handle, false, asserted); }
+        return Result::Err(SerialError::Unsupported);
+    }
+
+    pub fn modemStatus() => Result<SerialModemStatus, SerialError> {
+        if !this.isOpenFlag { return Result::Err(SerialError::Closed); }
+        int os = os_id();
+        if os == OS_WINDOWS { return win32SerialModemStatus(this.handle); }
+        if os == OS_LINUX { return linuxSerialModemStatus(this.handle); }
+        if os == OS_MACOS { return macosSerialModemStatus(this.handle); }
+        return Result::Err(SerialError::Unsupported);
+    }
+}

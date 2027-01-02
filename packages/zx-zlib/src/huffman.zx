@@ -1,0 +1,327 @@
+//! Canonical Huffman coding helpers for RFC 1951 DEFLATE/INFLATE.
+
+import "std/mem";
+
+pub val int HUFF_MAX_BITS = 15;
+pub val int HUFF_LITLEN_SYMS = 288;
+pub val int HUFF_DIST_SYMS = 32;
+pub val int HUFF_CODELEN_SYMS = 19;
+
+/// Bit-reverse the low `nbits` bits of `code` (converts canonical MSB-first to DEFLATE LSB-first).
+pub fn huffReverseBits(int code, int nbits) => int {
+    int res = 0;
+    int v = code;
+    int i = 0;
+    while i < nbits {
+        res = (res << 1) | (v & 1);
+        v = v >> 1;
+        i += 1;
+    }
+    return res;
+}
+
+/// Canonical Huffman decoding table (compatible with RFC 1951 MSB-first code matching).
+pub class HuffDec {
+    pub *int counts;   // counts[1..15]
+    pub *int syms;     // sorted symbol list
+    pub int maxSyms;
+    pub int numUsed;
+    pub bool valid;
+
+    pub HuffDec(int maxSymbols) {
+        this.maxSyms = if maxSymbols > 0 { maxSymbols } else { 1 };
+        this.counts = allocZeroed<int>(HUFF_MAX_BITS + 1);
+        this.syms = allocZeroed<int>(this.maxSyms);
+        this.numUsed = 0;
+        this.valid = this.counts != null && this.syms != null;
+    }
+
+    ~HuffDec() {
+        if this.counts != null { free(this.counts as *u8); this.counts = null; }
+        if this.syms != null { free(this.syms as *u8); this.syms = null; }
+        this.valid = false;
+    }
+
+    /// Builds a canonical decoding table from `lengths[0..numSyms)`.
+    /// Returns `0` on success, `-1` if oversubscribed, `1` if incomplete (valid only for 0/1-code dist trees).
+    pub fn build(*int lengths, int numSyms) => int {
+        if !this.valid || lengths == null || numSyms < 0 || numSyms > this.maxSyms {
+            return -1;
+        }
+        int i = 0;
+        while i <= HUFF_MAX_BITS {
+            this.counts[i] = 0;
+            i += 1;
+        }
+        i = 0;
+        int totalUsed = 0;
+        while i < numSyms {
+            int ln = lengths[i];
+            if ln < 0 || ln > HUFF_MAX_BITS {
+                return -1;
+            }
+            this.counts[ln] += 1;
+            if ln > 0 {
+                totalUsed += 1;
+            }
+            i += 1;
+        }
+        this.numUsed = totalUsed;
+        if this.counts[0] == numSyms {
+            return 1; // empty tree (all zero lengths)
+        }
+
+        // Check Kraft inequality (oversubscribed vs incomplete).
+        int left = 1;
+        int len = 1;
+        while len <= HUFF_MAX_BITS {
+            left = left << 1;
+            left -= this.counts[len];
+            if left < 0 {
+                return -1; // over-subscribed
+            }
+            len += 1;
+        }
+
+        // Compute per-length start offsets and populate symbol array.
+        *int offsets = allocZeroed<int>(HUFF_MAX_BITS + 1);
+        if offsets == null {
+            return -1;
+        }
+        offsets[1] = 0;
+        len = 1;
+        while len < HUFF_MAX_BITS {
+            offsets[len + 1] = offsets[len] + this.counts[len];
+            len += 1;
+        }
+        i = 0;
+        while i < numSyms {
+            int ln = lengths[i];
+            if ln != 0 {
+                this.syms[offsets[ln]] = i;
+                offsets[ln] += 1;
+            }
+            i += 1;
+        }
+        free(offsets as *u8);
+        return if left == 0 { 0 } else { 1 };
+    }
+}
+
+/// Builds length-limited canonical Huffman bit lengths (`<= maxBits`) from symbol frequencies.
+/// Guarantees valid Kraft sum (complete tree when `>= 2` symbols have nonzero frequency).
+pub fn huffBuildLengths(*int freqs, int numSyms, int maxBits, *int outLengths) => bool {
+    if freqs == null || outLengths == null || numSyms <= 0 || maxBits <= 0 || maxBits > HUFF_MAX_BITS {
+        return false;
+    }
+    int i = 0;
+    while i < numSyms {
+        outLengths[i] = 0;
+        i += 1;
+    }
+
+    int active = 0;
+    int firstSym = -1;
+    i = 0;
+    while i < numSyms {
+        if freqs[i] > 0 {
+            if firstSym < 0 { firstSym = i; }
+            active += 1;
+        }
+        i += 1;
+    }
+    if active == 0 {
+        return true;
+    }
+    if active == 1 {
+        outLengths[firstSym] = 1;
+        return true;
+    }
+
+    // Build Huffman binary tree using simple O(n^2) minimum selection (numSyms <= 288).
+    int maxNodes = numSyms * 2;
+    *int nodeFreq = allocZeroed<int>(maxNodes);
+    *int nodeParent = allocZeroed<int>(maxNodes);
+    *u8 nodeUsed = allocZeroed<u8>(maxNodes);
+    if nodeFreq == null || nodeParent == null || nodeUsed == null {
+        if nodeFreq != null { free(nodeFreq as *u8); }
+        if nodeParent != null { free(nodeParent as *u8); }
+        if nodeUsed != null { free(nodeUsed as *u8); }
+        return false;
+    }
+
+    int nCount = numSyms;
+    i = 0;
+    while i < numSyms {
+        nodeFreq[i] = freqs[i];
+        nodeParent[i] = -1;
+        nodeUsed[i] = if freqs[i] > 0 { 0 } else { 1 };
+        i += 1;
+    }
+
+    int remaining = active;
+    while remaining > 1 {
+        int m1 = -1;
+        int m2 = -1;
+        int j = 0;
+        while j < nCount {
+            if nodeUsed[j] == 0 {
+                if m1 < 0 || nodeFreq[j] < nodeFreq[m1] {
+                    m2 = m1;
+                    m1 = j;
+                } else if m2 < 0 || nodeFreq[j] < nodeFreq[m2] {
+                    m2 = j;
+                }
+            }
+            j += 1;
+        }
+        if m1 < 0 || m2 < 0 { break; }
+        int parent = nCount;
+        nCount += 1;
+        nodeFreq[parent] = nodeFreq[m1] + nodeFreq[m2];
+        nodeParent[parent] = -1;
+        nodeUsed[parent] = 0;
+        nodeParent[m1] = parent;
+        nodeParent[m2] = parent;
+        nodeUsed[m1] = 1;
+        nodeUsed[m2] = 1;
+        remaining -= 1;
+    }
+
+    // Measure depths and count bit lengths (clamping depths > maxBits).
+    *int blCount = allocZeroed<int>(maxBits + 1);
+    if blCount == null {
+        free(nodeFreq as *u8);
+        free(nodeParent as *u8);
+        free(nodeUsed as *u8);
+        return false;
+    }
+    int overflow = 0;
+    i = 0;
+    while i < numSyms {
+        if freqs[i] > 0 {
+            int depth = 0;
+            int p = nodeParent[i];
+            while p >= 0 {
+                depth += 1;
+                p = nodeParent[p];
+            }
+            if depth > maxBits {
+                depth = maxBits;
+                overflow += 1;
+            }
+            outLengths[i] = depth;
+            blCount[depth] += 1;
+        }
+        i += 1;
+    }
+
+    free(nodeFreq as *u8);
+    free(nodeParent as *u8);
+    free(nodeUsed as *u8);
+
+    // Fix Kraft overflow by splitting shorter codes until sum(2^(maxBits - l)) == 2^maxBits.
+    if overflow > 0 {
+        int maxKraft = 1 << maxBits;
+        int kraft = 0;
+        int b = 1;
+        while b <= maxBits {
+            kraft += blCount[b] << (maxBits - b);
+            b += 1;
+        }
+        while kraft > maxKraft {
+            int splitLen = maxBits - 1;
+            while splitLen >= 1 && blCount[splitLen] == 0 {
+                splitLen -= 1;
+            }
+            if splitLen < 1 || blCount[maxBits] == 0 { break; }
+            blCount[splitLen] -= 1;
+            blCount[splitLen + 1] += 2;
+            blCount[maxBits] -= 1;
+            kraft -= 1;
+        }
+        // Assign adjusted lengths in increasing order of symbol frequency (shortest lengths to highest freq).
+        *int order = allocZeroed<int>(active);
+        if order == null {
+            free(blCount as *u8);
+            return false;
+        }
+        int oc = 0;
+        i = 0;
+        while i < numSyms {
+            if freqs[i] > 0 {
+                order[oc] = i;
+                oc += 1;
+            }
+            i += 1;
+        }
+        // Insertion sort descending by frequency.
+        i = 1;
+        while i < oc {
+            int key = order[i];
+            int kf = freqs[key];
+            int j = i - 1;
+            while j >= 0 && freqs[order[j]] < kf {
+                order[j + 1] = order[j];
+                j -= 1;
+            }
+            order[j + 1] = key;
+            i += 1;
+        }
+        int oi = 0;
+        b = 1;
+        while b <= maxBits {
+            int cnt = blCount[b];
+            int k = 0;
+            while k < cnt && oi < oc {
+                outLengths[order[oi]] = b;
+                oi += 1;
+                k += 1;
+            }
+            b += 1;
+        }
+        free(order as *u8);
+    }
+
+    free(blCount as *u8);
+    return true;
+}
+
+/// Computes LSB-first DEFLATE bit codes from canonical bit lengths `lengths[0..numSyms)`.
+pub fn huffBuildCodes(*int lengths, int numSyms, *int outCodes) => void {
+    *int blCount = allocZeroed<int>(HUFF_MAX_BITS + 1);
+    *int nextCode = allocZeroed<int>(HUFF_MAX_BITS + 1);
+    if blCount == null || nextCode == null {
+        if blCount != null { free(blCount as *u8); }
+        if nextCode != null { free(nextCode as *u8); }
+        return;
+    }
+    int i = 0;
+    while i < numSyms {
+        int ln = lengths[i];
+        if ln > 0 && ln <= HUFF_MAX_BITS {
+            blCount[ln] += 1;
+        }
+        i += 1;
+    }
+    int code = 0;
+    int bits = 1;
+    while bits <= HUFF_MAX_BITS {
+        code = (code + blCount[bits - 1]) << 1;
+        nextCode[bits] = code;
+        bits += 1;
+    }
+    i = 0;
+    while i < numSyms {
+        int ln = lengths[i];
+        if ln > 0 && ln <= HUFF_MAX_BITS {
+            outCodes[i] = huffReverseBits(nextCode[ln], ln);
+            nextCode[ln] += 1;
+        } else {
+            outCodes[i] = 0;
+        }
+        i += 1;
+    }
+    free(blCount as *u8);
+    free(nextCode as *u8);
+}

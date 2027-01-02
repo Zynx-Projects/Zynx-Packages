@@ -1,0 +1,240 @@
+//! macOS ARM64 serial backend (`libSystem.B.dylib`, non-variadic `__ioctl`, `IOSSIOSPEED`).
+
+import "std/ffi";
+import "std/mem";
+import "std/os";
+import "std/result";
+import "zx-core" as zx_core;
+import "./types";
+
+val int MAC_O_RDWR = 2;
+val int MAC_O_NOCTTY = 0x20000;
+val int MAC_O_NONBLOCK = 0x0004;
+val int MAC_TIOCSETA = 0x80487414;
+val int MAC_IOSSIOSPEED = 0x80085402;
+val int MAC_TIOCEXCL = 0x2000740D;
+val int MAC_TIOCFLUSH = 0x80047410;
+val int MAC_FREAD = 1;
+val int MAC_FWRITE = 2;
+val int MAC_FIONREAD = 0x4004667F;
+val int MAC_TIOCMGET = 0x4004746A;
+val int MAC_TIOCMSET = 0x8004746D;
+val int MAC_TIOCM_DTR = 0x002;
+val int MAC_TIOCM_RTS = 0x004;
+val int MAC_TIOCM_CTS = 0x020;
+val int MAC_TIOCM_CAR = 0x040;
+val int MAC_TIOCM_RNG = 0x080;
+val int MAC_TIOCM_DSR = 0x100;
+val int MAC_POLLIN = 1;
+val int MAC_POLLOUT = 4;
+
+struct MacSerialApi {
+    bool ready;
+    *u8 lib;
+    *u8 fnOpen;
+    *u8 fnRead;
+    *u8 fnWrite;
+    *u8 fnClose;
+    *u8 fnIoctl;
+    *u8 fnPoll;
+    *u8 fnOpendir;
+    *u8 fnReaddir;
+    *u8 fnClosedir;
+}
+
+MacSerialApi gMacSer = MacSerialApi {
+    ready: false,
+    lib: null, fnOpen: null, fnRead: null, fnWrite: null, fnClose: null,
+    fnIoctl: null, fnPoll: null, fnOpendir: null, fnReaddir: null, fnClosedir: null,
+};
+
+fn macSerInit() => bool {
+    if os_id() != OS_MACOS { return false; }
+    if gMacSer.ready { return true; }
+    *u8 lib = dl_open("/usr/lib/libSystem.B.dylib");
+    if lib == null { return false; }
+    gMacSer.lib = lib;
+    gMacSer.fnOpen = dl_sym(lib, "open");
+    gMacSer.fnRead = dl_sym(lib, "read");
+    gMacSer.fnWrite = dl_sym(lib, "write");
+    gMacSer.fnClose = dl_sym(lib, "close");
+    gMacSer.fnIoctl = dl_sym(lib, "__ioctl");
+    gMacSer.fnPoll = dl_sym(lib, "poll");
+    gMacSer.fnOpendir = dl_sym(lib, "opendir");
+    gMacSer.fnReaddir = dl_sym(lib, "readdir");
+    gMacSer.fnClosedir = dl_sym(lib, "closedir");
+    gMacSer.ready = gMacSer.fnOpen != null && gMacSer.fnRead != null
+        && gMacSer.fnWrite != null && gMacSer.fnClose != null
+        && gMacSer.fnIoctl != null && gMacSer.fnPoll != null;
+    return gMacSer.ready;
+}
+
+fn macSerCstr(str s) => *u8 {
+    *u8 p = alloc(s.len + 1);
+    if p == null { return null; }
+    if s.len > 0 { copy_bytes(p, s.ptr, s.len); }
+    p[s.len] = 0;
+    return p;
+}
+
+fn macSerWait(int fd, int events, int timeoutMs) => int {
+    *u8 pfd = allocZeroed<u8>(8);
+    if pfd == null { return -1; }
+    zx_core::writeU32Le(&pfd[0], fd);
+    zx_core::writeU16Le(&pfd[4], events);
+    int rc = ffiCall3(gMacSer.fnPoll, pfd as int, 1, timeoutMs);
+    free(pfd);
+    return rc;
+}
+
+pub fn macosSerialOpen(str path, SerialConfig cfg) => Result<int, SerialError> {
+    if !macSerInit() { return Result::Err(SerialError::Unsupported); }
+    *u8 p = macSerCstr(path);
+    if p == null { return Result::Err(SerialError::OutOfMemory); }
+    int fd = ffiCall3(gMacSer.fnOpen, p as int, MAC_O_RDWR | MAC_O_NOCTTY | MAC_O_NONBLOCK, 0);
+    free(p);
+    if fd < 0 { return Result::Err(SerialError::IoFailed("serial: open failed on macOS")); }
+    ffiCall3(gMacSer.fnIoctl, fd, MAC_TIOCEXCL, 0);
+    *u8 tio = allocZeroed<u8>(72);
+    *u8 spd = allocZeroed<u8>(8);
+    if tio == null || spd == null {
+        if tio != null { free(tio); }
+        if spd != null { free(spd); }
+        ffiCall1(gMacSer.fnClose, fd);
+        return Result::Err(SerialError::OutOfMemory);
+    }
+    encodeMacosTermios(tio, cfg);
+    if ffiCall3(gMacSer.fnIoctl, fd, MAC_TIOCSETA, tio as int) < 0 {
+        free(tio); free(spd);
+        ffiCall1(gMacSer.fnClose, fd);
+        return Result::Err(SerialError::IoFailed("serial: TIOCSETA failed"));
+    }
+    free(tio);
+    zx_core::writeU64Le(spd, cfg.baudRate);
+    int spRc = ffiCall3(gMacSer.fnIoctl, fd, MAC_IOSSIOSPEED, spd as int);
+    free(spd);
+    if spRc < 0 {
+        ffiCall1(gMacSer.fnClose, fd);
+        return Result::Err(SerialError::IoFailed("serial: IOSSIOSPEED failed"));
+    }
+    macosSerialSetLine(fd, true, cfg.dtrOnOpen);
+    macosSerialSetLine(fd, false, cfg.rtsOnOpen);
+    return Result::Ok(fd);
+}
+
+pub fn macosSerialClose(int fd) => void {
+    if os_id() == OS_MACOS && fd >= 0 && gMacSer.fnClose != null {
+        ffiCall1(gMacSer.fnClose, fd);
+    }
+}
+
+pub fn macosSerialWrite(int fd, *u8 data, int len, int timeoutMs) => Result<int, SerialError> {
+    if !macSerInit() { return Result::Err(SerialError::Unsupported); }
+    if timeoutMs > 0 {
+        int pr = macSerWait(fd, MAC_POLLOUT, timeoutMs);
+        if pr == 0 { return Result::Err(SerialError::Timeout); }
+        if pr < 0 { return Result::Err(SerialError::IoFailed("serial: poll failed on write")); }
+    }
+    int n = ffiCall3(gMacSer.fnWrite, fd, data as int, len);
+    if n < 0 { return Result::Err(SerialError::IoFailed("serial: write failed")); }
+    return Result::Ok(n);
+}
+
+pub fn macosSerialRead(int fd, *u8 buf, int maxLen, int timeoutMs) => Result<int, SerialError> {
+    if !macSerInit() { return Result::Err(SerialError::Unsupported); }
+    if timeoutMs > 0 {
+        int pr = macSerWait(fd, MAC_POLLIN, timeoutMs);
+        if pr == 0 { return Result::Err(SerialError::Timeout); }
+        if pr < 0 { return Result::Err(SerialError::IoFailed("serial: poll failed on read")); }
+    }
+    int n = ffiCall3(gMacSer.fnRead, fd, buf as int, maxLen);
+    if n < 0 { return Result::Err(SerialError::IoFailed("serial: read failed")); }
+    return Result::Ok(n);
+}
+
+pub fn macosSerialFlush(int fd, bool isInput) => Result<int, SerialError> {
+    if !macSerInit() { return Result::Err(SerialError::Unsupported); }
+    *u8 buf = allocZeroed<u8>(4);
+    if buf == null { return Result::Err(SerialError::OutOfMemory); }
+    zx_core::writeU32Le(buf, if isInput { MAC_FREAD } else { MAC_FWRITE });
+    int rc = ffiCall3(gMacSer.fnIoctl, fd, MAC_TIOCFLUSH, buf as int);
+    free(buf);
+    if rc < 0 { return Result::Err(SerialError::IoFailed("serial: TIOCFLUSH failed")); }
+    return Result::Ok(0);
+}
+
+pub fn macosSerialBytesAvailable(int fd) => Result<int, SerialError> {
+    if !macSerInit() { return Result::Err(SerialError::Unsupported); }
+    *u8 buf = allocZeroed<u8>(4);
+    if buf == null { return Result::Err(SerialError::OutOfMemory); }
+    int rc = ffiCall3(gMacSer.fnIoctl, fd, MAC_FIONREAD, buf as int);
+    int v = zx_core::readU32Le(buf);
+    free(buf);
+    if rc < 0 { return Result::Err(SerialError::IoFailed("serial: FIONREAD failed")); }
+    return Result::Ok(v);
+}
+
+pub fn macosSerialSetLine(int fd, bool isDtr, bool level) => Result<int, SerialError> {
+    if !macSerInit() { return Result::Err(SerialError::Unsupported); }
+    *u8 buf = allocZeroed<u8>(4);
+    if buf == null { return Result::Err(SerialError::OutOfMemory); }
+    if ffiCall3(gMacSer.fnIoctl, fd, MAC_TIOCMGET, buf as int) < 0 {
+        free(buf);
+        return Result::Err(SerialError::IoFailed("serial: TIOCMGET failed"));
+    }
+    int bits = zx_core::readU32Le(buf);
+    int mask = if isDtr { MAC_TIOCM_DTR } else { MAC_TIOCM_RTS };
+    if level { bits = bits | mask; } else { bits = bits & (~mask); }
+    zx_core::writeU32Le(buf, bits);
+    int rc = ffiCall3(gMacSer.fnIoctl, fd, MAC_TIOCMSET, buf as int);
+    free(buf);
+    if rc < 0 { return Result::Err(SerialError::IoFailed("serial: TIOCMSET failed")); }
+    return Result::Ok(0);
+}
+
+pub fn macosSerialModemStatus(int fd) => Result<SerialModemStatus, SerialError> {
+    if !macSerInit() { return Result::Err(SerialError::Unsupported); }
+    *u8 buf = allocZeroed<u8>(4);
+    if buf == null { return Result::Err(SerialError::OutOfMemory); }
+    int rc = ffiCall3(gMacSer.fnIoctl, fd, MAC_TIOCMGET, buf as int);
+    int bits = zx_core::readU32Le(buf);
+    free(buf);
+    if rc < 0 { return Result::Err(SerialError::IoFailed("serial: TIOCMGET failed")); }
+    return Result::Ok(SerialModemStatus {
+        cts: (bits & MAC_TIOCM_CTS) != 0,
+        dsr: (bits & MAC_TIOCM_DSR) != 0,
+        dcd: (bits & MAC_TIOCM_CAR) != 0,
+        ri: (bits & MAC_TIOCM_RNG) != 0,
+    });
+}
+
+pub fn macosSerialListPorts(*ByteBuf outLines) => Result<int, SerialError> {
+    if outLines == null { return Result::Err(SerialError::InvalidConfig("null buffer")); }
+    outLines.clear();
+    if !macSerInit() || gMacSer.fnOpendir == null || gMacSer.fnReaddir == null || gMacSer.fnClosedir == null {
+        return Result::Ok(0);
+    }
+    *u8 devPath = macSerCstr("/dev");
+    if devPath == null { return Result::Err(SerialError::OutOfMemory); }
+    *u8 dirp = ffiCall1(gMacSer.fnOpendir, devPath as int) as *u8;
+    free(devPath);
+    if dirp == null { return Result::Ok(0); }
+    int count = 0;
+    loop {
+        *u8 ent = ffiCall1(gMacSer.fnReaddir, dirp as int) as *u8;
+        if ent == null { break; }
+        // Darwin ARM64 struct dirent: d_namlen (u16) at offset 18, d_name at offset 21.
+        int nlen = zx_core::readU16Le(&ent[18]);
+        if nlen >= 4 && nlen < 256 {
+            str name = str_from_parts(&ent[21], nlen);
+            if name[0] == 99 && name[1] == 117 && name[2] == 46 { // "cu."
+                if count > 0 { outLines.pushByte(10); }
+                outLines.pushStr("/dev/");
+                outLines.pushStr(name);
+                count += 1;
+            }
+        }
+    }
+    ffiCall1(gMacSer.fnClosedir, dirp as int);
+    return Result::Ok(count);
+}

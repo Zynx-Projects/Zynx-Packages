@@ -1,0 +1,303 @@
+//! Ergonomic RAII dual-stack TCP stream (`NetStream`).
+
+import "std/mem";
+import "std/net";
+import "std/result";
+import "std/time";
+import "zx-core" as zx_core;
+import "./addr";
+import "./socket_os";
+import "./transport";
+
+fn netStreamTrRead(*u8 raw, *u8 buf, int maxLen, int timeoutMs) => int {
+    if raw == null { return -1; }
+    *NetStream s = raw as *NetStream;
+    return match s.recvSomeRaw(buf, maxLen, timeoutMs) {
+        Ok(n) => n,
+        Err(e) => match e {
+            Timeout => -2,
+            _ => -1,
+        },
+    };
+}
+
+fn netStreamTrWrite(*u8 raw, *u8 data, int len, int timeoutMs) => int {
+    if raw == null { return -1; }
+    *NetStream s = raw as *NetStream;
+    return match s.sendAllRaw(data, len, timeoutMs) {
+        Ok(n) => n,
+        Err(e) => match e {
+            Timeout => -2,
+            _ => -1,
+        },
+    };
+}
+
+fn netStreamTrClose(*u8 raw) => void {
+    if raw == null { return; }
+    *NetStream s = raw as *NetStream;
+    s.close();
+}
+
+/// High-level RAII TCP stream supporting hostname/IPv4/IPv6 connect, deadlines,
+/// `sendAll`, `recvExact`, `readLine`, `readUntil`, `readAll`, and `ByteTransport`.
+pub class NetStream {
+    private int fd;
+    private ByteBuf rxBuf;
+    private int rxPos;
+
+    pub NetStream() {
+        this.fd = -1;
+        this.rxBuf = ByteBuf();
+        this.rxPos = 0;
+    }
+
+    ~NetStream() {
+        this.close();
+    }
+
+    /// Takes ownership of an already-connected socket descriptor.
+    pub fn adoptFd(int handle) => void {
+        this.close();
+        this.fd = handle;
+    }
+
+    pub fn rawFd() => int => this.fd;
+    pub fn isOpen() => bool => this.fd >= 0;
+
+    /// Connects to `"example.com:80"`, `"127.0.0.1:8080"`, or `"[::1]:8080"`.
+    pub fn connect(str endpoint, int timeoutMs) => Result<int, NetError> {
+        Endpoint ep = Endpoint();
+        match parseEndpoint(endpoint, &ep) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
+        SocketAddr sa = match resolveEndpoint(&ep, timeoutMs) {
+            Ok(v) => v,
+            Err(e) => { return Result::Err(e); },
+        };
+        int remMs = timeoutMs;
+        if deadlineNs > 0 {
+            remMs = (deadlineNs - monotonicNs()) / 1000000;
+            if remMs <= 0 { return Result::Err(NetError::Timeout); }
+        }
+        int sock = match znetConnectSocketAddr(sa, remMs) {
+            Ok(h) => h,
+            Err(e) => { return Result::Err(e); },
+        };
+        this.adoptFd(sock);
+        if timeoutMs > 0 {
+            int ioRem = (deadlineNs - monotonicNs()) / 1000000;
+            if ioRem > 0 { this.setTimeout(ioRem); }
+        }
+        return Result::Ok(sock);
+    }
+
+    /// Connects to `host:port` (resolving hostnames via `zx-dns`).
+    pub fn connectHost(str host, int port, int timeoutMs) => Result<int, NetError> {
+        ByteBuf ep = ByteBuf();
+        bool isV6 = match parseIpv6(host) { Ok(_) => true, Err(_) => false };
+        if isV6 { ep.pushByte(91); }
+        ep.pushStr(host);
+        if isV6 { ep.pushByte(93); }
+        ep.pushByte(58);
+        ep.pushInt(port);
+        return this.connect(str_from_parts(ep.data, ep.len), timeoutMs);
+    }
+
+    pub fn close() => void {
+        if this.fd >= 0 {
+            znetClose(this.fd);
+            this.fd = -1;
+        }
+        this.rxBuf.clear();
+        this.rxPos = 0;
+    }
+
+    pub fn setTimeout(int timeoutMs) => void {
+        if this.fd < 0 { return; }
+        setSocketRecvTimeout(this.fd, timeoutMs);
+        setSocketSendTimeout(this.fd, timeoutMs);
+    }
+
+    pub fn setNoDelay(bool enabled) => bool => znetSetNoDelay(this.fd, enabled);
+    pub fn setKeepAlive(bool enabled) => bool => znetSetKeepAlive(this.fd, enabled);
+    pub fn shutdownWrite() => Result<int, NetError> => znetShutdown(this.fd, ZNET_SHUT_WR);
+    pub fn localAddr() => Result<SocketAddr, NetError> => znetQueryAddr(this.fd, false);
+    pub fn peerAddr() => Result<SocketAddr, NetError> => znetQueryAddr(this.fd, true);
+
+    pub fn localPort() => int {
+        return match this.localAddr() { Ok(sa) => sa.port, Err(_) => -1 };
+    }
+
+    /// Sends all `len` bytes, handling partial writes and optional `timeoutMs`.
+    pub fn sendAllRaw(*u8 ptr, int len, int timeoutMs) => Result<int, NetError> {
+        if this.fd < 0 { return Result::Err(NetError::Closed); }
+        if len < 0 || (len > 0 && ptr == null) { return Result::Err(NetError::IoFailed("net: invalid send buffer")); }
+        if len == 0 { return Result::Ok(0); }
+        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
+        int sent = 0;
+        while sent < len {
+            if deadlineNs > 0 {
+                int remMs = (deadlineNs - monotonicNs()) / 1000000;
+                if remMs <= 0 { return Result::Err(NetError::Timeout); }
+                int rev = pollOne(this.fd, POLL_OUT, remMs);
+                if rev == 0 { return Result::Err(NetError::Timeout); }
+                if rev < 0 { return Result::Err(NetError::IoFailed("net: poll failed on send")); }
+            }
+            int n = znetSend(this.fd, &ptr[sent], len - sent);
+            if n <= 0 { return Result::Err(NetError::IoFailed("net: send() failed")); }
+            sent += n;
+        }
+        return Result::Ok(sent);
+    }
+
+    pub fn sendAll(str s, int timeoutMs) => Result<int, NetError> {
+        return this.sendAllRaw(s.ptr, s.len, timeoutMs);
+    }
+
+    /// Receives up to `maxLen` bytes into `buf` (`0` = clean EOF). Drains internal line buffer first.
+    pub fn recvSomeRaw(*u8 buf, int maxLen, int timeoutMs) => Result<int, NetError> {
+        if this.fd < 0 { return Result::Err(NetError::Closed); }
+        if buf == null || maxLen <= 0 { return Result::Err(NetError::IoFailed("net: invalid recv buffer")); }
+        if this.rxPos < this.rxBuf.len {
+            int avail = this.rxBuf.len - this.rxPos;
+            int take = if avail < maxLen { avail } else { maxLen };
+            copy_bytes(buf, &this.rxBuf.data[this.rxPos], take);
+            this.rxPos += take;
+            if this.rxPos >= this.rxBuf.len {
+                this.rxBuf.clear();
+                this.rxPos = 0;
+            }
+            return Result::Ok(take);
+        }
+        if timeoutMs > 0 {
+            int rev = pollOne(this.fd, POLL_IN, timeoutMs);
+            if rev == 0 { return Result::Err(NetError::Timeout); }
+            if rev < 0 { return Result::Err(NetError::IoFailed("net: poll failed on recv")); }
+        }
+        int n = znetRecv(this.fd, buf, maxLen);
+        if n < 0 { return Result::Err(NetError::IoFailed("net: recv() failed")); }
+        return Result::Ok(n);
+    }
+
+    /// Reads exactly `need` bytes into `buf`.
+    pub fn recvExact(*u8 buf, int need, int timeoutMs) => Result<int, NetError> {
+        if need == 0 { return Result::Ok(0); }
+        if buf == null || need < 0 { return Result::Err(NetError::IoFailed("net: invalid recvExact buffer")); }
+        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
+        int got = 0;
+        while got < need {
+            int remMs = timeoutMs;
+            if deadlineNs > 0 {
+                remMs = (deadlineNs - monotonicNs()) / 1000000;
+                if remMs <= 0 { return Result::Err(NetError::Timeout); }
+            }
+            int n = match this.recvSomeRaw(&buf[got], need - got, remMs) {
+                Ok(v) => v,
+                Err(e) => { return Result::Err(e); },
+            };
+            if n == 0 { return Result::Err(NetError::UnexpectedEof); }
+            got += n;
+        }
+        return Result::Ok(got);
+    }
+
+    /// Reads one LF/CRLF line into `out` (strips ending). Returns `Ok(true)` if a line was read, `Ok(false)` on EOF.
+    pub fn readLine(*ByteBuf out, int maxBytes, int timeoutMs) => Result<bool, NetError> {
+        if this.fd < 0 { return Result::Err(NetError::Closed); }
+        if out == null || maxBytes <= 0 { return Result::Err(NetError::IoFailed("net: invalid readLine args")); }
+        out.clear();
+        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
+        *u8 tmp = alloc(4096);
+        if tmp == null { return Result::Err(NetError::OutOfMemory); }
+        bool sawAny = false;
+        loop {
+            while this.rxPos < this.rxBuf.len {
+                u8 ch = this.rxBuf.data[this.rxPos];
+                this.rxPos += 1;
+                sawAny = true;
+                if ch == 10 {
+                    if this.rxPos >= this.rxBuf.len {
+                        this.rxBuf.clear();
+                        this.rxPos = 0;
+                    }
+                    if out.len > 0 && out.data[out.len - 1] == 13 {
+                        out.len -= 1;
+                    }
+                    free(tmp);
+                    return Result::Ok(true);
+                }
+                if out.len >= maxBytes {
+                    free(tmp);
+                    return Result::Err(NetError::TooLarge);
+                }
+                match out.pushByte(ch) {
+                    Ok(_) => {},
+                    Err(_) => { free(tmp); return Result::Err(NetError::OutOfMemory); },
+                }
+            }
+            this.rxBuf.clear();
+            this.rxPos = 0;
+            int remMs = timeoutMs;
+            if deadlineNs > 0 {
+                remMs = (deadlineNs - monotonicNs()) / 1000000;
+                if remMs <= 0 { free(tmp); return Result::Err(NetError::Timeout); }
+            }
+            int n = match this.recvSomeRaw(tmp, 4096, remMs) {
+                Ok(v) => v,
+                Err(e) => { free(tmp); return Result::Err(e); },
+            };
+            if n == 0 {
+                free(tmp);
+                return Result::Ok(sawAny);
+            }
+            match this.rxBuf.pushBytes(tmp, n) {
+                Ok(_) => {},
+                Err(_) => { free(tmp); return Result::Err(NetError::OutOfMemory); },
+            }
+        }
+    }
+
+    /// Reads until EOF into `out`, failing with `NetError::TooLarge` if size exceeds `maxBytes`.
+    pub fn readAll(*ByteBuf out, int maxBytes, int timeoutMs) => Result<int, NetError> {
+        if out == null || maxBytes < 0 { return Result::Err(NetError::IoFailed("net: invalid readAll args")); }
+        out.clear();
+        int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
+        *u8 tmp = alloc(8192);
+        if tmp == null { return Result::Err(NetError::OutOfMemory); }
+        loop {
+            int remMs = timeoutMs;
+            if deadlineNs > 0 {
+                remMs = (deadlineNs - monotonicNs()) / 1000000;
+                if remMs <= 0 { free(tmp); return Result::Err(NetError::Timeout); }
+            }
+            int n = match this.recvSomeRaw(tmp, 8192, remMs) {
+                Ok(v) => v,
+                Err(e) => { free(tmp); return Result::Err(e); },
+            };
+            if n == 0 { break; }
+            if n > maxBytes - out.len {
+                free(tmp);
+                return Result::Err(NetError::TooLarge);
+            }
+            match out.pushBytes(tmp, n) {
+                Ok(_) => {},
+                Err(_) => { free(tmp); return Result::Err(NetError::OutOfMemory); },
+            }
+        }
+        free(tmp);
+        return Result::Ok(out.len);
+    }
+
+    /// Returns a non-owning `ByteTransport` view bound to this `NetStream`.
+    pub fn asTransport() => ByteTransport {
+        return ByteTransport {
+            ctx: this as *u8,
+            readFn: netStreamTrRead,
+            writeFn: netStreamTrWrite,
+            closeFn: netStreamTrClose,
+        };
+    }
+}

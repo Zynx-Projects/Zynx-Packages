@@ -1,0 +1,90 @@
+import "std/console";
+import "std/mem";
+import "std/result";
+import "zx-core" as zx_core;
+import "zx-serial" as zx_serial;
+
+fn main() => int {
+    // 1. Config validation.
+    SerialConfig cfg = serialConfig(115200);
+    match serialValidateConfig(cfg) { Ok(_) => {}, Err(_) => { return 1; }, }
+    SerialConfig badBaud = serialConfig(0);
+    match serialValidateConfig(badBaud) { Ok(_) => { return 2; }, Err(_) => {}, }
+    SerialConfig badBits = cfg;
+    badBits.dataBits = 9;
+    match serialValidateConfig(badBits) { Ok(_) => { return 3; }, Err(_) => {}, }
+
+    // 2. Windows COM path normalization.
+    ByteBuf norm = ByteBuf();
+    match normalizeWinComPath("COM3", &norm) {
+        Ok(_) => { if str_from_parts(norm.data, norm.len) != "\\\\.\\COM3" { return 4; } },
+        Err(_) => { return 5; },
+    }
+    match normalizeWinComPath("\\\\.\\COM12", &norm) {
+        Ok(_) => { if str_from_parts(norm.data, norm.len) != "\\\\.\\COM12" { return 6; } },
+        Err(_) => { return 7; },
+    }
+    match normalizeWinComPath("/dev/ttyUSB0", &norm) {
+        Ok(_) => { if str_from_parts(norm.data, norm.len) != "/dev/ttyUSB0" { return 8; } },
+        Err(_) => { return 9; },
+    }
+
+    // 3. Win32 DCB (28B) & COMMTIMEOUTS (20B) layout.
+    SerialConfig rtsCfg = serialConfig(9600);
+    rtsCfg.parity = SERIAL_PARITY_EVEN;
+    rtsCfg.stopBits = SERIAL_STOP_TWO;
+    rtsCfg.flowControl = SERIAL_FLOW_RTS_CTS;
+    *u8 dcb = allocZeroed<u8>(28);
+    encodeWin32Dcb(dcb, rtsCfg);
+    bool dcbOk = zx_core::readU32Le(&dcb[0]) == 28
+        && zx_core::readU32Le(&dcb[4]) == 9600
+        && (zx_core::readU32Le(&dcb[8]) & 0x0007) == 0x0007 // fBinary | fParity | fOutxCtsFlow
+        && (zx_core::readU32Le(&dcb[8]) & 0x2000) == 0x2000 // RTS handshake
+        && (dcb[18] as int) == 8
+        && (dcb[19] as int) == 2
+        && (dcb[20] as int) == 2;
+    free(dcb);
+    if !dcbOk { return 10; }
+
+    *u8 tmo = allocZeroed<u8>(20);
+    encodeWin32Timeouts(tmo, 250);
+    bool tmoOk = zx_core::readU32Le(&tmo[8]) == 250 && zx_core::readU32Le(&tmo[16]) == 250;
+    free(tmo);
+    if !tmoOk { return 11; }
+
+    // 4. Linux termios2 (44B) layout (BOTHER + arbitrary baud).
+    *u8 ltio = allocZeroed<u8>(44);
+    encodeLinuxTermios2(ltio, rtsCfg);
+    bool ltioOk = (zx_core::readU32Le(&ltio[8]) & 0x1000) == 0x1000 // BOTHER
+        && (zx_core::readU32Le(&ltio[8]) & 0x30) == 0x30 // CS8
+        && (zx_core::readU32Le(&ltio[8]) & 0x40) == 0x40 // CSTOPB
+        && (zx_core::readU32Le(&ltio[8]) & 0x100) == 0x100 // PARENB
+        && zx_core::readU32Le(&ltio[36]) == 9600
+        && zx_core::readU32Le(&ltio[40]) == 9600;
+    free(ltio);
+    if !ltioOk { return 12; }
+
+    // 5. macOS ARM64 Darwin termios (72B) layout.
+    *u8 mtio = allocZeroed<u8>(72);
+    encodeMacosTermios(mtio, rtsCfg);
+    bool mtioOk = (zx_core::readU64Le(&mtio[16]) & 0x300) == 0x300 // CS8
+        && (zx_core::readU64Le(&mtio[16]) & 0x400) == 0x400 // CSTOPB
+        && (zx_core::readU64Le(&mtio[16]) & 0x1000) == 0x1000 // PARENB
+        && (zx_core::readU64Le(&mtio[16]) & 0x30000) == 0x30000; // CCTS_OFLOW | CRTS_IFLOW
+    free(mtio);
+    if !mtioOk { return 13; }
+
+    // 6. Closed port safety & port listing smoke check (0 ports is valid on headless hosts).
+    SerialPort sp = SerialPort();
+    if sp.isOpen() { return 14; }
+    match sp.writeStr("AT") { Ok(_) => { return 15; }, Err(_) => {}, }
+    match sp.open("", 115200) { Ok(_) => { return 16; }, Err(_) => {}, }
+    ByteBuf ports = ByteBuf();
+    match zx_serial::listPorts(&ports) {
+        Ok(cnt) => { if cnt < 0 { return 17; } },
+        Err(e) => { println(serialErrorMessage(e)); return 18; },
+    }
+
+    println("zx-serial: OK");
+    return 0;
+}

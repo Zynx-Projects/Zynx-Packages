@@ -1,0 +1,214 @@
+//! Fluent XML 1.0 builder and DOM formatter for `zx-xml`.
+
+import "std/mem";
+import "std/result";
+import "zx-core" as zx_core;
+import "./dom";
+
+/// Escapes XML special characters (`&`, `<`, `>`, `"`, `'`) into `out`.
+pub fn xmlEscapeInto(str s, *ByteBuf out, bool escapeQuotes) => Result<int, XmlError> {
+    if out == null {
+        return Result::Err(XmlError::InvalidInput);
+    }
+    int i = 0;
+    while i < s.len {
+        u8 ch = s[i];
+        bool ok = true;
+        if ch == 38 { ok = match out.pushStr("&amp;") { Ok(_) => true, Err(_) => false }; }
+        else if ch == 60 { ok = match out.pushStr("&lt;") { Ok(_) => true, Err(_) => false }; }
+        else if ch == 62 { ok = match out.pushStr("&gt;") { Ok(_) => true, Err(_) => false }; }
+        else if escapeQuotes && ch == 34 { ok = match out.pushStr("&quot;") { Ok(_) => true, Err(_) => false }; }
+        else if escapeQuotes && ch == 39 { ok = match out.pushStr("&apos;") { Ok(_) => true, Err(_) => false }; }
+        else { ok = match out.pushByte(ch) { Ok(_) => true, Err(_) => false }; }
+        if !ok { return Result::Err(XmlError::OutOfMemory); }
+        i += 1;
+    }
+    return Result::Ok(out.len);
+}
+
+fn xmlIndent(*ByteBuf out, int depth) => bool {
+    int i = 0;
+    while i < depth {
+        match out.pushStr("  ") { Ok(_) => {}, Err(_) => { return false; }, }
+        i += 1;
+    }
+    return true;
+}
+
+/// Fluent XML document builder with automatic escaping and optional pretty indentation.
+pub class XmlBuilder {
+    private ByteBuf out;
+    private ByteBuf tagPool;
+    private *int tagOffs;
+    private *int tagLens;
+    private int depth;
+    private int stackCap;
+    private bool inOpenTag;
+    private bool pretty;
+    private bool hasError;
+
+    pub XmlBuilder(bool prettyPrint) {
+        this.out = ByteBuf();
+        this.tagPool = ByteBuf();
+        this.tagOffs = null;
+        this.tagLens = null;
+        this.depth = 0;
+        this.stackCap = 0;
+        this.inOpenTag = false;
+        this.pretty = prettyPrint;
+        this.hasError = false;
+    }
+
+    ~XmlBuilder() {
+        if this.tagOffs != null { free(this.tagOffs as *u8); this.tagOffs = null; }
+        if this.tagLens != null { free(this.tagLens as *u8); this.tagLens = null; }
+        this.depth = 0;
+        this.stackCap = 0;
+    }
+
+    private fn pushTagName(str name) => bool {
+        if this.depth >= this.stackCap {
+            int ncap = if this.stackCap <= 0 { 16 } else { this.stackCap * 2 };
+            *int no = if this.tagOffs == null { alloc(ncap * 8) as *int } else { realloc_bytes(this.tagOffs as *u8, ncap * 8) as *int };
+            if no == null { return false; }
+            this.tagOffs = no;
+            *int nl = if this.tagLens == null { alloc(ncap * 8) as *int } else { realloc_bytes(this.tagLens as *u8, ncap * 8) as *int };
+            if nl == null { return false; }
+            this.tagLens = nl;
+            this.stackCap = ncap;
+        }
+        int off = this.tagPool.len;
+        match this.tagPool.pushStr(name) { Ok(_) => {}, Err(_) => { return false; }, }
+        this.tagOffs[this.depth] = off;
+        this.tagLens[this.depth] = name.len;
+        this.depth += 1;
+        return true;
+    }
+
+    private fn closeOpenIfNeeded() => void {
+        if this.inOpenTag {
+            match this.out.pushByte(62) { Ok(_) => {}, Err(_) => { this.hasError = true; }, }
+            this.inOpenTag = false;
+        }
+    }
+
+    pub fn decl() => void {
+        if this.hasError { return; }
+        match this.out.pushStr("<?xml version=\"1.0\" encoding=\"UTF-8\"?>") {
+            Ok(_) => {},
+            Err(_) => { this.hasError = true; return; },
+        }
+        if this.pretty {
+            match this.out.pushByte(10) { Ok(_) => {}, Err(_) => { this.hasError = true; }, }
+        }
+    }
+
+    pub fn open(str tag) => void {
+        if this.hasError { return; }
+        this.closeOpenIfNeeded();
+        if this.pretty && this.depth > 0 {
+            match this.out.pushByte(10) { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+            if !xmlIndent(&this.out, this.depth) { this.hasError = true; return; }
+        }
+        match this.out.pushByte(60) { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        match this.out.pushStr(tag) { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        if !this.pushTagName(tag) { this.hasError = true; return; }
+        this.inOpenTag = true;
+    }
+
+    pub fn attr(str name, str value) => void {
+        if this.hasError || !this.inOpenTag { return; }
+        match this.out.pushByte(32) { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        match this.out.pushStr(name) { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        match this.out.pushStr("=\"") { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        match xmlEscapeInto(value, &this.out, true) { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        match this.out.pushByte(34) { Ok(_) => {}, Err(_) => { this.hasError = true; }, }
+    }
+
+    pub fn attrInt(str name, int value) => void {
+        if this.hasError || !this.inOpenTag { return; }
+        match this.out.pushByte(32) { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        match this.out.pushStr(name) { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        match this.out.pushStr("=\"") { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        match this.out.pushInt(value) { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        match this.out.pushByte(34) { Ok(_) => {}, Err(_) => { this.hasError = true; }, }
+    }
+
+    pub fn text(str s) => void {
+        if this.hasError { return; }
+        this.closeOpenIfNeeded();
+        match xmlEscapeInto(s, &this.out, false) { Ok(_) => {}, Err(_) => { this.hasError = true; }, }
+    }
+
+    pub fn elem(str tag, str body) => void {
+        if this.hasError { return; }
+        this.open(tag);
+        this.text(body);
+        this.close();
+    }
+
+    pub fn emptyElem(str tag) => void {
+        if this.hasError { return; }
+        this.open(tag);
+        this.close();
+    }
+
+    pub fn close() => void {
+        if this.hasError || this.depth <= 0 { return; }
+        this.depth -= 1;
+        int off = this.tagOffs[this.depth];
+        int ln = this.tagLens[this.depth];
+        str name = str_from_parts(&this.tagPool.data[off], ln);
+        this.tagPool.len = off;
+        if this.inOpenTag {
+            match this.out.pushStr("/>") { Ok(_) => {}, Err(_) => { this.hasError = true; }, }
+            this.inOpenTag = false;
+            return;
+        }
+        match this.out.pushStr("</") { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        match this.out.pushStr(name) { Ok(_) => {}, Err(_) => { this.hasError = true; return; }, }
+        match this.out.pushByte(62) { Ok(_) => {}, Err(_) => { this.hasError = true; }, }
+    }
+
+    pub fn finish(*ByteBuf dst) => Result<int, XmlError> {
+        if dst == null { return Result::Err(XmlError::InvalidInput); }
+        if this.hasError { return Result::Err(XmlError::OutOfMemory); }
+        while this.depth > 0 { this.close(); }
+        if this.hasError { return Result::Err(XmlError::OutOfMemory); }
+        dst.clear();
+        return match dst.pushBytes(this.out.data, this.out.len) {
+            Ok(n) => Result::Ok(n),
+            Err(_) => Result::Err(XmlError::OutOfMemory),
+        };
+    }
+}
+
+fn xmlFormatNode(*XmlDoc doc, int id, *XmlBuilder b) => void {
+    int k = doc.kind(id);
+    if k == XML_NODE_ELEMENT {
+        b.open(doc.tag(id));
+        int a = doc.firstAttr(id);
+        while a != XML_NONE {
+            b.attr(doc.attrNameById(a), doc.attrValueById(a));
+            a = doc.nextAttr(a);
+        }
+        int c = doc.firstChild(id);
+        while c != XML_NONE {
+            xmlFormatNode(doc, c, b);
+            c = doc.nextSibling(c);
+        }
+        b.close();
+    } else if k == XML_NODE_TEXT || k == XML_NODE_CDATA {
+        b.text(doc.value(id));
+    }
+}
+
+/// Serializes an `XmlDoc` back to UTF-8 XML inside `out`.
+pub fn xmlFormat(*XmlDoc doc, bool pretty, *ByteBuf out) => Result<int, XmlError> {
+    if doc == null || out == null || doc.root() == XML_NONE {
+        return Result::Err(XmlError::InvalidInput);
+    }
+    XmlBuilder b = XmlBuilder(pretty);
+    xmlFormatNode(doc, doc.root(), &b);
+    return b.finish(out);
+}

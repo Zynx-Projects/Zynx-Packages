@@ -1,0 +1,240 @@
+//! Shared configuration, error types, path normalization, and OS struct encoders for `zx-serial`.
+
+import "std/mem";
+import "std/result";
+import "zx-core" as zx_core;
+
+pub val int SERIAL_PARITY_NONE = 0;
+pub val int SERIAL_PARITY_ODD = 1;
+pub val int SERIAL_PARITY_EVEN = 2;
+pub val int SERIAL_PARITY_MARK = 3;
+pub val int SERIAL_PARITY_SPACE = 4;
+
+pub val int SERIAL_STOP_ONE = 1;
+pub val int SERIAL_STOP_TWO = 2;
+
+pub val int SERIAL_FLOW_NONE = 0;
+pub val int SERIAL_FLOW_RTS_CTS = 1;
+pub val int SERIAL_FLOW_XON_XOFF = 2;
+
+/// Serial port configuration with safe defaults (`115200 8N1`, no flow control, 1s timeout).
+pub struct SerialConfig {
+    int baudRate;
+    int dataBits;    // 5, 6, 7, or 8
+    int parity;      // SERIAL_PARITY_*
+    int stopBits;    // SERIAL_STOP_ONE or SERIAL_STOP_TWO
+    int flowControl; // SERIAL_FLOW_*
+    int timeoutMs;   // read/write timeout in ms (>= 0)
+    bool dtrOnOpen;
+    bool rtsOnOpen;
+}
+
+/// Returns a standard `8N1` configuration at `baudRate` with a 1000 ms timeout.
+pub fn serialConfig(int baudRate) => SerialConfig {
+    return SerialConfig {
+        baudRate: baudRate,
+        dataBits: 8,
+        parity: SERIAL_PARITY_NONE,
+        stopBits: SERIAL_STOP_ONE,
+        flowControl: SERIAL_FLOW_NONE,
+        timeoutMs: 1000,
+        dtrOnOpen: true,
+        rtsOnOpen: false,
+    };
+}
+
+/// Validates a `SerialConfig`.
+pub fn serialValidateConfig(SerialConfig cfg) => Result<int, SerialError> {
+    if cfg.baudRate <= 0 || cfg.baudRate > 12000000 {
+        return Result::Err(SerialError::InvalidConfig("serial: baudRate out of range (1..12000000)"));
+    }
+    if cfg.dataBits < 5 || cfg.dataBits > 8 {
+        return Result::Err(SerialError::InvalidConfig("serial: dataBits must be 5..8"));
+    }
+    if cfg.parity < SERIAL_PARITY_NONE || cfg.parity > SERIAL_PARITY_SPACE {
+        return Result::Err(SerialError::InvalidConfig("serial: invalid parity setting"));
+    }
+    if cfg.stopBits != SERIAL_STOP_ONE && cfg.stopBits != SERIAL_STOP_TWO {
+        return Result::Err(SerialError::InvalidConfig("serial: stopBits must be 1 or 2"));
+    }
+    if cfg.flowControl < SERIAL_FLOW_NONE || cfg.flowControl > SERIAL_FLOW_XON_XOFF {
+        return Result::Err(SerialError::InvalidConfig("serial: invalid flowControl setting"));
+    }
+    if cfg.timeoutMs < 0 {
+        return Result::Err(SerialError::InvalidConfig("serial: timeoutMs cannot be negative"));
+    }
+    return Result::Ok(0);
+}
+
+/// Modem control input signal states.
+pub struct SerialModemStatus {
+    bool cts;
+    bool dsr;
+    bool dcd;
+    bool ri;
+}
+
+/// Error variants returned by `zx-serial`.
+pub enum SerialError {
+    InvalidConfig(str),
+    InvalidPortName,
+    NotFound,
+    PermissionDenied,
+    Closed,
+    Timeout,
+    IoFailed(str),
+    Unsupported,
+    OutOfMemory,
+}
+
+/// Returns a static human-readable message for a `SerialError` (no `str_free` needed).
+pub fn serialErrorMessage(SerialError e) => str {
+    return match e {
+        InvalidConfig(msg) => msg,
+        InvalidPortName => "serial: invalid port name",
+        NotFound => "serial: port not found",
+        PermissionDenied => "serial: permission denied opening port",
+        Closed => "serial: port is closed",
+        Timeout => "serial: operation timed out",
+        IoFailed(msg) => msg,
+        Unsupported => "serial: unsupported on this platform",
+        OutOfMemory => "serial: out of memory",
+    };
+}
+
+/// Normalizes a Windows COM port name (e.g. `"COM10"` -> `"\\\\.\\COM10"`).
+/// Already-prefixed names (`"\\\\.\\COM..."`) and non-COM names are copied unchanged.
+pub fn normalizeWinComPath(str name, *ByteBuf out) => Result<int, SerialError> {
+    if out == null || name.len == 0 {
+        return Result::Err(SerialError::InvalidPortName);
+    }
+    out.clear();
+    bool alreadyPrefixed = name.len >= 4 && name[0] == 92 && name[1] == 92 && name[2] == 46 && name[3] == 92;
+    bool isCom = name.len >= 4
+        && zx_core::asciiToLower(name[0]) == 99
+        && zx_core::asciiToLower(name[1]) == 111
+        && zx_core::asciiToLower(name[2]) == 109
+        && zx_core::asciiIsDigit(name[3]);
+    if isCom && !alreadyPrefixed {
+        match out.pushStr("\\\\.\\") {
+            Ok(_) => {},
+            Err(_) => { return Result::Err(SerialError::OutOfMemory); },
+        }
+    }
+    match out.pushStr(name) {
+        Ok(n) => { return Result::Ok(n); },
+        Err(_) => { return Result::Err(SerialError::OutOfMemory); },
+    }
+}
+
+/// Encodes a 28-byte Win32 `DCB` struct into `out28`.
+pub fn encodeWin32Dcb(*u8 out28, SerialConfig cfg) => void {
+    zeroBytes(out28, 28);
+    zx_core::writeU32Le(&out28[0], 28); // DCBlength
+    zx_core::writeU32Le(&out28[4], cfg.baudRate);
+    int flags = 0x0001; // fBinary = 1
+    if cfg.parity != SERIAL_PARITY_NONE {
+        flags = flags | 0x0002; // fParity = 1
+    }
+    if cfg.flowControl == SERIAL_FLOW_RTS_CTS {
+        flags = flags | 0x0004; // fOutxCtsFlow
+        flags = flags | 0x2000; // fRtsControl = RTS_CONTROL_HANDSHAKE (2 << 12)
+    } else if cfg.rtsOnOpen {
+        flags = flags | 0x1000; // fRtsControl = RTS_CONTROL_ENABLE (1 << 12)
+    }
+    if cfg.dtrOnOpen {
+        flags = flags | 0x0010; // fDtrControl = DTR_CONTROL_ENABLE (1 << 4)
+    }
+    if cfg.flowControl == SERIAL_FLOW_XON_XOFF {
+        flags = flags | 0x0300; // fOutX | fInX
+    }
+    zx_core::writeU32Le(&out28[8], flags);
+    zx_core::writeU16Le(&out28[14], 2048); // XonLim
+    zx_core::writeU16Le(&out28[16], 512);  // XoffLim
+    out28[18] = cfg.dataBits as u8;
+    out28[19] = cfg.parity as u8;
+    out28[20] = if cfg.stopBits == SERIAL_STOP_TWO { 2 } else { 0 };
+    out28[21] = 0x11; // XON
+    out28[22] = 0x13; // XOFF
+}
+
+/// Encodes a 20-byte Win32 `COMMTIMEOUTS` struct into `out20`.
+pub fn encodeWin32Timeouts(*u8 out20, int timeoutMs) => void {
+    zeroBytes(out20, 20);
+    if timeoutMs == 0 {
+        // Non-blocking immediate return.
+        zx_core::writeU32Le(&out20[0], 0xFFFFFFFF);
+        return;
+    }
+    zx_core::writeU32Le(&out20[0], 50); // ReadIntervalTimeout
+    zx_core::writeU32Le(&out20[8], timeoutMs); // ReadTotalTimeoutConstant
+    zx_core::writeU32Le(&out20[16], timeoutMs); // WriteTotalTimeoutConstant
+}
+
+/// Encodes raw Linux `termios2` (44 bytes, x86_64 & aarch64 identical layout) using `BOTHER`.
+pub fn encodeLinuxTermios2(*u8 out44, SerialConfig cfg) => void {
+    zeroBytes(out44, 44);
+    int iflag = 0;
+    int oflag = 0;
+    int cflag = 0x0080 | 0x0800 | 0x1000; // CREAD | CLOCAL | BOTHER
+    int lflag = 0;
+
+    if cfg.dataBits == 5 { cflag = cflag | 0x00; }
+    else if cfg.dataBits == 6 { cflag = cflag | 0x10; }
+    else if cfg.dataBits == 7 { cflag = cflag | 0x20; }
+    else { cflag = cflag | 0x30; } // CS8
+
+    if cfg.stopBits == SERIAL_STOP_TWO { cflag = cflag | 0x40; } // CSTOPB
+    if cfg.parity == SERIAL_PARITY_ODD { cflag = cflag | 0x100 | 0x200; }
+    else if cfg.parity == SERIAL_PARITY_EVEN { cflag = cflag | 0x100; }
+    else if cfg.parity == SERIAL_PARITY_MARK { cflag = cflag | 0x100 | 0x200 | 0x40000000; }
+    else if cfg.parity == SERIAL_PARITY_SPACE { cflag = cflag | 0x100 | 0x40000000; }
+
+    if cfg.flowControl == SERIAL_FLOW_RTS_CTS {
+        cflag = cflag | 0x80000000; // CRTSCTS
+    } else if cfg.flowControl == SERIAL_FLOW_XON_XOFF {
+        iflag = iflag | 0x0400 | 0x1000; // IXON | IXOFF
+    }
+
+    zx_core::writeU32Le(&out44[0], iflag);
+    zx_core::writeU32Le(&out44[4], oflag);
+    zx_core::writeU32Le(&out44[8], cflag);
+    zx_core::writeU32Le(&out44[12], lflag);
+    out44[17 + 5] = 0; // VTIME = 0 (deadline handled via poll/ppoll)
+    out44[17 + 6] = 0; // VMIN = 0
+    zx_core::writeU32Le(&out44[36], cfg.baudRate);
+    zx_core::writeU32Le(&out44[40], cfg.baudRate);
+}
+
+/// Encodes raw macOS ARM64 Darwin `struct termios` (72 bytes; non-standard baud set via `IOSSIOSPEED`).
+pub fn encodeMacosTermios(*u8 out72, SerialConfig cfg) => void {
+    zeroBytes(out72, 72);
+    int iflag = 0;
+    int oflag = 0;
+    int cflag = 0x0800 | 0x8000; // CREAD | CLOCAL
+    int lflag = 0;
+
+    if cfg.dataBits == 5 { cflag = cflag | 0x000; }
+    else if cfg.dataBits == 6 { cflag = cflag | 0x100; }
+    else if cfg.dataBits == 7 { cflag = cflag | 0x200; }
+    else { cflag = cflag | 0x300; } // CS8
+
+    if cfg.stopBits == SERIAL_STOP_TWO { cflag = cflag | 0x400; }
+    if cfg.parity == SERIAL_PARITY_ODD { cflag = cflag | 0x1000 | 0x2000; }
+    else if cfg.parity == SERIAL_PARITY_EVEN { cflag = cflag | 0x1000; }
+
+    if cfg.flowControl == SERIAL_FLOW_RTS_CTS {
+        cflag = cflag | 0x30000; // CCTS_OFLOW | CRTS_IFLOW
+    } else if cfg.flowControl == SERIAL_FLOW_XON_XOFF {
+        iflag = iflag | 0x0200 | 0x0400; // IXON | IXOFF
+    }
+
+    zx_core::writeU64Le(&out72[0], iflag);
+    zx_core::writeU64Le(&out72[8], oflag);
+    zx_core::writeU64Le(&out72[16], cflag);
+    zx_core::writeU64Le(&out72[24], lflag);
+    out72[32 + 16] = 0; // VMIN = 0
+    out72[32 + 17] = 0; // VTIME = 0
+    zx_core::writeU64Le(&out72[56], 9600); // placeholder; IOSSIOSPEED sets exact rate
+    zx_core::writeU64Le(&out72[64], 9600);
+}

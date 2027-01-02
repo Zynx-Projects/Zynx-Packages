@@ -1,0 +1,137 @@
+//! Official Zynx Pure-Zynx DEFLATE / zlib / gzip Library (`zx-zlib` 0.1.0).
+//!
+//! Zero C dependencies; works identically on Windows x64, Linux x64 (static ELF64), and macOS ARM64.
+//!
+//! Quickstart:
+//! ```zynx
+//! import "zx-core" as zx_core;
+//! import "zx-zlib" as zx_zlib;
+//!
+//! ByteBuf gz = ByteBuf();
+//! zx_zlib::gzipStr("hello zynx!", &gz);
+//! ByteBuf plain = ByteBuf();
+//! zx_zlib::gunzipInto(gz.data, gz.len, &plain);
+//! ```
+
+import "std/mem";
+import "std/result";
+import "zx-core" as zx_core;
+import "./checksum";
+import "./huffman";
+import "./inflate";
+import "./deflate";
+import "./gzip";
+
+/// Default DEFLATE compression level (`6`, balanced speed/ratio).
+pub val int ZLIB_DEFAULT_LEVEL = 6;
+
+/// Compresses raw bytes using RFC 1950 zlib framing into `out`.
+pub fn compressInto(*u8 src, int srcLen, *ByteBuf out, int level = ZLIB_DEFAULT_LEVEL) => Result<int, ZlibError> {
+    return zlibCompressInto(src, srcLen, level, out);
+}
+
+/// Compresses string `s` using RFC 1950 zlib framing into `out`.
+pub fn compressStr(str s, *ByteBuf out, int level = ZLIB_DEFAULT_LEVEL) => Result<int, ZlibError> {
+    return zlibCompressInto(s.ptr, s.len, level, out);
+}
+
+/// Decompresses RFC 1950 zlib bytes into `out` (default 64 MiB bomb limit).
+pub fn decompressInto(*u8 src, int srcLen, *ByteBuf out, int maxOutputBytes = ZLIB_DEFAULT_MAX_OUTPUT) => Result<int, ZlibError> {
+    return zlibDecompressInto(src, srcLen, out, maxOutputBytes);
+}
+
+/// Compresses raw bytes using RFC 1952 gzip framing into `out`.
+pub fn gzipInto(*u8 src, int srcLen, *ByteBuf out, int level = ZLIB_DEFAULT_LEVEL) => Result<int, ZlibError> {
+    return gzipCompressInto(src, srcLen, level, out);
+}
+
+/// Compresses string `s` using RFC 1952 gzip framing into `out`.
+pub fn gzipStr(str s, *ByteBuf out, int level = ZLIB_DEFAULT_LEVEL) => Result<int, ZlibError> {
+    return gzipCompressInto(s.ptr, s.len, level, out);
+}
+
+/// Decompresses RFC 1952 gzip bytes (including concatenated multi-member streams) into `out`.
+pub fn gunzipInto(*u8 src, int srcLen, *ByteBuf out, int maxOutputBytes = ZLIB_DEFAULT_MAX_OUTPUT) => Result<int, ZlibError> {
+    return gzipDecompressInto(src, srcLen, out, maxOutputBytes);
+}
+
+/// Compresses raw bytes using unframed RFC 1951 DEFLATE into `out`.
+pub fn deflateRawInto(*u8 src, int srcLen, *ByteBuf out, int level = ZLIB_DEFAULT_LEVEL) => Result<int, ZlibError> {
+    if out == null {
+        return Result::Err(ZlibError::InvalidInput);
+    }
+    out.clear();
+    return deflateRawAppend(src, srcLen, level, out);
+}
+
+/// Streaming DEFLATE compressor (buffers fed chunks and emits on `finish`).
+pub class Deflater {
+    private ByteBuf buf;
+    private int level;
+
+    pub Deflater(int compressionLevel) {
+        this.buf = ByteBuf();
+        this.level = compressionLevel;
+    }
+
+    pub fn feed(*u8 data, int len) => Result<int, ZlibError> {
+        if len < 0 || (len > 0 && data == null) {
+            return Result::Err(ZlibError::InvalidInput);
+        }
+        if len == 0 {
+            return Result::Ok(this.buf.len);
+        }
+        return match this.buf.pushBytes(data, len) {
+            Ok(n) => Result::Ok(n),
+            Err(_) => Result::Err(ZlibError::OutOfMemory),
+        };
+    }
+
+    pub fn finishZlib(*ByteBuf out) => Result<int, ZlibError> {
+        Result<int, ZlibError> res = zlibCompressInto(this.buf.data, this.buf.len, this.level, out);
+        this.buf.clear();
+        return res;
+    }
+
+    pub fn finishGzip(*ByteBuf out) => Result<int, ZlibError> {
+        Result<int, ZlibError> res = gzipCompressInto(this.buf.data, this.buf.len, this.level, out);
+        this.buf.clear();
+        return res;
+    }
+}
+
+/// Streaming zlib/gzip decompressor (buffers fed chunks and verifies integrity on `finish`).
+pub class Inflater {
+    private ByteBuf buf;
+    private int maxOutput;
+
+    pub Inflater(int maxOutputBytes) {
+        this.buf = ByteBuf();
+        this.maxOutput = if maxOutputBytes >= 0 { maxOutputBytes } else { ZLIB_DEFAULT_MAX_OUTPUT };
+    }
+
+    pub fn feed(*u8 data, int len) => Result<int, ZlibError> {
+        if len < 0 || (len > 0 && data == null) {
+            return Result::Err(ZlibError::InvalidInput);
+        }
+        if len == 0 {
+            return Result::Ok(this.buf.len);
+        }
+        return match this.buf.pushBytes(data, len) {
+            Ok(n) => Result::Ok(n),
+            Err(_) => Result::Err(ZlibError::OutOfMemory),
+        };
+    }
+
+    pub fn finishZlib(*ByteBuf out) => Result<int, ZlibError> {
+        Result<int, ZlibError> res = zlibDecompressInto(this.buf.data, this.buf.len, out, this.maxOutput);
+        this.buf.clear();
+        return res;
+    }
+
+    pub fn finishGzip(*ByteBuf out) => Result<int, ZlibError> {
+        Result<int, ZlibError> res = gzipDecompressInto(this.buf.data, this.buf.len, out, this.maxOutput);
+        this.buf.clear();
+        return res;
+    }
+}

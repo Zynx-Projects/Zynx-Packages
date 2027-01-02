@@ -1,0 +1,202 @@
+//! Unified endpoint parsing (`"example.com:443"`, `"127.0.0.1:8080"`, `"[::1]:8080"`).
+
+import "std/mem";
+import "std/net";
+import "std/result";
+import "zx-core" as zx_core;
+import "zx-dns" as zx_dns;
+
+/// Error variants returned by `zx-net`.
+pub enum NetError {
+    InvalidAddress(str),
+    DnsFailed(str),
+    ConnectFailed(str),
+    BindFailed(str),
+    IoFailed(str),
+    Timeout,
+    Closed,
+    UnexpectedEof,
+    TooLarge,
+    Unsupported,
+    OutOfMemory,
+}
+
+/// Returns a static human-readable message for a `NetError` (no `str_free` needed).
+pub fn netErrorMessage(NetError e) => str {
+    return match e {
+        InvalidAddress(msg) => msg,
+        DnsFailed(msg) => msg,
+        ConnectFailed(msg) => msg,
+        BindFailed(msg) => msg,
+        IoFailed(msg) => msg,
+        Timeout => "net: operation timed out",
+        Closed => "net: socket is closed",
+        UnexpectedEof => "net: unexpected end of stream",
+        TooLarge => "net: message exceeds maxBytes limit",
+        Unsupported => "net: operation unsupported on this platform",
+        OutOfMemory => "net: out of memory",
+    };
+}
+
+/// Parsed endpoint representing either a resolved IP address or a DNS hostname plus port.
+pub class Endpoint {
+    private ByteBuf hostBuf;
+    private IpAddr ipVal;
+    private bool hasIpVal;
+    private int portVal;
+
+    pub Endpoint() {
+        this.hostBuf = ByteBuf();
+        this.ipVal = IpAddr::V4(Ipv4Addr { a: 0, b: 0, c: 0, d: 0 });
+        this.hasIpVal = false;
+        this.portVal = 0;
+    }
+
+    pub fn setIp(IpAddr ip, int port) => void {
+        this.ipVal = ip;
+        this.hasIpVal = true;
+        this.portVal = port;
+        this.hostBuf.clear();
+        str s = formatIp(ip);
+        this.hostBuf.pushStr(s);
+        if s.len > 0 { str_free(s); }
+    }
+
+    pub fn setHost(str host, int port) => void {
+        this.hasIpVal = false;
+        this.portVal = port;
+        this.hostBuf.clear();
+        this.hostBuf.pushStr(host);
+    }
+
+    pub fn hasIp() => bool => this.hasIpVal;
+    pub fn ip() => IpAddr => this.ipVal;
+    pub fn port() => int => this.portVal;
+    pub fn host() => str => if this.hostBuf.data != null && this.hostBuf.len > 0 { str_from_parts(this.hostBuf.data, this.hostBuf.len) } else { "" };
+
+    /// Formats the endpoint into `out` (brackets IPv6 literals).
+    pub fn formatInto(*ByteBuf out) => void {
+        if out == null { return; }
+        out.clear();
+        bool isV6 = this.hasIpVal && match this.ipVal { V6(_) => true, V4(_) => false };
+        if isV6 { out.pushByte(91); }
+        out.pushStr(this.host());
+        if isV6 { out.pushByte(93); }
+        out.pushByte(58);
+        out.pushInt(this.portVal);
+    }
+}
+
+fn netParsePortStr(str s) => Result<int, NetError> {
+    if s.len == 0 || s.len > 5 {
+        return Result::Err(NetError::InvalidAddress("net: invalid port"));
+    }
+    int p = 0;
+    int i = 0;
+    while i < s.len {
+        u8 ch = s[i];
+        if !zx_core::asciiIsDigit(ch) {
+            return Result::Err(NetError::InvalidAddress("net: non-digit in port"));
+        }
+        p = p * 10 + ((ch - 48) as int);
+        if p > 65535 {
+            return Result::Err(NetError::InvalidAddress("net: port out of range (0..65535)"));
+        }
+        i += 1;
+    }
+    return Result::Ok(p);
+}
+
+/// Parses `"host:port"`, `"127.0.0.1:8080"`, or `"[::1]:8080"` into `out`.
+/// If `defaultPort > 0`, allows omitting `:port` (e.g. `"example.com"` or `"::1"`).
+pub fn parseEndpointDefault(str s, int defaultPort, *Endpoint out) => Result<int, NetError> {
+    if out == null || s.len == 0 {
+        return Result::Err(NetError::InvalidAddress("net: empty endpoint"));
+    }
+    str hostPart = s;
+    int port = defaultPort;
+
+    if s[0] == 91 { // '['
+        int rb = -1;
+        int i = 1;
+        while i < s.len { if s[i] == 93 { rb = i; break; } i += 1; }
+        if rb < 2 {
+            return Result::Err(NetError::InvalidAddress("net: malformed bracketed IPv6 endpoint"));
+        }
+        hostPart = str_from_parts(&s.ptr[1], rb - 1);
+        if rb + 1 < s.len {
+            if s[rb + 1] != 58 || rb + 2 >= s.len {
+                return Result::Err(NetError::InvalidAddress("net: malformed port after IPv6 literal"));
+            }
+            port = match netParsePortStr(str_from_parts(&s.ptr[rb + 2], s.len - rb - 2)) {
+                Ok(p) => p,
+                Err(e) => { return Result::Err(e); },
+            };
+        } else if defaultPort < 0 {
+            return Result::Err(NetError::InvalidAddress("net: missing port"));
+        }
+        match parseIpv6(hostPart) {
+            Ok(v6) => { out.setIp(IpAddr::V6(v6), port); return Result::Ok(port); },
+            Err(_) => { return Result::Err(NetError::InvalidAddress("net: invalid IPv6 literal")); },
+        }
+    }
+
+    // Count colons to distinguish unbracketed IPv6 literal vs host:port.
+    int colons = 0;
+    int lastColon = -1;
+    int i = 0;
+    while i < s.len {
+        if s[i] == 58 { colons += 1; lastColon = i; }
+        i += 1;
+    }
+    if colons > 1 {
+        if defaultPort < 0 {
+            return Result::Err(NetError::InvalidAddress("net: IPv6 literal with port must be bracketed"));
+        }
+        match parseIpv6(s) {
+            Ok(v6) => { out.setIp(IpAddr::V6(v6), defaultPort); return Result::Ok(defaultPort); },
+            Err(_) => { return Result::Err(NetError::InvalidAddress("net: invalid IPv6 literal")); },
+        }
+    }
+    if colons == 1 {
+        if lastColon <= 0 || lastColon + 1 >= s.len {
+            return Result::Err(NetError::InvalidAddress("net: malformed host:port"));
+        }
+        hostPart = str_from_parts(s.ptr, lastColon);
+        port = match netParsePortStr(str_from_parts(&s.ptr[lastColon + 1], s.len - lastColon - 1)) {
+            Ok(p) => p,
+            Err(e) => { return Result::Err(e); },
+        };
+    } else if defaultPort < 0 {
+        return Result::Err(NetError::InvalidAddress("net: missing port"));
+    }
+
+    match parseIpv4(hostPart) {
+        Ok(v4) => { out.setIp(IpAddr::V4(v4), port); return Result::Ok(port); },
+        Err(_) => {},
+    }
+    if !zx_dns::isValidDnsName(hostPart) {
+        return Result::Err(NetError::InvalidAddress("net: invalid IP address or DNS hostname"));
+    }
+    out.setHost(hostPart, port);
+    return Result::Ok(port);
+}
+
+/// Parses a strict endpoint requiring an explicit port (`"example.com:80"`, `"127.0.0.1:8080"`, `"[::1]:443"`).
+pub fn parseEndpoint(str s, *Endpoint out) => Result<int, NetError> {
+    return parseEndpointDefault(s, -1, out);
+}
+
+/// Resolves an `Endpoint` to a concrete `SocketAddr` (via `zx-dns` when it is a hostname).
+pub fn resolveEndpoint(*Endpoint ep, int timeoutMs) => Result<SocketAddr, NetError> {
+    if ep == null {
+        return Result::Err(NetError::InvalidAddress("net: null endpoint"));
+    }
+    if ep.hasIp() {
+        return Result::Ok(SocketAddr { ip: ep.ip(), port: ep.port() });
+    }
+    return match zx_dns::resolveHost(ep.host(), timeoutMs) {
+        Ok(ip) => Result::Ok(SocketAddr { ip: ip, port: ep.port() }),
+        Err(de) => Result::Err(NetError::DnsFailed(zx_dns::dnsErrorMessage(de))),
+    };
+}

@@ -1,0 +1,231 @@
+//! Linux x64 / ARM64 static ELF64 pure-Zynx serial backend (`linux_syscall6`, zero `dlopen`).
+
+import "std/mem";
+import "std/os";
+import "std/result";
+import "zx-core" as zx_core;
+import "./types";
+
+fn serLinSysRead() => int => if arch_id() == ARCH_ARM64 { 63 } else { 0 };
+fn serLinSysWrite() => int => if arch_id() == ARCH_ARM64 { 64 } else { 1 };
+fn serLinSysClose() => int => if arch_id() == ARCH_ARM64 { 57 } else { 3 };
+fn serLinSysIoctl() => int => if arch_id() == ARCH_ARM64 { 29 } else { 16 };
+fn serLinSysOpenat() => int => if arch_id() == ARCH_ARM64 { 56 } else { 257 };
+fn serLinSysGetdents64() => int => if arch_id() == ARCH_ARM64 { 61 } else { 217 };
+
+val int SER_AT_FDCWD = -100;
+val int SER_O_RDWR = 2;
+val int SER_O_NOCTTY = 0x100;
+val int SER_O_NONBLOCK = 0x800;
+val int SER_O_RDONLY = 0;
+val int SER_O_DIRECTORY = 0x10000;
+val int SER_TCSETS2 = 0x402C542B;
+val int SER_TIOCEXCL = 0x540C;
+val int SER_TCFLSH = 0x540B;
+val int SER_TCIFLUSH = 0;
+val int SER_TCOFLUSH = 1;
+val int SER_FIONREAD = 0x541B;
+val int SER_TIOCMGET = 0x5415;
+val int SER_TIOCMSET = 0x5418;
+val int SER_TIOCM_DTR = 0x002;
+val int SER_TIOCM_RTS = 0x004;
+val int SER_TIOCM_CTS = 0x020;
+val int SER_TIOCM_CAR = 0x040;
+val int SER_TIOCM_RNG = 0x080;
+val int SER_TIOCM_DSR = 0x100;
+val int SER_POLLIN = 1;
+val int SER_POLLOUT = 4;
+
+fn serLinWait(int fd, int events, int timeoutMs) => int {
+    *u8 pfd = allocZeroed<u8>(8);
+    if pfd == null { return -1; }
+    zx_core::writeU32Le(&pfd[0], fd);
+    zx_core::writeU16Le(&pfd[4], events);
+    int rc = 0;
+    if arch_id() == ARCH_ARM64 {
+        *u8 ts = allocZeroed<u8>(16);
+        if ts == null { free(pfd); return -1; }
+        zx_core::writeI64Le(&ts[0], timeoutMs / 1000);
+        zx_core::writeI64Le(&ts[8], (timeoutMs % 1000) * 1000000);
+        rc = linux_syscall6(73, pfd as int, 1, ts as int, 0, 8, 0);
+        free(ts);
+    } else {
+        rc = linux_syscall6(7, pfd as int, 1, timeoutMs, 0, 0, 0);
+    }
+    free(pfd);
+    return rc;
+}
+
+fn serLinCstr(str s) => *u8 {
+    *u8 p = alloc(s.len + 1);
+    if p == null { return null; }
+    if s.len > 0 { copy_bytes(p, s.ptr, s.len); }
+    p[s.len] = 0;
+    return p;
+}
+
+pub fn linuxSerialOpen(str path, SerialConfig cfg) => Result<int, SerialError> {
+    if os_id() != OS_LINUX { return Result::Err(SerialError::Unsupported); }
+    *u8 p = serLinCstr(path);
+    if p == null { return Result::Err(SerialError::OutOfMemory); }
+    int fd = linux_syscall6(serLinSysOpenat(), SER_AT_FDCWD, p as int, SER_O_RDWR | SER_O_NOCTTY | SER_O_NONBLOCK, 0, 0, 0);
+    free(p);
+    if fd < 0 {
+        if fd == -2 { return Result::Err(SerialError::NotFound); }
+        if fd == -13 || fd == -1 { return Result::Err(SerialError::PermissionDenied); }
+        return Result::Err(SerialError::IoFailed("serial: openat failed"));
+    }
+    linux_syscall6(serLinSysIoctl(), fd, SER_TIOCEXCL, 0, 0, 0, 0);
+    *u8 tio = allocZeroed<u8>(44);
+    if tio == null {
+        linux_syscall6(serLinSysClose(), fd, 0, 0, 0, 0, 0);
+        return Result::Err(SerialError::OutOfMemory);
+    }
+    encodeLinuxTermios2(tio, cfg);
+    int rc = linux_syscall6(serLinSysIoctl(), fd, SER_TCSETS2, tio as int, 0, 0, 0);
+    free(tio);
+    if rc < 0 {
+        linux_syscall6(serLinSysClose(), fd, 0, 0, 0, 0, 0);
+        return Result::Err(SerialError::IoFailed("serial: TCSETS2 failed"));
+    }
+    linuxSerialSetLine(fd, true, cfg.dtrOnOpen);
+    linuxSerialSetLine(fd, false, cfg.rtsOnOpen);
+    return Result::Ok(fd);
+}
+
+pub fn linuxSerialClose(int fd) => void {
+    if os_id() == OS_LINUX && fd >= 0 {
+        linux_syscall6(serLinSysClose(), fd, 0, 0, 0, 0, 0);
+    }
+}
+
+pub fn linuxSerialWrite(int fd, *u8 data, int len, int timeoutMs) => Result<int, SerialError> {
+    if os_id() != OS_LINUX { return Result::Err(SerialError::Unsupported); }
+    int rc = linux_syscall6(serLinSysWrite(), fd, data as int, len, 0, 0, 0);
+    if rc == -11 { // EAGAIN
+        if timeoutMs <= 0 { return Result::Err(SerialError::Timeout); }
+        int pr = serLinWait(fd, SER_POLLOUT, timeoutMs);
+        if pr == 0 { return Result::Err(SerialError::Timeout); }
+        if pr < 0 { return Result::Err(SerialError::IoFailed("serial: poll failed on write")); }
+        rc = linux_syscall6(serLinSysWrite(), fd, data as int, len, 0, 0, 0);
+    }
+    if rc < 0 { return Result::Err(SerialError::IoFailed("serial: write failed")); }
+    return Result::Ok(rc);
+}
+
+pub fn linuxSerialRead(int fd, *u8 buf, int maxLen, int timeoutMs) => Result<int, SerialError> {
+    if os_id() != OS_LINUX { return Result::Err(SerialError::Unsupported); }
+    int rc = linux_syscall6(serLinSysRead(), fd, buf as int, maxLen, 0, 0, 0);
+    if rc == -11 { // EAGAIN
+        if timeoutMs <= 0 { return Result::Ok(0); }
+        int pr = serLinWait(fd, SER_POLLIN, timeoutMs);
+        if pr == 0 { return Result::Err(SerialError::Timeout); }
+        if pr < 0 { return Result::Err(SerialError::IoFailed("serial: poll failed on read")); }
+        rc = linux_syscall6(serLinSysRead(), fd, buf as int, maxLen, 0, 0, 0);
+        if rc == -11 { return Result::Err(SerialError::Timeout); }
+    }
+    if rc < 0 { return Result::Err(SerialError::IoFailed("serial: read failed")); }
+    return Result::Ok(rc);
+}
+
+pub fn linuxSerialFlush(int fd, bool isInput) => Result<int, SerialError> {
+    if os_id() != OS_LINUX { return Result::Err(SerialError::Unsupported); }
+    int q = if isInput { SER_TCIFLUSH } else { SER_TCOFLUSH };
+    if linux_syscall6(serLinSysIoctl(), fd, SER_TCFLSH, q, 0, 0, 0) < 0 {
+        return Result::Err(SerialError::IoFailed("serial: TCFLSH failed"));
+    }
+    return Result::Ok(0);
+}
+
+pub fn linuxSerialBytesAvailable(int fd) => Result<int, SerialError> {
+    if os_id() != OS_LINUX { return Result::Err(SerialError::Unsupported); }
+    *u8 buf = allocZeroed<u8>(4);
+    if buf == null { return Result::Err(SerialError::OutOfMemory); }
+    int rc = linux_syscall6(serLinSysIoctl(), fd, SER_FIONREAD, buf as int, 0, 0, 0);
+    int valOut = zx_core::readU32Le(buf);
+    free(buf);
+    if rc < 0 { return Result::Err(SerialError::IoFailed("serial: FIONREAD failed")); }
+    return Result::Ok(valOut);
+}
+
+pub fn linuxSerialSetLine(int fd, bool isDtr, bool level) => Result<int, SerialError> {
+    if os_id() != OS_LINUX { return Result::Err(SerialError::Unsupported); }
+    *u8 buf = allocZeroed<u8>(4);
+    if buf == null { return Result::Err(SerialError::OutOfMemory); }
+    if linux_syscall6(serLinSysIoctl(), fd, SER_TIOCMGET, buf as int, 0, 0, 0) < 0 {
+        free(buf);
+        return Result::Err(SerialError::IoFailed("serial: TIOCMGET failed"));
+    }
+    int bits = zx_core::readU32Le(buf);
+    int mask = if isDtr { SER_TIOCM_DTR } else { SER_TIOCM_RTS };
+    if level { bits = bits | mask; } else { bits = bits & (~mask); }
+    zx_core::writeU32Le(buf, bits);
+    int rc = linux_syscall6(serLinSysIoctl(), fd, SER_TIOCMSET, buf as int, 0, 0, 0);
+    free(buf);
+    if rc < 0 { return Result::Err(SerialError::IoFailed("serial: TIOCMSET failed")); }
+    return Result::Ok(0);
+}
+
+pub fn linuxSerialModemStatus(int fd) => Result<SerialModemStatus, SerialError> {
+    if os_id() != OS_LINUX { return Result::Err(SerialError::Unsupported); }
+    *u8 buf = allocZeroed<u8>(4);
+    if buf == null { return Result::Err(SerialError::OutOfMemory); }
+    int rc = linux_syscall6(serLinSysIoctl(), fd, SER_TIOCMGET, buf as int, 0, 0, 0);
+    int bits = zx_core::readU32Le(buf);
+    free(buf);
+    if rc < 0 { return Result::Err(SerialError::IoFailed("serial: TIOCMGET failed")); }
+    return Result::Ok(SerialModemStatus {
+        cts: (bits & SER_TIOCM_CTS) != 0,
+        dsr: (bits & SER_TIOCM_DSR) != 0,
+        dcd: (bits & SER_TIOCM_CAR) != 0,
+        ri: (bits & SER_TIOCM_RNG) != 0,
+    });
+}
+
+fn isLinuxSerialName(str name) => bool {
+    if name.len >= 7 && str_from_parts(name.ptr, 6) == "ttyUSB" { return true; }
+    if name.len >= 7 && str_from_parts(name.ptr, 6) == "ttyACM" { return true; }
+    if name.len >= 5 && str_from_parts(name.ptr, 4) == "ttyS" { return true; }
+    if name.len >= 7 && str_from_parts(name.ptr, 6) == "ttyAMA" { return true; }
+    return false;
+}
+
+pub fn linuxSerialListPorts(*ByteBuf outLines) => Result<int, SerialError> {
+    if outLines == null { return Result::Err(SerialError::InvalidConfig("null buffer")); }
+    outLines.clear();
+    if os_id() != OS_LINUX { return Result::Ok(0); }
+    *u8 devPath = serLinCstr("/dev");
+    if devPath == null { return Result::Err(SerialError::OutOfMemory); }
+    int dfd = linux_syscall6(serLinSysOpenat(), SER_AT_FDCWD, devPath as int, SER_O_RDONLY | SER_O_DIRECTORY, 0, 0, 0);
+    free(devPath);
+    if dfd < 0 { return Result::Ok(0); }
+    *u8 buf = alloc(8192);
+    if buf == null {
+        linux_syscall6(serLinSysClose(), dfd, 0, 0, 0, 0, 0);
+        return Result::Err(SerialError::OutOfMemory);
+    }
+    int count = 0;
+    loop {
+        int n = linux_syscall6(serLinSysGetdents64(), dfd, buf as int, 8192, 0, 0, 0);
+        if n <= 0 { break; }
+        int pos = 0;
+        while pos + 19 < n {
+            int reclen = zx_core::readU16Le(&buf[pos + 16]);
+            if reclen <= 0 || pos + reclen > n { break; }
+            *u8 namePtr = &buf[pos + 19];
+            int nl = 0;
+            while pos + 19 + nl < n && namePtr[nl] != 0 { nl += 1; }
+            str name = str_from_parts(namePtr, nl);
+            if isLinuxSerialName(name) {
+                if count > 0 { outLines.pushByte(10); }
+                outLines.pushStr("/dev/");
+                outLines.pushStr(name);
+                count += 1;
+            }
+            pos += reclen;
+        }
+    }
+    free(buf);
+    linux_syscall6(serLinSysClose(), dfd, 0, 0, 0, 0, 0);
+    return Result::Ok(count);
+}

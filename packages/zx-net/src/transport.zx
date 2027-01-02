@@ -1,0 +1,137 @@
+//! Generic `ByteTransport` callback abstraction and in-memory loopback `MemPipe`
+//! for socket-free deterministic testing of `zx-tls`, `zx-http`, and custom protocols.
+
+import "std/mem";
+import "std/result";
+import "std/sync";
+import "zx-core" as zx_core;
+import "./addr";
+
+/// Abstract bidirectional byte transport (e.g. `NetStream`, `MemPipe`, or custom tunnel).
+/// `readFn(ctx, buf, maxLen, timeoutMs)` returns bytes read (`0` on EOF, `-1` on error, `-2` on timeout).
+/// `writeFn(ctx, data, len, timeoutMs)` returns bytes written (`-1` on error, `-2` on timeout).
+pub struct ByteTransport {
+    *u8 ctx;
+    fn(*u8, *u8, int, int) => int readFn;
+    fn(*u8, *u8, int, int) => int writeFn;
+    fn(*u8) => void closeFn;
+}
+
+class PipeHalf {
+    pub Mutex mu;
+    pub ByteBuf buf;
+    pub int rpos;
+    pub bool closed;
+
+    pub PipeHalf() {
+        this.mu = Mutex { state: 0 };
+        this.buf = ByteBuf();
+        this.rpos = 0;
+        this.closed = false;
+    }
+
+    pub fn writeBytes(*u8 src, int len) => int {
+        Lock g = Lock(&this.mu);
+        if this.closed { return -1; }
+        if len <= 0 { return 0; }
+        match this.buf.pushBytes(src, len) {
+            Ok(_) => { return len; },
+            Err(_) => { return -1; },
+        }
+    }
+
+    pub fn readBytes(*u8 dst, int maxLen) => int {
+        Lock g = Lock(&this.mu);
+        int avail = this.buf.len - this.rpos;
+        if avail > 0 {
+            int take = if avail < maxLen { avail } else { maxLen };
+            copy_bytes(dst, &this.buf.data[this.rpos], take);
+            this.rpos += take;
+            if this.rpos >= this.buf.len {
+                this.buf.clear();
+                this.rpos = 0;
+            }
+            return take;
+        }
+        if this.closed {
+            return 0; // clean EOF
+        }
+        return -2; // no data yet (non-blocking pipe)
+    }
+
+    pub fn close() => void {
+        Lock g = Lock(&this.mu);
+        this.closed = true;
+    }
+}
+
+struct PipeEndCtx {
+    *PipeHalf rx;
+    *PipeHalf tx;
+}
+
+fn pipeEndRead(*u8 raw, *u8 dst, int maxLen, int timeoutMs) => int {
+    if raw == null { return -1; }
+    *PipeEndCtx c = raw as *PipeEndCtx;
+    return c.rx.readBytes(dst, maxLen);
+}
+
+fn pipeEndWrite(*u8 raw, *u8 src, int len, int timeoutMs) => int {
+    if raw == null { return -1; }
+    *PipeEndCtx c = raw as *PipeEndCtx;
+    return c.tx.writeBytes(src, len);
+}
+
+fn pipeEndClose(*u8 raw) => void {
+    if raw == null { return; }
+    *PipeEndCtx c = raw as *PipeEndCtx;
+    c.tx.close();
+}
+
+/// Bidirectional in-memory byte pipe pair (`a()` <-> `b()`) with deterministic RAII cleanup.
+pub class MemPipe {
+    private *PipeHalf aToB;
+    private *PipeHalf bToA;
+    private *PipeEndCtx ctxA;
+    private *PipeEndCtx ctxB;
+
+    pub MemPipe() {
+        this.aToB = new PipeHalf();
+        this.bToA = new PipeHalf();
+        this.ctxA = allocZeroed<PipeEndCtx>(1);
+        this.ctxB = allocZeroed<PipeEndCtx>(1);
+        if this.ctxA != null {
+            this.ctxA.rx = this.bToA;
+            this.ctxA.tx = this.aToB;
+        }
+        if this.ctxB != null {
+            this.ctxB.rx = this.aToB;
+            this.ctxB.tx = this.bToA;
+        }
+    }
+
+    ~MemPipe() {
+        if this.ctxA != null { free(this.ctxA as *u8); this.ctxA = null; }
+        if this.ctxB != null { free(this.ctxB as *u8); this.ctxB = null; }
+        if this.aToB != null { delete this.aToB; this.aToB = null; }
+        if this.bToA != null { delete this.bToA; this.bToA = null; }
+    }
+
+    pub fn endA() => ByteTransport {
+        return ByteTransport {
+            ctx: this.ctxA as *u8,
+            readFn: pipeEndRead,
+            writeFn: pipeEndWrite,
+            closeFn: pipeEndClose,
+        };
+    }
+
+    pub fn endB() => ByteTransport {
+        return ByteTransport {
+            ctx: this.ctxB as *u8,
+            readFn: pipeEndRead,
+            writeFn: pipeEndWrite,
+            closeFn: pipeEndClose,
+        };
+    }
+}

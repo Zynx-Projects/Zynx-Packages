@@ -1,0 +1,487 @@
+//! Strict XML 1.0 (5th Ed.) parser with XXE / Billion Laughs protection.
+
+import "std/mem";
+import "std/result";
+import "zx-core" as zx_core;
+import "./dom";
+
+fn xmlIsWs(u8 c) => bool => c == 32 || c == 9 || c == 10 || c == 13;
+
+fn xmlIsNameStart(u8 c) => bool {
+    return zx_core::asciiIsAlpha(c) || c == 95 || c == 58 || c >= 128;
+}
+
+fn xmlIsNameChar(u8 c) => bool {
+    return xmlIsNameStart(c) || zx_core::asciiIsDigit(c) || c == 45 || c == 46;
+}
+
+fn xmlIsValidCodePoint(int cp) => bool {
+    if cp == 9 || cp == 10 || cp == 13 { return true; }
+    if cp >= 0x20 && cp <= 0xD7FF { return true; }
+    if cp >= 0xE000 && cp <= 0xFFFD { return true; }
+    if cp >= 0x10000 && cp <= 0x10FFFF { return true; }
+    return false;
+}
+
+fn xmlPushUtf8(*ByteBuf out, int cp) => bool {
+    if cp <= 0x7F {
+        return match out.pushByte(cp as u8) { Ok(_) => true, Err(_) => false };
+    }
+    if cp <= 0x7FF {
+        return match out.pushByte((0xC0 | (cp >> 6)) as u8) { Ok(_) => true, Err(_) => false }
+            && match out.pushByte((0x80 | (cp & 0x3F)) as u8) { Ok(_) => true, Err(_) => false };
+    }
+    if cp <= 0xFFFF {
+        return match out.pushByte((0xE0 | (cp >> 12)) as u8) { Ok(_) => true, Err(_) => false }
+            && match out.pushByte((0x80 | ((cp >> 6) & 0x3F)) as u8) { Ok(_) => true, Err(_) => false }
+            && match out.pushByte((0x80 | (cp & 0x3F)) as u8) { Ok(_) => true, Err(_) => false };
+    }
+    if cp <= 0x10FFFF {
+        return match out.pushByte((0xF0 | (cp >> 18)) as u8) { Ok(_) => true, Err(_) => false }
+            && match out.pushByte((0x80 | ((cp >> 12) & 0x3F)) as u8) { Ok(_) => true, Err(_) => false }
+            && match out.pushByte((0x80 | ((cp >> 6) & 0x3F)) as u8) { Ok(_) => true, Err(_) => false }
+            && match out.pushByte((0x80 | (cp & 0x3F)) as u8) { Ok(_) => true, Err(_) => false };
+    }
+    return false;
+}
+
+class XmlCursor {
+    pub str src;
+    pub int pos;
+    pub int line;
+    pub int col;
+    pub XmlLimits lim;
+
+    pub XmlCursor(str input, XmlLimits limits) {
+        this.src = input;
+        this.pos = 0;
+        this.line = 1;
+        this.col = 1;
+        this.lim = limits;
+    }
+
+    pub fn eof() => bool => this.pos >= this.src.len;
+
+    pub fn peek() => u8 => if this.pos < this.src.len { this.src[this.pos] } else { 0 };
+
+    pub fn startsWith(str lit) => bool {
+        if this.pos + lit.len > this.src.len { return false; }
+        int i = 0;
+        while i < lit.len {
+            if this.src[this.pos + i] != lit[i] { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    pub fn advance() => u8 {
+        u8 ch = this.src[this.pos];
+        this.pos += 1;
+        if ch == 10 {
+            this.line += 1;
+            this.col = 1;
+        } else {
+            this.col += 1;
+        }
+        return ch;
+    }
+
+    pub fn skipWs() => void {
+        while this.pos < this.src.len && xmlIsWs(this.src[this.pos]) {
+            this.advance();
+        }
+    }
+
+    pub fn readName(*int startOut, *int lenOut) => Result<int, XmlError> {
+        if this.eof() || !xmlIsNameStart(this.peek()) {
+            return Result::Err(xmlSynErr("xml: expected valid name", this.line, this.col));
+        }
+        int start = this.pos;
+        this.advance();
+        while !this.eof() && xmlIsNameChar(this.peek()) {
+            this.advance();
+        }
+        *startOut = start;
+        *lenOut = this.pos - start;
+        return Result::Ok(this.pos - start);
+    }
+
+    pub fn decodeEntity(*ByteBuf out) => Result<int, XmlError> {
+        // Current byte is '&'.
+        int errLine = this.line;
+        int errCol = this.col;
+        this.advance();
+        int semi = -1;
+        int scan = this.pos;
+        int maxScan = if this.pos + 32 < this.src.len { this.pos + 32 } else { this.src.len };
+        while scan < maxScan {
+            if this.src[scan] == 59 { semi = scan; break; }
+            scan += 1;
+        }
+        if semi < 0 || semi == this.pos {
+            return Result::Err(xmlSynErr("xml: malformed entity reference", errLine, errCol));
+        }
+        str ent = str_from_parts(&this.src.ptr[this.pos], semi - this.pos);
+        while this.pos <= semi { this.advance(); }
+        if ent == "amp" { return match out.pushByte(38) { Ok(n) => Result::Ok(n), Err(_) => Result::Err(XmlError::OutOfMemory) }; }
+        if ent == "lt" { return match out.pushByte(60) { Ok(n) => Result::Ok(n), Err(_) => Result::Err(XmlError::OutOfMemory) }; }
+        if ent == "gt" { return match out.pushByte(62) { Ok(n) => Result::Ok(n), Err(_) => Result::Err(XmlError::OutOfMemory) }; }
+        if ent == "quot" { return match out.pushByte(34) { Ok(n) => Result::Ok(n), Err(_) => Result::Err(XmlError::OutOfMemory) }; }
+        if ent == "apos" { return match out.pushByte(39) { Ok(n) => Result::Ok(n), Err(_) => Result::Err(XmlError::OutOfMemory) }; }
+        if ent[0] == 35 { // numeric character reference
+            int cp = 0;
+            if ent.len >= 3 && (ent[1] == 120 || ent[1] == 88) {
+                int i = 2;
+                while i < ent.len {
+                    int hv = zx_core::hexNibbleValue(ent[i]);
+                    if hv < 0 { return Result::Err(xmlSynErr("xml: invalid hex character reference", errLine, errCol)); }
+                    cp = (cp << 4) | hv;
+                    if cp > 0x10FFFF { return Result::Err(xmlSynErr("xml: character reference out of range", errLine, errCol)); }
+                    i += 1;
+                }
+            } else if ent.len >= 2 {
+                int i = 1;
+                while i < ent.len {
+                    u8 ch = ent[i];
+                    if !zx_core::asciiIsDigit(ch) { return Result::Err(xmlSynErr("xml: invalid decimal character reference", errLine, errCol)); }
+                    cp = cp * 10 + ((ch - 48) as int);
+                    if cp > 0x10FFFF { return Result::Err(xmlSynErr("xml: character reference out of range", errLine, errCol)); }
+                    i += 1;
+                }
+            } else {
+                return Result::Err(xmlSynErr("xml: empty character reference", errLine, errCol));
+            }
+            if !xmlIsValidCodePoint(cp) {
+                return Result::Err(xmlSynErr("xml: forbidden XML 1.0 character reference", errLine, errCol));
+            }
+            if !xmlPushUtf8(out, cp) {
+                return Result::Err(XmlError::OutOfMemory);
+            }
+            return Result::Ok(out.len);
+        }
+        return Result::Err(XmlError::EntityNotAllowed(errLine));
+    }
+}
+
+fn xmlCheckIllegalByte(u8 ch, int line, int col) => Result<int, XmlError> {
+    if ch == 0 || (ch < 32 && ch != 9 && ch != 10 && ch != 13) {
+        return Result::Err(xmlSynErr("xml: forbidden control character in document", line, col));
+    }
+    return Result::Ok(0);
+}
+
+fn xmlParseComment(*XmlCursor cur, *XmlDoc doc, int parentId) => Result<int, XmlError> {
+    // Assumes "<!--" already checked.
+    int sl = cur.line; int sc = cur.col;
+    cur.advance(); cur.advance(); cur.advance(); cur.advance();
+    ByteBuf buf = ByteBuf();
+    while !cur.eof() {
+        if cur.startsWith("-->") {
+            cur.advance(); cur.advance(); cur.advance();
+            if buf.len > cur.lim.maxTextBytes {
+                return Result::Err(XmlError::LimitExceeded("xml: comment exceeds maxTextBytes"));
+            }
+            int vo = 0; int vl = 0;
+            match doc.intern(buf.data, buf.len, &vo, &vl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+            return doc.addNode(XML_NODE_COMMENT, parentId, 0, 0, vo, vl);
+        }
+        if cur.startsWith("--") {
+            return Result::Err(xmlSynErr("xml: '--' is forbidden inside comments", cur.line, cur.col));
+        }
+        u8 ch = cur.advance();
+        match xmlCheckIllegalByte(ch, cur.line, cur.col) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match buf.pushByte(ch) { Ok(_) => {}, Err(_) => { return Result::Err(XmlError::OutOfMemory); }, }
+    }
+    return Result::Err(xmlSynErr("xml: unterminated comment", sl, sc));
+}
+
+fn xmlParsePi(*XmlCursor cur, *XmlDoc doc, int parentId, bool allowXmlDecl) => Result<int, XmlError> {
+    int sl = cur.line; int sc = cur.col;
+    cur.advance(); cur.advance(); // "<?"
+    int ns = 0; int nl = 0;
+    match cur.readName(&ns, &nl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    str target = str_from_parts(&cur.src.ptr[ns], nl);
+    bool isXml = zx_core::asciiEqIgnoreCase(target, "xml");
+    if isXml && (!allowXmlDecl || target != "xml") {
+        return Result::Err(xmlSynErr("xml: invalid XML declaration placement or casing", sl, sc));
+    }
+    if !cur.eof() && !xmlIsWs(cur.peek()) && !cur.startsWith("?>") {
+        return Result::Err(xmlSynErr("xml: expected whitespace after PI target", cur.line, cur.col));
+    }
+    cur.skipWs();
+    ByteBuf data = ByteBuf();
+    while !cur.eof() {
+        if cur.startsWith("?>") {
+            cur.advance(); cur.advance();
+            if doc.nodeCount() >= cur.lim.maxNodes {
+                return Result::Err(XmlError::LimitExceeded("xml: node count exceeds maxNodes"));
+            }
+            int no = 0; int nln = 0; int vo = 0; int vl = 0;
+            match doc.intern(target.ptr, target.len, &no, &nln) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+            match doc.intern(data.data, data.len, &vo, &vl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+            if isXml {
+                return Result::Ok(XML_NONE);
+            }
+            return doc.addNode(XML_NODE_PI, parentId, no, nln, vo, vl);
+        }
+        u8 ch = cur.advance();
+        match xmlCheckIllegalByte(ch, cur.line, cur.col) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match data.pushByte(ch) { Ok(_) => {}, Err(_) => { return Result::Err(XmlError::OutOfMemory); }, }
+    }
+    return Result::Err(xmlSynErr("xml: unterminated processing instruction", sl, sc));
+}
+
+fn xmlParseElement(*XmlCursor cur, *XmlDoc doc, int parentId, int depth) => Result<int, XmlError> {
+    if depth > cur.lim.maxDepth {
+        return Result::Err(XmlError::LimitExceeded("xml: nesting depth exceeds maxDepth"));
+    }
+    if doc.nodeCount() >= cur.lim.maxNodes {
+        return Result::Err(XmlError::LimitExceeded("xml: node count exceeds maxNodes"));
+    }
+    int openLine = cur.line; int openCol = cur.col;
+    cur.advance(); // '<'
+    int ns = 0; int nl = 0;
+    match cur.readName(&ns, &nl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    str tagName = str_from_parts(&cur.src.ptr[ns], nl);
+    int no = 0; int nln = 0;
+    match doc.intern(tagName.ptr, tagName.len, &no, &nln) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    int elemId = match doc.addNode(XML_NODE_ELEMENT, parentId, no, nln, 0, 0) {
+        Ok(id) => id,
+        Err(e) => { return Result::Err(e); },
+    };
+
+    // Parse attributes.
+    ByteBuf attrVal = ByteBuf();
+    bool selfClosing = false;
+    loop {
+        bool hadWs = false;
+        while !cur.eof() && xmlIsWs(cur.peek()) {
+            cur.advance();
+            hadWs = true;
+        }
+        if cur.eof() {
+            return Result::Err(xmlSynErr("xml: unterminated start tag", openLine, openCol));
+        }
+        if cur.startsWith("/>") {
+            cur.advance(); cur.advance();
+            selfClosing = true;
+            break;
+        }
+        if cur.peek() == 62 { // '>'
+            cur.advance();
+            break;
+        }
+        if !hadWs {
+            return Result::Err(xmlSynErr("xml: expected whitespace before attribute", cur.line, cur.col));
+        }
+        if doc.attrCount(elemId) >= cur.lim.maxAttrsPerElem {
+            return Result::Err(XmlError::LimitExceeded("xml: attribute count exceeds maxAttrsPerElem"));
+        }
+        int ans = 0; int anl = 0;
+        match cur.readName(&ans, &anl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        str attrName = str_from_parts(&cur.src.ptr[ans], anl);
+        if doc.hasAttr(elemId, attrName) {
+            return Result::Err(xmlSynErr("xml: duplicate attribute on element", cur.line, cur.col));
+        }
+        cur.skipWs();
+        if cur.eof() || cur.peek() != 61 {
+            return Result::Err(xmlSynErr("xml: expected '=' after attribute name", cur.line, cur.col));
+        }
+        cur.advance();
+        cur.skipWs();
+        if cur.eof() || (cur.peek() != 34 && cur.peek() != 39) {
+            return Result::Err(xmlSynErr("xml: expected quoted attribute value", cur.line, cur.col));
+        }
+        u8 quote = cur.advance();
+        attrVal.clear();
+        bool closed = false;
+        while !cur.eof() {
+            u8 ch = cur.peek();
+            if ch == quote {
+                cur.advance();
+                closed = true;
+                break;
+            }
+            if ch == 60 {
+                return Result::Err(xmlSynErr("xml: '<' is forbidden in attribute value", cur.line, cur.col));
+            }
+            if ch == 38 {
+                match cur.decodeEntity(&attrVal) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+            } else {
+                cur.advance();
+                match xmlCheckIllegalByte(ch, cur.line, cur.col) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+                if ch == 13 {
+                    if !cur.eof() && cur.peek() == 10 { cur.advance(); }
+                    match attrVal.pushByte(32) { Ok(_) => {}, Err(_) => { return Result::Err(XmlError::OutOfMemory); }, }
+                } else if ch == 9 || ch == 10 {
+                    match attrVal.pushByte(32) { Ok(_) => {}, Err(_) => { return Result::Err(XmlError::OutOfMemory); }, }
+                } else {
+                    match attrVal.pushByte(ch) { Ok(_) => {}, Err(_) => { return Result::Err(XmlError::OutOfMemory); }, }
+                }
+            }
+            if attrVal.len > cur.lim.maxTextBytes {
+                return Result::Err(XmlError::LimitExceeded("xml: attribute value exceeds maxTextBytes"));
+            }
+        }
+        if !closed {
+            return Result::Err(xmlSynErr("xml: unterminated attribute value", openLine, openCol));
+        }
+        int ao = 0; int al = 0; int avo = 0; int avl = 0;
+        match doc.intern(attrName.ptr, attrName.len, &ao, &al) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match doc.intern(attrVal.data, attrVal.len, &avo, &avl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        match doc.addAttr(elemId, ao, al, avo, avl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+    }
+    if selfClosing {
+        return Result::Ok(elemId);
+    }
+
+    // Parse children until matching </tagName>.
+    ByteBuf textBuf = ByteBuf();
+    while !cur.eof() {
+        if cur.peek() == 60 {
+            if cur.startsWith("</") {
+                cur.advance(); cur.advance();
+                int cs = 0; int cl = 0;
+                match cur.readName(&cs, &cl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+                str closeName = str_from_parts(&cur.src.ptr[cs], cl);
+                if closeName != tagName {
+                    return Result::Err(xmlSynErr("xml: mismatched closing tag", cur.line, cur.col));
+                }
+                cur.skipWs();
+                if cur.eof() || cur.peek() != 62 {
+                    return Result::Err(xmlSynErr("xml: expected '>' in closing tag", cur.line, cur.col));
+                }
+                cur.advance();
+                return Result::Ok(elemId);
+            }
+            if cur.startsWith("<!--") {
+                match xmlParseComment(cur, doc, elemId) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+                continue;
+            }
+            if cur.startsWith("<![CDATA[") {
+                int sl = cur.line; int sc = cur.col;
+                int skip = 0;
+                while skip < 9 { cur.advance(); skip += 1; }
+                textBuf.clear();
+                bool done = false;
+                while !cur.eof() {
+                    if cur.startsWith("]]>") {
+                        cur.advance(); cur.advance(); cur.advance();
+                        done = true;
+                        break;
+                    }
+                    u8 ch = cur.advance();
+                    match xmlCheckIllegalByte(ch, cur.line, cur.col) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+                    match textBuf.pushByte(ch) { Ok(_) => {}, Err(_) => { return Result::Err(XmlError::OutOfMemory); }, }
+                    if textBuf.len > cur.lim.maxTextBytes {
+                        return Result::Err(XmlError::LimitExceeded("xml: CDATA section exceeds maxTextBytes"));
+                    }
+                }
+                if !done {
+                    return Result::Err(xmlSynErr("xml: unterminated CDATA section", sl, sc));
+                }
+                if doc.nodeCount() >= cur.lim.maxNodes {
+                    return Result::Err(XmlError::LimitExceeded("xml: node count exceeds maxNodes"));
+                }
+                int vo = 0; int vl = 0;
+                match doc.intern(textBuf.data, textBuf.len, &vo, &vl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+                match doc.addNode(XML_NODE_CDATA, elemId, 0, 0, vo, vl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+                continue;
+            }
+            if cur.startsWith("<?") {
+                match xmlParsePi(cur, doc, elemId, false) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+                continue;
+            }
+            if cur.startsWith("<!") {
+                return Result::Err(XmlError::DtdNotAllowed(cur.line));
+            }
+            match xmlParseElement(cur, doc, elemId, depth + 1) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+        } else {
+            textBuf.clear();
+            while !cur.eof() && cur.peek() != 60 {
+                if cur.peek() == 38 {
+                    match cur.decodeEntity(&textBuf) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+                } else {
+                    if cur.startsWith("]]>") {
+                        return Result::Err(xmlSynErr("xml: ']]>' is forbidden in character data", cur.line, cur.col));
+                    }
+                    u8 ch = cur.advance();
+                    match xmlCheckIllegalByte(ch, cur.line, cur.col) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+                    if ch == 13 {
+                        if !cur.eof() && cur.peek() == 10 { cur.advance(); }
+                        match textBuf.pushByte(10) { Ok(_) => {}, Err(_) => { return Result::Err(XmlError::OutOfMemory); }, }
+                    } else {
+                        match textBuf.pushByte(ch) { Ok(_) => {}, Err(_) => { return Result::Err(XmlError::OutOfMemory); }, }
+                    }
+                }
+                if textBuf.len > cur.lim.maxTextBytes {
+                    return Result::Err(XmlError::LimitExceeded("xml: text node exceeds maxTextBytes"));
+                }
+            }
+            if textBuf.len > 0 {
+                if doc.nodeCount() >= cur.lim.maxNodes {
+                    return Result::Err(XmlError::LimitExceeded("xml: node count exceeds maxNodes"));
+                }
+                int vo = 0; int vl = 0;
+                match doc.intern(textBuf.data, textBuf.len, &vo, &vl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+                match doc.addNode(XML_NODE_TEXT, elemId, 0, 0, vo, vl) { Ok(_) => {}, Err(e) => { return Result::Err(e); }, }
+            }
+        }
+    }
+    return Result::Err(xmlSynErr("xml: unclosed element", openLine, openCol));
+}
+
+/// Parses an XML 1.0 document into `outDoc` using explicit security `limits`.
+pub fn xmlParseWithLimits(str input, XmlLimits limits, *XmlDoc outDoc) => Result<int, XmlError> {
+    if outDoc == null {
+        return Result::Err(XmlError::InvalidInput);
+    }
+    outDoc.clear();
+    if input.len > limits.maxInputBytes {
+        return Result::Err(XmlError::LimitExceeded("xml: input exceeds maxInputBytes"));
+    }
+    // Strip optional UTF-8 BOM.
+    str eff = input;
+    if eff.len >= 3 && (eff[0] as int) == 0xEF && (eff[1] as int) == 0xBB && (eff[2] as int) == 0xBF {
+        eff = str_from_parts(&eff.ptr[3], eff.len - 3);
+    }
+    XmlCursor cur = XmlCursor(eff, limits);
+    bool allowDecl = true;
+    int rootId = XML_NONE;
+    while !cur.eof() {
+        cur.skipWs();
+        if cur.eof() { break; }
+        if cur.startsWith("<?") {
+            match xmlParsePi(&cur, outDoc, XML_NONE, allowDecl) { Ok(_) => {}, Err(e) => { outDoc.clear(); return Result::Err(e); }, }
+            allowDecl = false;
+            continue;
+        }
+        allowDecl = false;
+        if cur.startsWith("<!--") {
+            match xmlParseComment(&cur, outDoc, XML_NONE) { Ok(_) => {}, Err(e) => { outDoc.clear(); return Result::Err(e); }, }
+            continue;
+        }
+        if cur.startsWith("<!DOCTYPE") || cur.startsWith("<!ENTITY") || cur.startsWith("<!") {
+            outDoc.clear();
+            return Result::Err(XmlError::DtdNotAllowed(cur.line));
+        }
+        if cur.peek() != 60 {
+            outDoc.clear();
+            return Result::Err(xmlSynErr("xml: unexpected text outside root element", cur.line, cur.col));
+        }
+        if rootId != XML_NONE {
+            outDoc.clear();
+            return Result::Err(xmlSynErr("xml: multiple root elements", cur.line, cur.col));
+        }
+        rootId = match xmlParseElement(&cur, outDoc, XML_NONE, 1) {
+            Ok(id) => id,
+            Err(e) => { outDoc.clear(); return Result::Err(e); },
+        };
+    }
+    if rootId == XML_NONE {
+        outDoc.clear();
+        return Result::Err(xmlSynErr("xml: missing root element", cur.line, cur.col));
+    }
+    outDoc.setRoot(rootId);
+    return Result::Ok(rootId);
+}

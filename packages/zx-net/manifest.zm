@@ -1,0 +1,11 @@
+name = "zx-net"
+version = "0.1.0"
+kind = "lib"
+exports = ["src/lib.zx"]
+
+[dependencies]
+zx-core = "0.1.0"
+zx-dns = "0.2.0"
+
+[engines]
+zynx = ">=0.7.0 <1.0.0"

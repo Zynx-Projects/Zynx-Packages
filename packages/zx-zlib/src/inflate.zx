@@ -1,0 +1,445 @@
+//! RFC 1951 DEFLATE decompressor (Type 0 stored, Type 1 fixed Huffman, Type 2 dynamic Huffman).
+
+import "std/mem";
+import "std/result";
+import "zx-core" as zx_core;
+import "./huffman";
+
+/// Default maximum decompressed output size (64 MiB) to guard against decompression bombs.
+pub val int ZLIB_DEFAULT_MAX_OUTPUT = 67108864;
+
+/// Error variants returned by `zx-zlib` operations.
+pub enum ZlibError {
+    InvalidInput,
+    InvalidHeader,
+    UnsupportedDict,
+    CorruptData(str),
+    ChecksumMismatch,
+    LengthMismatch,
+    Truncated,
+    TrailingBytes,
+    OutputTooLarge,
+    OutOfMemory,
+}
+
+/// Returns a static human-readable message for a `ZlibError` (no `str_free` needed).
+pub fn zlibErrorMessage(ZlibError e) => str {
+    return match e {
+        InvalidInput => "zlib: invalid input arguments",
+        InvalidHeader => "zlib: invalid zlib or gzip header",
+        UnsupportedDict => "zlib: preset dictionary (FDICT) is not supported",
+        CorruptData(msg) => msg,
+        ChecksumMismatch => "zlib: checksum mismatch (CRC-32 or Adler-32)",
+        LengthMismatch => "zlib: uncompressed size (ISIZE) mismatch",
+        Truncated => "zlib: unexpected end of compressed stream",
+        TrailingBytes => "zlib: unexpected trailing bytes after stream end",
+        OutputTooLarge => "zlib: decompressed output exceeds maxOutputBytes limit",
+        OutOfMemory => "zlib: out of memory",
+    };
+}
+
+class BitReader {
+    pub *u8 src;
+    pub int len;
+    pub int pos;
+    pub int bitBuf;
+    pub int bitCnt;
+
+    pub BitReader(*u8 data, int dataLen) {
+        this.src = data;
+        this.len = dataLen;
+        this.pos = 0;
+        this.bitBuf = 0;
+        this.bitCnt = 0;
+    }
+
+    pub fn ensureBits(int n) => bool {
+        while this.bitCnt < n {
+            if this.pos >= this.len {
+                return false;
+            }
+            this.bitBuf = this.bitBuf | ((this.src[this.pos] as int) << this.bitCnt);
+            this.pos += 1;
+            this.bitCnt += 8;
+        }
+        return true;
+    }
+
+    pub fn readBits(int n) => Result<int, ZlibError> {
+        if n == 0 {
+            return Result::Ok(0);
+        }
+        if !this.ensureBits(n) {
+            return Result::Err(ZlibError::Truncated);
+        }
+        int mask = (1 << n) - 1;
+        int valOut = this.bitBuf & mask;
+        this.bitBuf = zx_core::lshr64(this.bitBuf, n);
+        this.bitCnt -= n;
+        return Result::Ok(valOut);
+    }
+
+    pub fn alignByte() => void {
+        int drop = this.bitCnt & 7;
+        if drop > 0 {
+            this.bitBuf = zx_core::lshr64(this.bitBuf, drop);
+            this.bitCnt -= drop;
+        }
+    }
+
+    pub fn readAlignedByte() => Result<int, ZlibError> {
+        if this.bitCnt >= 8 {
+            int b = this.bitBuf & 0xFF;
+            this.bitBuf = zx_core::lshr64(this.bitBuf, 8);
+            this.bitCnt -= 8;
+            return Result::Ok(b);
+        }
+        if this.pos >= this.len {
+            return Result::Err(ZlibError::Truncated);
+        }
+        int b = this.src[this.pos] as int;
+        this.pos += 1;
+        return Result::Ok(b);
+    }
+
+    /// Returns the byte offset immediately after all consumed whole bytes.
+    pub fn bytesConsumed() => int {
+        return this.pos - (this.bitCnt >> 3);
+    }
+}
+
+fn infDecodeSym(*BitReader br, *HuffDec tbl) => Result<int, ZlibError> {
+    int code = 0;
+    int first = 0;
+    int index = 0;
+    int len = 1;
+    while len <= HUFF_MAX_BITS {
+        int bit = match br.readBits(1) {
+            Ok(b) => b,
+            Err(e) => { return Result::Err(e); },
+        };
+        code = code | bit;
+        int count = tbl.counts[len];
+        if code - count < first {
+            return Result::Ok(tbl.syms[index + (code - first)]);
+        }
+        index += count;
+        first += count;
+        first = first << 1;
+        code = code << 1;
+        len += 1;
+    }
+    return Result::Err(ZlibError::CorruptData("zlib: invalid Huffman code"));
+}
+
+fn infLenBase(int sym) => int {
+    int idx = sym - 257;
+    if idx == 0 { return 3; } if idx == 1 { return 4; } if idx == 2 { return 5; } if idx == 3 { return 6; }
+    if idx == 4 { return 7; } if idx == 5 { return 8; } if idx == 6 { return 9; } if idx == 7 { return 10; }
+    if idx == 8 { return 11; } if idx == 9 { return 13; } if idx == 10 { return 15; } if idx == 11 { return 17; }
+    if idx == 12 { return 19; } if idx == 13 { return 23; } if idx == 14 { return 27; } if idx == 15 { return 31; }
+    if idx == 16 { return 35; } if idx == 17 { return 43; } if idx == 18 { return 51; } if idx == 19 { return 59; }
+    if idx == 20 { return 67; } if idx == 21 { return 83; } if idx == 22 { return 99; } if idx == 23 { return 115; }
+    if idx == 24 { return 131; } if idx == 25 { return 163; } if idx == 26 { return 195; } if idx == 27 { return 227; }
+    if idx == 28 { return 258; }
+    return -1;
+}
+
+fn infLenExtra(int sym) => int {
+    int idx = sym - 257;
+    if idx < 8 || idx == 28 { return 0; }
+    if idx >= 8 && idx <= 27 { return (idx - 4) >> 2; }
+    return -1;
+}
+
+fn infDistBase(int sym) => int {
+    if sym == 0 { return 1; } if sym == 1 { return 2; } if sym == 2 { return 3; } if sym == 3 { return 4; }
+    if sym == 4 { return 5; } if sym == 5 { return 7; } if sym == 6 { return 9; } if sym == 7 { return 13; }
+    if sym == 8 { return 17; } if sym == 9 { return 25; } if sym == 10 { return 33; } if sym == 11 { return 49; }
+    if sym == 12 { return 65; } if sym == 13 { return 97; } if sym == 14 { return 129; } if sym == 15 { return 193; }
+    if sym == 16 { return 257; } if sym == 17 { return 385; } if sym == 18 { return 513; } if sym == 19 { return 769; }
+    if sym == 20 { return 1025; } if sym == 21 { return 1537; } if sym == 22 { return 2049; } if sym == 23 { return 3073; }
+    if sym == 24 { return 4097; } if sym == 25 { return 6145; } if sym == 26 { return 8193; } if sym == 27 { return 12289; }
+    if sym == 28 { return 16385; } if sym == 29 { return 24577; }
+    return -1;
+}
+
+fn infDistExtra(int sym) => int {
+    if sym < 4 { return 0; }
+    if sym >= 4 && sym <= 29 { return (sym - 2) >> 1; }
+    return -1;
+}
+
+fn infCodeLenOrder(int idx) => int {
+    if idx == 0 { return 16; } if idx == 1 { return 17; } if idx == 2 { return 18; } if idx == 3 { return 0; }
+    if idx == 4 { return 8; } if idx == 5 { return 7; } if idx == 6 { return 9; } if idx == 7 { return 6; }
+    if idx == 8 { return 10; } if idx == 9 { return 5; } if idx == 10 { return 11; } if idx == 11 { return 4; }
+    if idx == 12 { return 12; } if idx == 13 { return 3; } if idx == 14 { return 13; } if idx == 15 { return 2; }
+    if idx == 16 { return 14; } if idx == 17 { return 1; }
+    return 15;
+}
+
+fn infBuildFixedTables(*HuffDec litDec, *HuffDec distDec) => bool {
+    *int ll = allocZeroed<int>(HUFF_LITLEN_SYMS);
+    *int dl = allocZeroed<int>(HUFF_DIST_SYMS);
+    if ll == null || dl == null {
+        if ll != null { free(ll as *u8); }
+        if dl != null { free(dl as *u8); }
+        return false;
+    }
+    int i = 0;
+    while i < 144 { ll[i] = 8; i += 1; }
+    while i < 256 { ll[i] = 9; i += 1; }
+    while i < 280 { ll[i] = 7; i += 1; }
+    while i < 288 { ll[i] = 8; i += 1; }
+    i = 0;
+    while i < 32 { dl[i] = 5; i += 1; }
+    int rc1 = litDec.build(ll, 288);
+    int rc2 = distDec.build(dl, 32);
+    free(ll as *u8);
+    free(dl as *u8);
+    return rc1 == 0 && rc2 == 0;
+}
+
+fn infDecodeDynamicTables(*BitReader br, *HuffDec litDec, *HuffDec distDec) => Result<int, ZlibError> {
+    int nlen = match br.readBits(5) { Ok(v) => v + 257, Err(e) => { return Result::Err(e); }, };
+    int ndist = match br.readBits(5) { Ok(v) => v + 1, Err(e) => { return Result::Err(e); }, };
+    int ncode = match br.readBits(4) { Ok(v) => v + 4, Err(e) => { return Result::Err(e); }, };
+    if nlen > 286 || ndist > 30 {
+        return Result::Err(ZlibError::CorruptData("zlib: too many dynamic Huffman symbols"));
+    }
+
+    *int lengths = allocZeroed<int>(320);
+    if lengths == null {
+        return Result::Err(ZlibError::OutOfMemory);
+    }
+    int i = 0;
+    while i < ncode {
+        int cl = match br.readBits(3) {
+            Ok(v) => v,
+            Err(e) => { free(lengths as *u8); return Result::Err(e); },
+        };
+        lengths[infCodeLenOrder(i)] = cl;
+        i += 1;
+    }
+
+    HuffDec clDec = HuffDec(HUFF_CODELEN_SYMS);
+    if !clDec.valid || clDec.build(lengths, 19) != 0 {
+        free(lengths as *u8);
+        return Result::Err(ZlibError::CorruptData("zlib: invalid code-length Huffman table"));
+    }
+
+    int total = nlen + ndist;
+    int idx = 0;
+    while idx < total {
+        int sym = match infDecodeSym(br, &clDec) {
+            Ok(s) => s,
+            Err(e) => { free(lengths as *u8); return Result::Err(e); },
+        };
+        if sym < 16 {
+            lengths[idx] = sym;
+            idx += 1;
+        } else {
+            int repVal = 0;
+            int repLen = 0;
+            if sym == 16 {
+                if idx == 0 {
+                    free(lengths as *u8);
+                    return Result::Err(ZlibError::CorruptData("zlib: repeat-previous with no prior length"));
+                }
+                repVal = lengths[idx - 1];
+                int extra = match br.readBits(2) {
+                    Ok(v) => v,
+                    Err(e) => { free(lengths as *u8); return Result::Err(e); },
+                };
+                repLen = 3 + extra;
+            } else if sym == 17 {
+                int extra = match br.readBits(3) {
+                    Ok(v) => v,
+                    Err(e) => { free(lengths as *u8); return Result::Err(e); },
+                };
+                repLen = 3 + extra;
+            } else if sym == 18 {
+                int extra = match br.readBits(7) {
+                    Ok(v) => v,
+                    Err(e) => { free(lengths as *u8); return Result::Err(e); },
+                };
+                repLen = 11 + extra;
+            } else {
+                free(lengths as *u8);
+                return Result::Err(ZlibError::CorruptData("zlib: invalid code-length repeat symbol"));
+            }
+            if idx + repLen > total {
+                free(lengths as *u8);
+                return Result::Err(ZlibError::CorruptData("zlib: code-length repeat overflow"));
+            }
+            int k = 0;
+            while k < repLen {
+                lengths[idx] = repVal;
+                idx += 1;
+                k += 1;
+            }
+        }
+    }
+
+    if lengths[256] == 0 {
+        free(lengths as *u8);
+        return Result::Err(ZlibError::CorruptData("zlib: missing end-of-block symbol"));
+    }
+    int rcLit = litDec.build(lengths, nlen);
+    int rcDist = distDec.build(&lengths[nlen], ndist);
+    free(lengths as *u8);
+    // Allow incomplete 1-symbol litlen or 0/1-symbol dist tables per RFC 1951 §3.2.7.
+    if rcLit < 0 || (rcLit > 0 && litDec.numUsed > 1) {
+        return Result::Err(ZlibError::CorruptData("zlib: invalid literal/length Huffman table"));
+    }
+    if rcDist < 0 || (rcDist > 0 && distDec.numUsed > 1) {
+        return Result::Err(ZlibError::CorruptData("zlib: invalid distance Huffman table"));
+    }
+    return Result::Ok(0);
+}
+
+fn infDecodeCodes(*BitReader br, *HuffDec litDec, *HuffDec distDec, *ByteBuf out, int baseLen, int maxOutputBytes) => Result<int, ZlibError> {
+    loop {
+        int sym = match infDecodeSym(br, litDec) {
+            Ok(s) => s,
+            Err(e) => { return Result::Err(e); },
+        };
+        if sym < 256 {
+            if out.len - baseLen >= maxOutputBytes {
+                return Result::Err(ZlibError::OutputTooLarge);
+            }
+            match out.pushByte(sym as u8) {
+                Ok(_) => {},
+                Err(_) => { return Result::Err(ZlibError::OutOfMemory); },
+            }
+        } else if sym == 256 {
+            return Result::Ok(0);
+        } else {
+            int lBase = infLenBase(sym);
+            int lExtra = infLenExtra(sym);
+            if lBase < 0 || lExtra < 0 {
+                return Result::Err(ZlibError::CorruptData("zlib: invalid length symbol"));
+            }
+            int lAdd = match br.readBits(lExtra) {
+                Ok(v) => v,
+                Err(e) => { return Result::Err(e); },
+            };
+            int copyLen = lBase + lAdd;
+            int dSym = match infDecodeSym(br, distDec) {
+                Ok(s) => s,
+                Err(e) => { return Result::Err(e); },
+            };
+            int dBase = infDistBase(dSym);
+            int dExtra = infDistExtra(dSym);
+            if dBase < 0 || dExtra < 0 {
+                return Result::Err(ZlibError::CorruptData("zlib: invalid distance symbol"));
+            }
+            int dAdd = match br.readBits(dExtra) {
+                Ok(v) => v,
+                Err(e) => { return Result::Err(e); },
+            };
+            int dist = dBase + dAdd;
+            int produced = out.len - baseLen;
+            if dist <= 0 || dist > produced {
+                return Result::Err(ZlibError::CorruptData("zlib: back-reference precedes output start"));
+            }
+            if copyLen > maxOutputBytes - produced {
+                return Result::Err(ZlibError::OutputTooLarge);
+            }
+            match out.reserve(copyLen) {
+                Ok(_) => {},
+                Err(_) => { return Result::Err(ZlibError::OutOfMemory); },
+            }
+            // Byte-by-byte copy handles overlapping matches (dist < copyLen).
+            int k = 0;
+            while k < copyLen {
+                out.data[out.len] = out.data[out.len - dist];
+                out.len += 1;
+                k += 1;
+            }
+        }
+    }
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream from `src[0..srcLen)` and appends to `out`.
+/// Returns the number of compressed input bytes consumed.
+pub fn inflateRawPrefixInto(*u8 src, int srcLen, *ByteBuf out, int maxOutputBytes) => Result<int, ZlibError> {
+    if out == null || srcLen < 0 || (srcLen > 0 && src == null) || maxOutputBytes < 0 {
+        return Result::Err(ZlibError::InvalidInput);
+    }
+    int baseLen = out.len;
+    BitReader br = BitReader(src, srcLen);
+    HuffDec litDec = HuffDec(HUFF_LITLEN_SYMS);
+    HuffDec distDec = HuffDec(HUFF_DIST_SYMS);
+    if !litDec.valid || !distDec.valid {
+        return Result::Err(ZlibError::OutOfMemory);
+    }
+    int bfinal = 0;
+    while bfinal == 0 {
+        bfinal = match br.readBits(1) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+        int btype = match br.readBits(2) { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+        if btype == 0 {
+            br.alignByte();
+            int l0 = match br.readAlignedByte() { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+            int l1 = match br.readAlignedByte() { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+            int n0 = match br.readAlignedByte() { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+            int n1 = match br.readAlignedByte() { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+            int blkLen = l0 | (l1 << 8);
+            int nlen = n0 | (n1 << 8);
+            if ((blkLen ^ nlen) & 0xFFFF) != 0xFFFF {
+                return Result::Err(ZlibError::CorruptData("zlib: stored block LEN/NLEN mismatch"));
+            }
+            if blkLen > maxOutputBytes - (out.len - baseLen) {
+                return Result::Err(ZlibError::OutputTooLarge);
+            }
+            int k = 0;
+            while k < blkLen {
+                int b = match br.readAlignedByte() { Ok(v) => v, Err(e) => { return Result::Err(e); }, };
+                match out.pushByte(b as u8) {
+                    Ok(_) => {},
+                    Err(_) => { return Result::Err(ZlibError::OutOfMemory); },
+                }
+                k += 1;
+            }
+        } else if btype == 1 {
+            if !infBuildFixedTables(&litDec, &distDec) {
+                return Result::Err(ZlibError::OutOfMemory);
+            }
+            match infDecodeCodes(&br, &litDec, &distDec, out, baseLen, maxOutputBytes) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+        } else if btype == 2 {
+            match infDecodeDynamicTables(&br, &litDec, &distDec) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+            match infDecodeCodes(&br, &litDec, &distDec, out, baseLen, maxOutputBytes) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+        } else {
+            return Result::Err(ZlibError::CorruptData("zlib: reserved DEFLATE block type 3"));
+        }
+    }
+    br.alignByte();
+    return Result::Ok(br.bytesConsumed());
+}
+
+/// Decompresses a complete raw RFC 1951 DEFLATE buffer into `out` (clears `out` first).
+pub fn inflateRawInto(*u8 src, int srcLen, *ByteBuf out, int maxOutputBytes) => Result<int, ZlibError> {
+    if out == null {
+        return Result::Err(ZlibError::InvalidInput);
+    }
+    out.clear();
+    int consumed = match inflateRawPrefixInto(src, srcLen, out, maxOutputBytes) {
+        Ok(n) => n,
+        Err(e) => { out.clear(); return Result::Err(e); },
+    };
+    if consumed != srcLen {
+        out.clear();
+        return Result::Err(ZlibError::TrailingBytes);
+    }
+    return Result::Ok(out.len);
+}
