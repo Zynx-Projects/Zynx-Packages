@@ -1,0 +1,483 @@
+//! RFC 8446 TLS 1.3 constants, errors, cipher dispatch, and key schedule.
+//! Supports strictly TLS 1.3 (0x0304) with:
+//! - TLS_AES_128_GCM_SHA256 (0x1301)
+//! - TLS_AES_256_GCM_SHA384 (0x1302)
+//! - TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+import "zx-crypto" as zx_crypto;
+
+pub val int TLS_VERSION_13 = 0x0304;
+pub val int TLS_LEGACY_VERSION_12 = 0x0303;
+pub val int TLS_LEGACY_VERSION_10 = 0x0301;
+
+// Cipher suites (RFC 8446 Appendix B.4).
+pub val int TLS_AES_128_GCM_SHA256 = 0x1301;
+pub val int TLS_AES_256_GCM_SHA384 = 0x1302;
+pub val int TLS_CHACHA20_POLY1305_SHA256 = 0x1303;
+
+// Named groups (RFC 8446 §4.2.7).
+pub val int TLS_GROUP_SECP256R1 = 0x0017;
+pub val int TLS_GROUP_SECP384R1 = 0x0018;
+pub val int TLS_GROUP_X25519 = 0x001D;
+
+// Signature schemes (RFC 8446 §4.2.3).
+pub val int TLS_SIG_ECDSA_SECP256R1_SHA256 = 0x0403;
+pub val int TLS_SIG_ECDSA_SECP384R1_SHA384 = 0x0503;
+pub val int TLS_SIG_RSA_PSS_RSAE_SHA256 = 0x0804;
+pub val int TLS_SIG_RSA_PSS_RSAE_SHA384 = 0x0805;
+pub val int TLS_SIG_RSA_PSS_RSAE_SHA512 = 0x0806;
+pub val int TLS_SIG_ED25519 = 0x0807;
+
+// Record content types.
+pub val int TLS_CT_CHANGE_CIPHER_SPEC = 20;
+pub val int TLS_CT_ALERT = 21;
+pub val int TLS_CT_HANDSHAKE = 22;
+pub val int TLS_CT_APP_DATA = 23;
+
+// Handshake message types.
+pub val int TLS_HT_CLIENT_HELLO = 1;
+pub val int TLS_HT_SERVER_HELLO = 2;
+pub val int TLS_HT_NEW_SESSION_TICKET = 4;
+pub val int TLS_HT_ENCRYPTED_EXTENSIONS = 8;
+pub val int TLS_HT_CERTIFICATE = 11;
+pub val int TLS_HT_CERTIFICATE_VERIFY = 15;
+pub val int TLS_HT_FINISHED = 20;
+pub val int TLS_HT_KEY_UPDATE = 24;
+pub val int TLS_HT_MESSAGE_HASH = 254;
+
+// Extension types.
+pub val int TLS_EXT_SERVER_NAME = 0x0000;
+pub val int TLS_EXT_SUPPORTED_GROUPS = 0x000A;
+pub val int TLS_EXT_SIGNATURE_ALGORITHMS = 0x000D;
+pub val int TLS_EXT_ALPN = 0x0010;
+pub val int TLS_EXT_SUPPORTED_VERSIONS = 0x002B;
+pub val int TLS_EXT_COOKIE = 0x002C;
+pub val int TLS_EXT_KEY_SHARE = 0x0033;
+
+// Alert descriptions (RFC 8446 §6).
+pub val int TLS_ALERT_CLOSE_NOTIFY = 0;
+pub val int TLS_ALERT_UNEXPECTED_MESSAGE = 10;
+pub val int TLS_ALERT_BAD_RECORD_MAC = 20;
+pub val int TLS_ALERT_RECORD_OVERFLOW = 22;
+pub val int TLS_ALERT_HANDSHAKE_FAILURE = 40;
+pub val int TLS_ALERT_BAD_CERTIFICATE = 42;
+pub val int TLS_ALERT_ILLEGAL_PARAMETER = 47;
+pub val int TLS_ALERT_DECODE_ERROR = 50;
+pub val int TLS_ALERT_DECRYPT_ERROR = 51;
+pub val int TLS_ALERT_PROTOCOL_VERSION = 70;
+pub val int TLS_ALERT_MISSING_EXTENSION = 109;
+pub val int TLS_ALERT_UNRECOGNIZED_NAME = 112;
+pub val int TLS_ALERT_NO_APP_PROTOCOL = 120;
+
+// Protocol limits.
+pub val int TLS_MAX_PLAINTEXT = 16384;
+pub val int TLS_MAX_CIPHERTEXT = 16640; // 16384 + 256 per RFC 8446 §5.2
+pub val int TLS_MAX_HANDSHAKE_MSG = 131072; // 128 KiB safety limit
+pub val int TLS_MAX_CONSEC_KEY_UPDATES = 16;
+
+/// Error variants returned by `zx-tls`.
+pub enum TlsError {
+    InvalidInput,
+    IoFailed,
+    Timeout,
+    Closed,
+    UnexpectedEof,
+    RecordTooLarge,
+    ProtocolError,
+    DowngradeDetected,
+    UnsupportedCipher,
+    UnsupportedGroup,
+    UnsupportedSignature,
+    BadCertificate,
+    CertificateVerifyFailed,
+    FinishedMismatch,
+    DecryptFailed,
+    KeyExhausted,
+    AlertReceived(int),
+    InvalidPrivateKey,
+    OutOfMemory,
+}
+
+/// Returns a static human-readable message for a `TlsError` (no `str_free` needed).
+pub fn tlsErrorMessage(TlsError e) => str {
+    return match e {
+        InvalidInput => "tls: invalid input",
+        IoFailed => "tls: underlying transport I/O failed",
+        Timeout => "tls: operation timed out",
+        Closed => "tls: connection is closed",
+        UnexpectedEof => "tls: peer closed connection without close_notify",
+        RecordTooLarge => "tls: record exceeds RFC 8446 size limit",
+        ProtocolError => "tls: malformed or unexpected TLS 1.3 message",
+        DowngradeDetected => "tls: TLS version downgrade attempt rejected",
+        UnsupportedCipher => "tls: unsupported TLS 1.3 cipher suite",
+        UnsupportedGroup => "tls: unsupported key exchange group",
+        UnsupportedSignature => "tls: unsupported signature scheme",
+        BadCertificate => "tls: certificate validation failed",
+        CertificateVerifyFailed => "tls: CertificateVerify signature failed",
+        FinishedMismatch => "tls: Finished verify_data mismatch",
+        DecryptFailed => "tls: record AEAD decryption/authentication failed",
+        KeyExhausted => "tls: record sequence number exhausted",
+        AlertReceived(desc) => match desc {
+            0 => "tls: alert close_notify",
+            10 => "tls: alert unexpected_message",
+            20 => "tls: alert bad_record_mac",
+            22 => "tls: alert record_overflow",
+            40 => "tls: alert handshake_failure",
+            42 => "tls: alert bad_certificate",
+            47 => "tls: alert illegal_parameter",
+            48 => "tls: alert unknown_ca",
+            50 => "tls: alert decode_error",
+            51 => "tls: alert decrypt_error",
+            70 => "tls: alert protocol_version",
+            109 => "tls: alert missing_extension",
+            112 => "tls: alert unrecognized_name",
+            120 => "tls: alert no_application_protocol",
+            _ => "tls: fatal alert received from peer",
+        },
+        InvalidPrivateKey => "tls: invalid or unsupported server private key",
+        OutOfMemory => "tls: out of memory",
+    };
+}
+
+/// Returns a static RFC 8446 name for a negotiated cipher suite ID.
+pub fn tlsCipherSuiteName(int cipher) => str {
+    if cipher == TLS_AES_128_GCM_SHA256 { return "TLS_AES_128_GCM_SHA256"; }
+    if cipher == TLS_AES_256_GCM_SHA384 { return "TLS_AES_256_GCM_SHA384"; }
+    if cipher == TLS_CHACHA20_POLY1305_SHA256 { return "TLS_CHACHA20_POLY1305_SHA256"; }
+    return "UNKNOWN";
+}
+
+/// Returns transcript/HKDF hash length (32 for SHA-256, 48 for SHA-384), or 0 if unsupported.
+pub fn tlsCipherHashLen(int cipher) => int {
+    if cipher == TLS_AES_128_GCM_SHA256 || cipher == TLS_CHACHA20_POLY1305_SHA256 { return 32; }
+    if cipher == TLS_AES_256_GCM_SHA384 { return 48; }
+    return 0;
+}
+
+/// Returns AEAD key length in bytes (16 or 32), or 0 if unsupported.
+pub fn tlsCipherKeyLen(int cipher) => int {
+    if cipher == TLS_AES_128_GCM_SHA256 { return 16; }
+    if cipher == TLS_AES_256_GCM_SHA384 || cipher == TLS_CHACHA20_POLY1305_SHA256 { return 32; }
+    return 0;
+}
+
+pub fn tlsIsSupportedCipher(int cipher) => bool => tlsCipherHashLen(cipher) > 0;
+
+pub fn tlsIsSupportedGroup(int group) => bool {
+    return group == TLS_GROUP_X25519 || group == TLS_GROUP_SECP256R1 || group == TLS_GROUP_SECP384R1;
+}
+
+/// Writes the 32-byte RFC 8446 §4.1.3 HelloRetryRequest special random into `out32`.
+pub fn tlsWriteHrrRandom(*u8 out32) => void {
+    // SHA-256("HelloRetryRequest")
+    out32[0] = 0xCF; out32[1] = 0x21; out32[2] = 0xAD; out32[3] = 0x74;
+    out32[4] = 0xE5; out32[5] = 0x9A; out32[6] = 0x61; out32[7] = 0x11;
+    out32[8] = 0xBE; out32[9] = 0x1D; out32[10] = 0x8C; out32[11] = 0x02;
+    out32[12] = 0x1E; out32[13] = 0x65; out32[14] = 0xB8; out32[15] = 0x91;
+    out32[16] = 0xC2; out32[17] = 0xA2; out32[18] = 0x11; out32[19] = 0x16;
+    out32[20] = 0x7A; out32[21] = 0xBB; out32[22] = 0x8C; out32[23] = 0x5E;
+    out32[24] = 0x07; out32[25] = 0x9E; out32[26] = 0x09; out32[27] = 0xE2;
+    out32[28] = 0xC8; out32[29] = 0xA8; out32[30] = 0x33; out32[31] = 0x9C;
+}
+
+pub fn tlsIsHrrRandom(*u8 r32) => bool {
+    *u8 expected = allocZeroed<u8>(32);
+    if expected == null { return false; }
+    tlsWriteHrrRandom(expected);
+    bool eq = zx_core::ctEqualRaw(r32, expected, 32);
+    free(expected);
+    return eq;
+}
+
+/// Checks RFC 8446 §4.1.3 downgrade sentinels in `serverRandom[24..32)`.
+pub fn tlsHasDowngradeSentinel(*u8 r32) => bool {
+    // "DOWNGRD\x01" (TLS 1.2) or "DOWNGRD\x00" (TLS 1.1 or below).
+    return (r32[24] as int) == 0x44
+        && (r32[25] as int) == 0x4F
+        && (r32[26] as int) == 0x57
+        && (r32[27] as int) == 0x4E
+        && (r32[28] as int) == 0x47
+        && (r32[29] as int) == 0x52
+        && (r32[30] as int) == 0x44
+        && ((r32[31] as int) == 0x01 || (r32[31] as int) == 0x00);
+}
+
+// =========================================================================
+// ByteBuf encoding helpers (big-endian u16 / u24)
+// =========================================================================
+
+pub fn tlsPushU16(*ByteBuf b, int v) => bool {
+    if match b.pushByte(((v >> 8) & 0xFF) as u8) { Ok(_) => false, Err(_) => true } { return false; }
+    return match b.pushByte((v & 0xFF) as u8) { Ok(_) => true, Err(_) => false };
+}
+
+pub fn tlsPushU24(*ByteBuf b, int v) => bool {
+    if match b.pushByte(((v >> 16) & 0xFF) as u8) { Ok(_) => false, Err(_) => true } { return false; }
+    if match b.pushByte(((v >> 8) & 0xFF) as u8) { Ok(_) => false, Err(_) => true } { return false; }
+    return match b.pushByte((v & 0xFF) as u8) { Ok(_) => true, Err(_) => false };
+}
+
+pub fn tlsReadU24Be(*u8 p) => int {
+    return ((p[0] as int) << 16) | ((p[1] as int) << 8) | (p[2] as int);
+}
+
+pub fn tlsPatchU16(*ByteBuf b, int off, int v) => void {
+    b.data[off] = ((v >> 8) & 0xFF) as u8;
+    b.data[off + 1] = (v & 0xFF) as u8;
+}
+
+pub fn tlsPatchU24(*ByteBuf b, int off, int v) => void {
+    b.data[off] = ((v >> 16) & 0xFF) as u8;
+    b.data[off + 1] = ((v >> 8) & 0xFF) as u8;
+    b.data[off + 2] = (v & 0xFF) as u8;
+}
+
+/// Wraps `body` in a 4-byte TLS handshake header (`msgType || uint24(body.len)`).
+pub fn tlsWrapHandshake(int msgType, *ByteBuf body, *ByteBuf out) => bool {
+    if out == null { return false; }
+    int bLen = if body != null { body.len } else { 0 };
+    if match out.pushByte((msgType & 0xFF) as u8) { Ok(_) => false, Err(_) => true } { return false; }
+    if !tlsPushU24(out, bLen) { return false; }
+    if bLen > 0 {
+        return match out.pushBytes(body.data, bLen) { Ok(_) => true, Err(_) => false };
+    }
+    return true;
+}
+
+// =========================================================================
+// Hash / HMAC / HKDF dispatchers for SHA-256 and SHA-384
+// =========================================================================
+
+pub fn tlsHashRaw(int cipher, *u8 data, int len, *u8 out) => bool {
+    int hLen = tlsCipherHashLen(cipher);
+    if hLen == 32 {
+        return match zx_crypto::sha256Raw(data, len, out) { Ok(_) => true, Err(_) => false };
+    }
+    if hLen == 48 {
+        return match zx_crypto::sha384Raw(data, len, out) { Ok(_) => true, Err(_) => false };
+    }
+    return false;
+}
+
+pub fn tlsHmacRaw(int cipher, *u8 key, int keyLen, *u8 msg, int msgLen, *u8 out) => bool {
+    int hLen = tlsCipherHashLen(cipher);
+    if hLen == 32 {
+        return match zx_crypto::hmacSha256Raw(key, keyLen, msg, msgLen, out) { Ok(_) => true, Err(_) => false };
+    }
+    if hLen == 48 {
+        return match zx_crypto::hmacSha384Raw(key, keyLen, msg, msgLen, out) { Ok(_) => true, Err(_) => false };
+    }
+    return false;
+}
+
+pub fn tlsHkdfExtract(int cipher, *u8 salt, int saltLen, *u8 ikm, int ikmLen, *u8 outPrk) => bool {
+    int hLen = tlsCipherHashLen(cipher);
+    if hLen == 32 {
+        return match zx_crypto::hkdfSha256ExtractRaw(salt, saltLen, ikm, ikmLen, outPrk) { Ok(_) => true, Err(_) => false };
+    }
+    if hLen == 48 {
+        return match zx_crypto::hkdfSha384ExtractRaw(salt, saltLen, ikm, ikmLen, outPrk) { Ok(_) => true, Err(_) => false };
+    }
+    return false;
+}
+
+pub fn tlsHkdfExpand(int cipher, *u8 prk, *u8 info, int infoLen, *u8 outOkm, int okmLen) => bool {
+    int hLen = tlsCipherHashLen(cipher);
+    if hLen == 32 {
+        return match zx_crypto::hkdfSha256ExpandRaw(prk, info, infoLen, outOkm, okmLen) { Ok(_) => true, Err(_) => false };
+    }
+    if hLen == 48 {
+        return match zx_crypto::hkdfSha384ExpandRaw(prk, info, infoLen, outOkm, okmLen) { Ok(_) => true, Err(_) => false };
+    }
+    return false;
+}
+
+/// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)`.
+pub fn tlsHkdfExpandLabel(int cipher, *u8 secret, str label, *u8 context, int ctxLen, *u8 out, int outLen) => bool {
+    int fullLabelLen = 6 + label.len;
+    if fullLabelLen > 255 || ctxLen < 0 || ctxLen > 255 || outLen < 0 {
+        return false;
+    }
+    ByteBuf info = ByteBuf();
+    if !tlsPushU16(&info, outLen) { return false; }
+    if match info.pushByte(fullLabelLen as u8) { Ok(_) => false, Err(_) => true } { return false; }
+    if match info.pushStr("tls13 ") { Ok(_) => false, Err(_) => true } { return false; }
+    if match info.pushStr(label) { Ok(_) => false, Err(_) => true } { return false; }
+    if match info.pushByte(ctxLen as u8) { Ok(_) => false, Err(_) => true } { return false; }
+    if ctxLen > 0 {
+        if match info.pushBytes(context, ctxLen) { Ok(_) => false, Err(_) => true } { return false; }
+    }
+    return tlsHkdfExpand(cipher, secret, info.data, info.len, out, outLen);
+}
+
+/// RFC 8446 §7.1 `Derive-Secret(Secret, Label, TranscriptHash)`.
+pub fn tlsDeriveSecret(int cipher, *u8 secret, str label, *u8 transcriptHash, *u8 out) => bool {
+    int hLen = tlsCipherHashLen(cipher);
+    if hLen <= 0 { return false; }
+    return tlsHkdfExpandLabel(cipher, secret, label, transcriptHash, hLen, out, hLen);
+}
+
+/// Replaces transcript buffer with synthetic `message_hash` per RFC 8446 §4.4.1 (for HRR).
+pub fn tlsReplaceTranscriptWithMessageHash(int cipher, *ByteBuf transcript) => bool {
+    int hLen = tlsCipherHashLen(cipher);
+    if hLen <= 0 || transcript == null { return false; }
+    *u8 ch1Hash = allocZeroed<u8>(48);
+    if ch1Hash == null { return false; }
+    bool ok = tlsHashRaw(cipher, transcript.data, transcript.len, ch1Hash);
+    if ok {
+        transcript.clear();
+        ok = match transcript.pushByte(TLS_HT_MESSAGE_HASH as u8) { Ok(_) => true, Err(_) => false }
+            && tlsPushU24(transcript, hLen)
+            && match transcript.pushBytes(ch1Hash, hLen) { Ok(_) => true, Err(_) => false };
+    }
+    zx_core::ctZeroRaw(ch1Hash, 48);
+    free(ch1Hash);
+    return ok;
+}
+
+pub fn tlsComputeKeyIv(int cipher, *u8 trafficSecret, *u8 outKey, *u8 outIv12) => bool {
+    int kLen = tlsCipherKeyLen(cipher);
+    if kLen <= 0 { return false; }
+    return tlsHkdfExpandLabel(cipher, trafficSecret, "key", null, 0, outKey, kLen)
+        && tlsHkdfExpandLabel(cipher, trafficSecret, "iv", null, 0, outIv12, 12);
+}
+
+pub fn tlsComputeFinishedKey(int cipher, *u8 baseTrafficSecret, *u8 outKey) => bool {
+    int hLen = tlsCipherHashLen(cipher);
+    if hLen <= 0 { return false; }
+    return tlsHkdfExpandLabel(cipher, baseTrafficSecret, "finished", null, 0, outKey, hLen);
+}
+
+pub fn tlsComputeVerifyData(int cipher, *u8 baseTrafficSecret, *u8 transcriptHash, *u8 outVerifyData) => bool {
+    int hLen = tlsCipherHashLen(cipher);
+    if hLen <= 0 { return false; }
+    *u8 finKey = allocZeroed<u8>(48);
+    if finKey == null { return false; }
+    bool ok = tlsComputeFinishedKey(cipher, baseTrafficSecret, finKey)
+        && tlsHmacRaw(cipher, finKey, hLen, transcriptHash, hLen, outVerifyData);
+    zx_core::ctZeroRaw(finKey, 48);
+    free(finKey);
+    return ok;
+}
+
+pub fn tlsNextTrafficSecret(int cipher, *u8 currentSecret, *u8 outNext) => bool {
+    int hLen = tlsCipherHashLen(cipher);
+    if hLen <= 0 { return false; }
+    return tlsHkdfExpandLabel(cipher, currentSecret, "traffic upd", null, 0, outNext, hLen);
+}
+
+/// Builds the 64-space + context + NUL + transcriptHash payload for TLS 1.3 CertificateVerify.
+pub fn tlsBuildCertVerifyContent(str ctxStr, *u8 transcriptHash, int hLen, *ByteBuf out) => bool {
+    if out == null || transcriptHash == null || hLen <= 0 { return false; }
+    out.clear();
+    int i = 0;
+    while i < 64 {
+        if match out.pushByte(0x20) { Ok(_) => false, Err(_) => true } { return false; }
+        i += 1;
+    }
+    if match out.pushStr(ctxStr) { Ok(_) => false, Err(_) => true } { return false; }
+    if match out.pushByte(0x00) { Ok(_) => false, Err(_) => true } { return false; }
+    return match out.pushBytes(transcriptHash, hLen) { Ok(_) => true, Err(_) => false };
+}
+
+/// Holds RFC 8446 §7.1 derived secrets with automatic zeroization in `~TlsKeySchedule()`.
+pub class TlsKeySchedule {
+    pub int cipher;
+    pub int hashLen;
+    pub *u8 earlySecret;
+    pub *u8 handshakeSecret;
+    pub *u8 masterSecret;
+    pub *u8 clientHsSecret;
+    pub *u8 serverHsSecret;
+    pub *u8 clientAppSecret;
+    pub *u8 serverAppSecret;
+    private *u8 emptyHash;
+    private *u8 zeros;
+    private bool ready;
+
+    pub TlsKeySchedule() {
+        this.cipher = 0;
+        this.hashLen = 0;
+        this.earlySecret = allocZeroed<u8>(48);
+        this.handshakeSecret = allocZeroed<u8>(48);
+        this.masterSecret = allocZeroed<u8>(48);
+        this.clientHsSecret = allocZeroed<u8>(48);
+        this.serverHsSecret = allocZeroed<u8>(48);
+        this.clientAppSecret = allocZeroed<u8>(48);
+        this.serverAppSecret = allocZeroed<u8>(48);
+        this.emptyHash = allocZeroed<u8>(48);
+        this.zeros = allocZeroed<u8>(48);
+        this.ready = this.earlySecret != null && this.handshakeSecret != null
+            && this.masterSecret != null && this.clientHsSecret != null
+            && this.serverHsSecret != null && this.clientAppSecret != null
+            && this.serverAppSecret != null && this.emptyHash != null && this.zeros != null;
+    }
+
+    ~TlsKeySchedule() {
+        this.wipe();
+        if this.earlySecret != null { free(this.earlySecret); this.earlySecret = null; }
+        if this.handshakeSecret != null { free(this.handshakeSecret); this.handshakeSecret = null; }
+        if this.masterSecret != null { free(this.masterSecret); this.masterSecret = null; }
+        if this.clientHsSecret != null { free(this.clientHsSecret); this.clientHsSecret = null; }
+        if this.serverHsSecret != null { free(this.serverHsSecret); this.serverHsSecret = null; }
+        if this.clientAppSecret != null { free(this.clientAppSecret); this.clientAppSecret = null; }
+        if this.serverAppSecret != null { free(this.serverAppSecret); this.serverAppSecret = null; }
+        if this.emptyHash != null { free(this.emptyHash); this.emptyHash = null; }
+        if this.zeros != null { free(this.zeros); this.zeros = null; }
+        this.ready = false;
+    }
+
+    pub fn wipe() => void {
+        zx_core::ctZeroRaw(this.earlySecret, 48);
+        zx_core::ctZeroRaw(this.handshakeSecret, 48);
+        zx_core::ctZeroRaw(this.masterSecret, 48);
+        zx_core::ctZeroRaw(this.clientHsSecret, 48);
+        zx_core::ctZeroRaw(this.serverHsSecret, 48);
+        zx_core::ctZeroRaw(this.clientAppSecret, 48);
+        zx_core::ctZeroRaw(this.serverAppSecret, 48);
+        zx_core::ctZeroRaw(this.emptyHash, 48);
+    }
+
+    /// Stage 1: initializes Early Secret (no PSK: IKM = zeros).
+    pub fn initEarly(int cipher) => bool {
+        if !this.ready { return false; }
+        int hLen = tlsCipherHashLen(cipher);
+        if hLen <= 0 { return false; }
+        this.cipher = cipher;
+        this.hashLen = hLen;
+        this.wipe();
+        return tlsHashRaw(cipher, null, 0, this.emptyHash)
+            && tlsHkdfExtract(cipher, this.zeros, hLen, this.zeros, hLen, this.earlySecret);
+    }
+
+    /// Stage 2: derives Handshake Secret and client/server handshake traffic secrets.
+    pub fn deriveHandshake(*u8 dheSecret, int dheLen, *u8 chToShHash) => bool {
+        if !this.ready || this.hashLen <= 0 || dheSecret == null || chToShHash == null { return false; }
+        *u8 derived = allocZeroed<u8>(48);
+        if derived == null { return false; }
+        bool ok = tlsDeriveSecret(this.cipher, this.earlySecret, "derived", this.emptyHash, derived)
+            && tlsHkdfExtract(this.cipher, derived, this.hashLen, dheSecret, dheLen, this.handshakeSecret)
+            && tlsDeriveSecret(this.cipher, this.handshakeSecret, "c hs traffic", chToShHash, this.clientHsSecret)
+            && tlsDeriveSecret(this.cipher, this.handshakeSecret, "s hs traffic", chToShHash, this.serverHsSecret);
+        zx_core::ctZeroRaw(derived, 48);
+        free(derived);
+        return ok;
+    }
+
+    /// Stage 3: derives Master Secret and client/server application traffic secrets.
+    pub fn deriveMaster(*u8 chToSfHash) => bool {
+        if !this.ready || this.hashLen <= 0 || chToSfHash == null { return false; }
+        *u8 derived = allocZeroed<u8>(48);
+        if derived == null { return false; }
+        bool ok = tlsDeriveSecret(this.cipher, this.handshakeSecret, "derived", this.emptyHash, derived)
+            && tlsHkdfExtract(this.cipher, derived, this.hashLen, this.zeros, this.hashLen, this.masterSecret)
+            && tlsDeriveSecret(this.cipher, this.masterSecret, "c ap traffic", chToSfHash, this.clientAppSecret)
+            && tlsDeriveSecret(this.cipher, this.masterSecret, "s ap traffic", chToSfHash, this.serverAppSecret);
+        zx_core::ctZeroRaw(derived, 48);
+        free(derived);
+        return ok;
+    }
+}

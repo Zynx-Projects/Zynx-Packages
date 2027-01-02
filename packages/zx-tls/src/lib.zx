@@ -1,0 +1,53 @@
+//! Official Zynx Pure-Zynx TLS 1.3 Library (`zx-tls` 0.1.0).
+//!
+//! Strictly TLS 1.3 (RFC 8446) — no legacy TLS 1.2 / SSL fallback.
+//! - Cipher suites: `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`
+//! - Key exchange groups: `x25519`, `secp256r1`, `secp384r1` + `HelloRetryRequest`
+//! - Signature schemes: `ed25519`, `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `rsa_pss_rsae_sha256/384/512`
+//! - Includes both TLS 1.3 Client (`TlsConfig`) and minimal Server (`TlsServerConfig`).
+//!
+//! Security notice: pure-Zynx reference implementation; has NOT undergone an independent
+//! third-party cryptographic audit. Constant-time helpers express source-level intent only.
+//!
+//! Quickstart:
+//! ```zynx
+//! import "zx-core" as zx_core;
+//! import "zx-tls" as zx_tls;
+//!
+//! TlsConfig cfg = TlsConfig();
+//! TlsStream tls = TlsStream();
+//! tls.connect("example.com:443", &cfg);
+//! tls.sendAll("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+//! ByteBuf body = ByteBuf();
+//! tls.readAll(&body, 1048576);
+//! ```
+
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+import "zx-crypto" as zx_crypto;
+import "zx-x509" as zx_x509;
+import "zx-net" as zx_net;
+import "./keyschedule";
+import "./record";
+import "./handshake_client";
+import "./handshake_server";
+import "./stream";
+
+/// Returns a static human-readable message for a `TlsError` (no `str_free` needed).
+pub fn tlsErrorMsg(TlsError e) => str => tlsErrorMessage(e);
+
+/// Returns the RFC 8446 cipher suite name for a numeric cipher suite ID.
+pub fn cipherSuiteName(int cipher) => str => tlsCipherSuiteName(cipher);
+
+/// Convenience helper connecting `outStream` to `"host:port"` (default port 443) over TLS 1.3.
+pub fn tlsConnect(str endpoint, *TlsConfig cfg, *TlsStream outStream) => Result<int, TlsError> {
+    if outStream == null { return Result::Err(TlsError::InvalidInput); }
+    return outStream.connect(endpoint, cfg);
+}
+
+/// Convenience helper wrapping an accepted `NetStream` with a TLS 1.3 server handshake.
+pub fn tlsAccept(*NetStream clientNet, *TlsServerConfig cfg, *TlsStream outStream) => Result<int, TlsError> {
+    if outStream == null { return Result::Err(TlsError::InvalidInput); }
+    return outStream.accept(clientNet, cfg);
+}

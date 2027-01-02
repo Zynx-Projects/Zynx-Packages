@@ -1,0 +1,224 @@
+//! High-level RAII `TlsStream` wrapping `NetStream` or any `ByteTransport`.
+
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+import "zx-net" as zx_net;
+import "./keyschedule";
+import "./record";
+import "./handshake_client";
+import "./handshake_server";
+
+/// Encrypted TLS 1.3 bidirectional stream with RAII cleanup and `close_notify`.
+pub class TlsStream {
+    private *NetStream ownedNet;
+    private TlsRecordLayer rec;
+    private ByteBuf alpnBuf;
+    private ByteBuf lineBuf;
+    private int linePos;
+    private int cipherVal;
+    private bool openVal;
+
+    pub TlsStream() {
+        this.ownedNet = null;
+        this.rec = TlsRecordLayer();
+        this.alpnBuf = ByteBuf();
+        this.lineBuf = ByteBuf();
+        this.linePos = 0;
+        this.cipherVal = 0;
+        this.openVal = false;
+    }
+
+    ~TlsStream() {
+        this.close();
+    }
+
+    pub fn isOpen() => bool => this.openVal;
+    pub fn negotiatedCipher() => int => this.cipherVal;
+    pub fn negotiatedCipherName() => str => tlsCipherSuiteName(this.cipherVal);
+    pub fn negotiatedAlpn() => str {
+        if this.alpnBuf.data == null || this.alpnBuf.len == 0 { return ""; }
+        return str_from_parts(this.alpnBuf.data, this.alpnBuf.len);
+    }
+    pub fn setTimeoutMs(int ms) => void { this.rec.timeoutMs = ms; }
+
+    /// Connects TCP to `"example.com:443"` (default port 443) and completes a TLS 1.3 handshake.
+    pub fn connect(str endpoint, *TlsConfig cfg) => Result<int, TlsError> {
+        this.close();
+        if cfg == null { return Result::Err(TlsError::InvalidInput); }
+        Endpoint ep = Endpoint();
+        match parseEndpointDefault(endpoint, 443, &ep) {
+            Ok(_) => {},
+            Err(_) => { return Result::Err(TlsError::InvalidInput); },
+        }
+        *NetStream ns = new NetStream();
+        if ns == null { return Result::Err(TlsError::OutOfMemory); }
+        ByteBuf formatted = ByteBuf();
+        ep.formatInto(&formatted);
+        match ns.connect(str_from_parts(formatted.data, formatted.len), cfg.timeoutMs) {
+            Ok(_) => {},
+            Err(_) => { delete ns; return Result::Err(TlsError::IoFailed); },
+        }
+        this.ownedNet = ns;
+        this.rec.bind(ns.asTransport(), cfg.timeoutMs, false);
+        match tlsClientHandshake(&this.rec, cfg, ep.host(), &this.alpnBuf, &this.cipherVal) {
+            Ok(_) => { this.openVal = true; return Result::Ok(0); },
+            Err(e) => { this.close(); return Result::Err(e); },
+        }
+    }
+
+    /// Performs a TLS 1.3 client handshake over an arbitrary `ByteTransport` (e.g. `NetStream` or `MemPipe`).
+    pub fn wrapClient(ByteTransport tr, str hostname, *TlsConfig cfg) => Result<int, TlsError> {
+        this.close();
+        if cfg == null { return Result::Err(TlsError::InvalidInput); }
+        this.rec.bind(tr, cfg.timeoutMs, false);
+        match tlsClientHandshake(&this.rec, cfg, hostname, &this.alpnBuf, &this.cipherVal) {
+            Ok(_) => { this.openVal = true; return Result::Ok(0); },
+            Err(e) => { this.rec.wipeSecrets(); return Result::Err(e); },
+        }
+    }
+
+    /// Performs a TLS 1.3 server handshake over an accepted `NetStream` (caller retains or hands ownership via `takeNet`).
+    pub fn accept(*NetStream clientNet, *TlsServerConfig cfg) => Result<int, TlsError> {
+        this.close();
+        if clientNet == null || cfg == null { return Result::Err(TlsError::InvalidInput); }
+        this.rec.bind(clientNet.asTransport(), cfg.timeoutMs, true);
+        match tlsServerHandshake(&this.rec, cfg, &this.alpnBuf, &this.cipherVal) {
+            Ok(_) => { this.openVal = true; return Result::Ok(0); },
+            Err(e) => { this.rec.wipeSecrets(); return Result::Err(e); },
+        }
+    }
+
+    /// Performs a TLS 1.3 server handshake over an arbitrary `ByteTransport`.
+    pub fn wrapServer(ByteTransport tr, *TlsServerConfig cfg) => Result<int, TlsError> {
+        this.close();
+        if cfg == null { return Result::Err(TlsError::InvalidInput); }
+        this.rec.bind(tr, cfg.timeoutMs, true);
+        match tlsServerHandshake(&this.rec, cfg, &this.alpnBuf, &this.cipherVal) {
+            Ok(_) => { this.openVal = true; return Result::Ok(0); },
+            Err(e) => { this.rec.wipeSecrets(); return Result::Err(e); },
+        }
+    }
+
+    pub fn sendAllRaw(*u8 ptr, int len) => Result<int, TlsError> {
+        if !this.openVal { return Result::Err(TlsError::Closed); }
+        return this.rec.writeAppData(ptr, len);
+    }
+
+    pub fn sendAll(str s) => Result<int, TlsError> {
+        return this.sendAllRaw(s.ptr, s.len);
+    }
+
+    /// Reads decrypted bytes (`Ok(0)` only on clean authenticated `close_notify`).
+    pub fn recvSomeRaw(*u8 buf, int maxLen) => Result<int, TlsError> {
+        if !this.openVal { return Result::Err(TlsError::Closed); }
+        if buf == null || maxLen <= 0 { return Result::Err(TlsError::InvalidInput); }
+        if this.linePos < this.lineBuf.len {
+            int avail = this.lineBuf.len - this.linePos;
+            int take = if avail < maxLen { avail } else { maxLen };
+            copy_bytes(buf, &this.lineBuf.data[this.linePos], take);
+            this.linePos += take;
+            if this.linePos >= this.lineBuf.len {
+                this.lineBuf.clear();
+                this.linePos = 0;
+            }
+            return Result::Ok(take);
+        }
+        return this.rec.readAppData(buf, maxLen);
+    }
+
+    pub fn recvExact(*u8 buf, int need) => Result<int, TlsError> {
+        if need == 0 { return Result::Ok(0); }
+        if buf == null || need < 0 { return Result::Err(TlsError::InvalidInput); }
+        int got = 0;
+        while got < need {
+            int n = match this.recvSomeRaw(&buf[got], need - got) {
+                Ok(v) => v,
+                Err(e) => { return Result::Err(e); },
+            };
+            if n == 0 { return Result::Err(TlsError::UnexpectedEof); }
+            got += n;
+        }
+        return Result::Ok(got);
+    }
+
+    pub fn readLine(*ByteBuf out, int maxBytes) => Result<bool, TlsError> {
+        if !this.openVal { return Result::Err(TlsError::Closed); }
+        if out == null || maxBytes <= 0 { return Result::Err(TlsError::InvalidInput); }
+        out.clear();
+        *u8 tmp = alloc(4096);
+        if tmp == null { return Result::Err(TlsError::OutOfMemory); }
+        bool sawAny = false;
+        loop {
+            while this.linePos < this.lineBuf.len {
+                u8 ch = this.lineBuf.data[this.linePos];
+                this.linePos += 1;
+                sawAny = true;
+                if ch == 10 {
+                    if this.linePos >= this.lineBuf.len { this.lineBuf.clear(); this.linePos = 0; }
+                    if out.len > 0 && out.data[out.len - 1] == 13 { out.len -= 1; }
+                    free(tmp);
+                    return Result::Ok(true);
+                }
+                if out.len >= maxBytes { free(tmp); return Result::Err(TlsError::RecordTooLarge); }
+                match out.pushByte(ch) { Ok(_) => {}, Err(_) => { free(tmp); return Result::Err(TlsError::OutOfMemory); }, }
+            }
+            this.lineBuf.clear();
+            this.linePos = 0;
+            int n = match this.rec.readAppData(tmp, 4096) {
+                Ok(v) => v,
+                Err(e) => { free(tmp); return Result::Err(e); },
+            };
+            if n == 0 { free(tmp); return Result::Ok(sawAny); }
+            match this.lineBuf.pushBytes(tmp, n) {
+                Ok(_) => {},
+                Err(_) => { free(tmp); return Result::Err(TlsError::OutOfMemory); },
+            }
+        }
+    }
+
+    pub fn readAll(*ByteBuf out, int maxBytes) => Result<int, TlsError> {
+        if out == null || maxBytes < 0 { return Result::Err(TlsError::InvalidInput); }
+        out.clear();
+        *u8 tmp = alloc(8192);
+        if tmp == null { return Result::Err(TlsError::OutOfMemory); }
+        loop {
+            int n = match this.recvSomeRaw(tmp, 8192) {
+                Ok(v) => v,
+                Err(e) => { free(tmp); return Result::Err(e); },
+            };
+            if n == 0 { break; }
+            if n > maxBytes - out.len { free(tmp); return Result::Err(TlsError::RecordTooLarge); }
+            match out.pushBytes(tmp, n) {
+                Ok(_) => {},
+                Err(_) => { free(tmp); return Result::Err(TlsError::OutOfMemory); },
+            }
+        }
+        free(tmp);
+        return Result::Ok(out.len);
+    }
+
+    /// Triggers a post-handshake TLS 1.3 `KeyUpdate` (RFC 8446 §4.6.3).
+    pub fn sendKeyUpdate(bool requestPeerUpdate) => Result<int, TlsError> {
+        if !this.openVal { return Result::Err(TlsError::Closed); }
+        return this.rec.sendKeyUpdate(requestPeerUpdate);
+    }
+
+    /// Sends authenticated `close_notify`, closes owned transport (if any), and zeroizes secrets.
+    pub fn close() => void {
+        if this.openVal {
+            this.rec.sendCloseNotify();
+        }
+        this.openVal = false;
+        this.rec.wipeSecrets();
+        if this.ownedNet != null {
+            this.ownedNet.close();
+            delete this.ownedNet;
+            this.ownedNet = null;
+        }
+        this.lineBuf.clear();
+        this.linePos = 0;
+        this.alpnBuf.clear();
+        this.cipherVal = 0;
+    }
+}

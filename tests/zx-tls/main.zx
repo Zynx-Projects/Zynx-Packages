@@ -1,0 +1,277 @@
+import "std/console";
+import "std/core/mem";
+import "std/core/result";
+import "std/sync/thread";
+import "std/time/time";
+import "zx-core" as zx_core;
+import "zx-crypto" as zx_crypto;
+import "zx-net" as zx_net;
+import "zx-tls" as zx_tls;
+
+val str TEST_CA_PEM = "-----BEGIN CERTIFICATE-----\nMIH6MIGtoAMCAQICAQEwBQYDK2VwMBsxGTAXBgNVBAMMEFp5bnggVExTIFRlc3Qg\nQ0EwHhcNMjYwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjAbMRkwFwYDVQQDDBBa\neW54IFRMUyBUZXN0IENBMCowBQYDK2VwAyEAwaZJQCzHPt64ySBeQ1M8MUCxa0wp\nFAtNQ8163EK8D/2jFjAUMBIGA1UdEwEB/wQIMAYBAf8CAQEwBQYDK2VwA0EAm80J\nMSspEUbPV8SQsbvGk5dTmJtLVc0FBk3AvrNu9EcWnAn576Qok8S9SZ/Mlrff5+/7\nmuNZd/a1i3pPsHvhDQ==\n-----END CERTIFICATE-----\n";
+val str TEST_ED_CERT = "-----BEGIN CERTIFICATE-----\nMIIBKTCB3KADAgECAgIBwDAFBgMrZXAwGzEZMBcGA1UEAwwQWnlueCBUTFMgVGVz\ndCBDQTAeFw0yNjAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMBIxEDAOBgNVBAMM\nB2VkMjU1MTkwKjAFBgMrZXADIQBOjegjsOtUtaNT/L1GAfXrRfJ8YKvMa0RV6PrD\n12xwVaNNMEswDAYDVR0TAQH/BAIwADA7BgNVHREENDAygg10bHMuenlueC50ZXN0\ngglsb2NhbGhvc3SHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAEwBQYDK2VwA0EA/4ln\naJ7Qr0EwMePBcoYu64IIJCsL+0NUFUrjHEpgY560ijinhs9D4UkLMwhRsed0gHDw\nKrW431zKrFxNIYXWBQ==\n-----END CERTIFICATE-----\n";
+val str TEST_ED_KEY = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA3PeReclYPHngvyWNdrmeS+54jf0CEMgZ266we9SA96\n-----END PRIVATE KEY-----\n";
+val str TEST_P256_CERT = "-----BEGIN CERTIFICATE-----\nMIIBVTCCAQegAwIBAgIBIjAFBgMrZXAwGzEZMBcGA1UEAwwQWnlueCBUTFMgVGVz\ndCBDQTAeFw0yNjAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMA8xDTALBgNVBAMM\nBHAyNTYwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQDX3wZSPfJMhT49uq4Dr1I\nuDz4a4d4Wa0oPkGqEo210mAEylZOZvGYDppvw7Q1ZcsIXRhrFUWJRXg3rkj6V3dj\no00wSzAMBgNVHRMBAf8EAjAAMDsGA1UdEQQ0MDKCDXRscy56eW54LnRlc3SCCWxv\nY2FsaG9zdIcEfwAAAYcQAAAAAAAAAAAAAAAAAAAAATAFBgMrZXADQQBjmxdGO8+Q\nOMj0dJj1CLxjP3Z0HOaPFLoIbdmPOb+ljpCScimJKMRyTWUnAKEKwcd9ZBV/6k8o\nIcLnQbAA+7oG\n-----END CERTIFICATE-----\n";
+val str TEST_P256_KEY = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgGVUvZ3l5A3MErmvh\nkNFvqQCXRuDSnWW4at0tchVVApChRANCAAQDX3wZSPfJMhT49uq4Dr1IuDz4a4d4\nWa0oPkGqEo210mAEylZOZvGYDppvw7Q1ZcsIXRhrFUWJRXg3rkj6V3dj\n-----END PRIVATE KEY-----\n";
+val str TEST_P384_CERT = "-----BEGIN CERTIFICATE-----\nMIIBczCCASWgAwIBAgICAiowBQYDK2VwMBsxGTAXBgNVBAMMEFp5bnggVExTIFRl\nc3QgQ0EwHhcNMjYwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjAPMQ0wCwYDVQQD\nDARwMzg0MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEij8D/qhBYF/gayTBmcxZ+Lax\nNfb/FDzD1d04C5lPFqIGkpeKsxCrnNW6IkTfruYkxlg9OrJrbJetiSor3v47Boh2\nh5GlSVXy1X6outf/7Q4HK3AsqfdajLDG52ZULw4Fo00wSzAMBgNVHRMBAf8EAjAA\nMDsGA1UdEQQ0MDKCDXRscy56eW54LnRlc3SCCWxvY2FsaG9zdIcEfwAAAYcQAAAA\nAAAAAAAAAAAAAAAAATAFBgMrZXADQQBLjCq4Rc1PG1nI08YjIa9ElHG2ftODO+gp\npMy1Czldze95S0ysS3w0BQdONUL+M+0bZhScdkzTQ6rU+Bz9HsEN\n-----END CERTIFICATE-----\n";
+val str TEST_P384_KEY = "-----BEGIN PRIVATE KEY-----\nMIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDAhg2Xd4WeAGmnmkQ9f\nJFDv8G99nSbaTMtoe7xhkRyEC2IJ3M3oKgkdNiz74VGTtyChZANiAASKPwP+qEFg\nX+BrJMGZzFn4trE19v8UPMPV3TgLmU8WogaSl4qzEKuc1boiRN+u5iTGWD06smts\nl62JKive/jsGiHaHkaVJVfLVfqi61//tDgcrcCyp91qMsMbnZlQvDgU=\n-----END PRIVATE KEY-----\n";
+val str TEST_RSA_CERT = "-----BEGIN CERTIFICATE-----\nMIICJDCCAdagAwIBAgICAuwwBQYDK2VwMBsxGTAXBgNVBAMMEFp5bnggVExTIFRl\nc3QgQ0EwHhcNMjYwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjASMRAwDgYDVQQD\nDAdyc2EyMDQ4MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsFxo7T0I\n2zj3iWgNY//2VGflBtUYaKawCZCZGVH4Z0hTeTHcQcnaL19GaLBTLzsgEksdqqoD\nYBwZote3wuouUBV4XT9MjBAuvrhA6MNzbOXq9IcFQ0mZnksTeBc5GXahR7qId42k\nndce3xxZzmOari/ZY6HfGLh3ZRx76Wz6QBZOyKOzECyu1hz3Q2l6R1gb0hoXJRgy\nFaiuyOBa8IZcYhUHdrxG0iP5/RbTkapY3E6pLwD5v48hn1crD/VwG94GX+UD6rBt\nhjK30NPC6MDcFb7P10M36qRBfKrVmnDRzeNSXFH8jzrbCIGYZbeTy8hQD7NAA74s\nD6SKFsGkSwtmDQIDAQABo00wSzAMBgNVHRMBAf8EAjAAMDsGA1UdEQQ0MDKCDXRs\ncy56eW54LnRlc3SCCWxvY2FsaG9zdIcEfwAAAYcQAAAAAAAAAAAAAAAAAAAAATAF\nBgMrZXADQQAptRxS3uER6m9wBW80YcdOHtjUzZugUEKvA3ODdY9nPBwzGfGd2qhs\nGRpMcIl07NxeViJV6tS3kW5qlP+scY0H\n-----END CERTIFICATE-----\n";
+val str TEST_RSA_KEY = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCwXGjtPQjbOPeJ\naA1j//ZUZ+UG1RhoprAJkJkZUfhnSFN5MdxBydovX0ZosFMvOyASSx2qqgNgHBmi\n17fC6i5QFXhdP0yMEC6+uEDow3Ns5er0hwVDSZmeSxN4FzkZdqFHuoh3jaSd1x7f\nHFnOY5quL9ljod8YuHdlHHvpbPpAFk7Io7MQLK7WHPdDaXpHWBvSGhclGDIVqK7I\n4FrwhlxiFQd2vEbSI/n9FtORqljcTqkvAPm/jyGfVysP9XAb3gZf5QPqsG2GMrfQ\n08LowNwVvs/XQzfqpEF8qtWacNHN41JcUfyPOtsIgZhlt5PLyFAPs0ADviwPpIoW\nwaRLC2YNAgMBAAECggEAH/HtM6PNmd/8vo/xdP6lQO68xnsM+8/NrT3a7YIyi4rH\nS/mjGuuUMOaCG25s8u4zxfyDOCmpiNwuLJgEejLvBqSM898GX4yC2xsG7uKQYtZW\ns8pNQr3vLIQO177lId6iIhsAox8uBUU1G1bIUaErIIgcSXbFsXWgctkw/Lw3rCnQ\nssl1C7Qp38T+kHaWoSOD3ZyQAW9XSmU7y0kT+ZozkTLCvkM3FZQGsk0465UPT7/l\nFR8nOCida3k92KBfleuLtTDB5AOfyejrOzlOE1KvoYgoJr6w+hWCr5IMNDgchDRi\nW9Uz7/T2D1HVBVZQv33qcrgBtO+8A+bWx+mT0yiwpQKBgQDwoSCfoQLfh1M6jbxJ\nZdisl0Pp5XXrC+bBToFfzg1PjrsePodyXeKioPI6aOgL1FSN5xbFzZIRmvQaU2nk\nsUiLWjWCf4QCd+f1dAVPtIzNnQTqG9E47Z3gOuE6xynFyG0cwK6QYVgWF8QuPa3M\nwRteaTWny41FDdx0NFLJDjv8IwKBgQC7oFaXMaInCUlPNqeJ82pSdYygUf/76SlJ\nDdYZ78T0r4C6xIgg7bq5wTL0tSCFeKaGDLaiHWyg00TS+gtQR0HhZdAhwrIEwsFt\n44MuYD6aVqhksDwcV+lbsQE5592OT6triamYXODkjIHjMq8jJpEKOJAssmQp7nZc\nQclT8YPgDwKBgQCmkJJZjQXFHxJwpK3iDLrYdXjQTkK6qilYQ/RwEdzK5l0GSXhO\npUh9FHW4EugVUCwbcgwkbfEfeKhiFL1nTYSO2anSpFwHrWKGWIJYsv0IUxmUyB6i\njnDLR1ai7jwvKVbGIWZ0kL19xYPKEm3dHwrH5oH6nX8zfq3MTm/DtrO1CwKBgFPo\nr/Dr/IWSrJtlaOXT21/HPD3SjjWdn54RNwfgZ+e5uUtNa0e2qYQ7N8uiWUn3nBll\nBCRaHmOKOERWGMstIvRncP44MR7Z7mFzlw4dcsHZMXPeMPPICQ+9iDvaSwZC8Pml\n1hfSqazsfYYa+6IvtDuq8idbHFp4T6yQqzYEU6LXAoGBAJzBCXcMOBvYoZeV0lnT\nmJoHdAJMlM1qsWxg7FuN0Au881OPEQcrctH/PC543F2pZGIb03xznKgU/gN95X4A\n3hAyWrTH53hJw+Y4dNMKtJcwQqB2m834RKanSc9HnuJg9BH1OtWfd+MrCxemdR1k\nagb8DyJrXC+SJaEcBdGG0P8c\n-----END PRIVATE KEY-----\n";
+
+struct PipeWrap {
+    ByteTransport inner;
+    bool tamperApp;
+    bool tamperedOnce;
+}
+
+fn wrapRead(*u8 raw, *u8 dst, int maxLen, int timeoutMs) => int {
+    *PipeWrap w = raw as *PipeWrap;
+    int waited = 0;
+    int limit = if timeoutMs > 0 { timeoutMs } else { 5000 };
+    loop {
+        int n = w.inner.readFn(w.inner.ctx, dst, maxLen, timeoutMs);
+        if n != -2 { return n; }
+        if waited >= limit { return -2; }
+        sleep_ms(1);
+        waited += 1;
+    }
+}
+
+fn wrapWrite(*u8 raw, *u8 src, int len, int timeoutMs) => int {
+    *PipeWrap w = raw as *PipeWrap;
+    if w.tamperApp && !w.tamperedOnce && len > 22 && (src[0] as int) == 23 {
+        *u8 dup = alloc(len);
+        if dup != null {
+            copy_bytes(dup, src, len);
+            dup[len - 1] = ((dup[len - 1] as int) ^ 0x55) as u8;
+            w.tamperedOnce = true;
+            int r = w.inner.writeFn(w.inner.ctx, dup, len, timeoutMs);
+            free(dup);
+            return r;
+        }
+    }
+    return w.inner.writeFn(w.inner.ctx, src, len, timeoutMs);
+}
+
+fn wrapClose(*u8 raw) => void {
+    *PipeWrap w = raw as *PipeWrap;
+    w.inner.closeFn(w.inner.ctx);
+}
+
+fn wrapTransport(*PipeWrap w) => ByteTransport {
+    return ByteTransport { ctx: w as *u8, readFn: wrapRead, writeFn: wrapWrite, closeFn: wrapClose };
+}
+
+struct ServerJob {
+    ByteTransport tr;
+    *TlsServerConfig cfg;
+    int echoBytes;
+    bool keyUpdate;
+    bool tamperAfterHs;
+    bool dropWithoutCloseNotify;
+    bool ok;
+    int negotiatedCipher;
+    *PipeWrap pw;
+}
+
+fn serverWorker(*u8 raw) => void {
+    *ServerJob j = raw as *ServerJob;
+    j.ok = false;
+    TlsStream srv = TlsStream();
+    match srv.wrapServer(j.tr, j.cfg) {
+        Ok(_) => {},
+        Err(_) => { return; },
+    }
+    j.negotiatedCipher = srv.negotiatedCipher();
+    if j.echoBytes > 0 {
+        *u8 buf = allocZeroed<u8>(j.echoBytes);
+        if buf == null { return; }
+        match srv.recvExact(buf, j.echoBytes) {
+            Ok(_) => {},
+            Err(_) => { free(buf); return; },
+        }
+        if j.keyUpdate {
+            match srv.sendKeyUpdate(true) {
+                Ok(_) => {},
+                Err(_) => { free(buf); return; },
+            }
+        }
+        if j.tamperAfterHs && j.pw != null {
+            j.pw.tamperApp = true;
+        }
+        match srv.sendAllRaw(buf, j.echoBytes) {
+            Ok(_) => {},
+            Err(_) => { free(buf); return; },
+        }
+        free(buf);
+    }
+    if j.dropWithoutCloseNotify {
+        j.tr.closeFn(j.tr.ctx);
+        j.ok = true;
+        return;
+    }
+    srv.close();
+    j.tr.closeFn(j.tr.ctx);
+    j.ok = true;
+}
+
+fn expectHexEq(*u8 raw, int len, str hex) => bool {
+    *u8 exp = allocZeroed<u8>(len);
+    if exp == null { return false; }
+    bool ok = match zx_crypto::hexDecode(hex, sliceFromParts<u8>(exp, len)) {
+        Ok(n) => n == len && zx_core::ctEqualRaw(raw, exp, len),
+        Err(_) => false,
+    };
+    free(exp);
+    return ok;
+}
+
+fn runCase(
+    str certPem, str keyPem, int forceCipher, int forceHrrGroup, int clientGroup,
+    int payloadLen, bool doKeyUpdate, str host, bool expectFail, bool tamper, bool dropNoAlert
+) => int {
+    TlsServerConfig sc = TlsServerConfig();
+    match sc.loadCertAndKeyPem(certPem, keyPem) { Ok(_) => {}, Err(_) => { return 1; }, }
+    sc.addAlpn("http/1.1");
+    sc.setPreferredCipher(forceCipher);
+    sc.setForceHrrGroup(forceHrrGroup);
+    sc.setTimeoutMs(10000);
+
+    TlsConfig cc = TlsConfig();
+    match cc.addCaPemStr(TEST_CA_PEM) { Ok(_) => {}, Err(_) => { return 2; }, }
+    cc.addAlpn("h2");
+    cc.addAlpn("http/1.1");
+    cc.setPreferredGroup(clientGroup);
+    cc.setTimeoutMs(10000);
+
+    MemPipe pipe = MemPipe();
+    PipeWrap wa = PipeWrap { inner: pipe.endA(), tamperApp: false, tamperedOnce: false };
+    PipeWrap wb = PipeWrap { inner: pipe.endB(), tamperApp: false, tamperedOnce: false };
+
+    ServerJob job = ServerJob {
+        tr: wrapTransport(&wb), cfg: &sc, echoBytes: payloadLen,
+        keyUpdate: doKeyUpdate, tamperAfterHs: tamper, dropWithoutCloseNotify: dropNoAlert,
+        ok: false, negotiatedCipher: 0, pw: &wb,
+    };
+    Thread t = spawn_thread(serverWorker, (&job) as *u8);
+
+    TlsStream cli = TlsStream();
+    bool cliOk = match cli.wrapClient(wrapTransport(&wa), host, &cc) { Ok(_) => true, Err(_) => false };
+    if !cliOk {
+        wa.inner.closeFn(wa.inner.ctx);
+        join_thread(t);
+        return if expectFail { 0 } else { 3 };
+    }
+    if cli.negotiatedAlpn() != "http/1.1" {
+        cli.close(); wa.inner.closeFn(wa.inner.ctx); join_thread(t); return 4;
+    }
+    if forceCipher != 0 && cli.negotiatedCipher() != forceCipher {
+        cli.close(); wa.inner.closeFn(wa.inner.ctx); join_thread(t); return 5;
+    }
+
+    if payloadLen > 0 {
+        *u8 tx = allocZeroed<u8>(payloadLen);
+        *u8 rx = allocZeroed<u8>(payloadLen);
+        int i = 0;
+        while i < payloadLen { tx[i] = ((i * 37 + 11) & 0xFF) as u8; i += 1; }
+        bool sendOk = match cli.sendAllRaw(tx, payloadLen) { Ok(_) => true, Err(_) => false };
+        bool recvOk = sendOk && match cli.recvExact(rx, payloadLen) { Ok(_) => true, Err(_) => false };
+        if tamper {
+            free(tx); free(rx); cli.close(); wa.inner.closeFn(wa.inner.ctx); join_thread(t);
+            return if !recvOk { 0 } else { 6 };
+        }
+        if !recvOk || !zx_core::ctEqualRaw(tx, rx, payloadLen) {
+            free(tx); free(rx); cli.close(); wa.inner.closeFn(wa.inner.ctx); join_thread(t); return 7;
+        }
+        free(tx); free(rx);
+    }
+
+    if dropNoAlert {
+        *u8 extra = allocZeroed<u8>(16);
+        bool gotTruncErr = match cli.recvSomeRaw(extra, 16) {
+            Ok(_) => false,
+            Err(e) => match e { UnexpectedEof => true, _ => false },
+        };
+        free(extra);
+        wa.inner.closeFn(wa.inner.ctx);
+        join_thread(t);
+        return if gotTruncErr { 0 } else { 8 };
+    }
+
+    cli.close();
+    wa.inner.closeFn(wa.inner.ctx);
+    join_thread(t);
+    if expectFail { return 9; }
+    if !job.ok { return 10; }
+    return 0;
+}
+
+fn main() => int {
+    // 1. Key schedule vectors (RFC 8448 §3 / SHA-256 & SHA-384).
+    TlsKeySchedule ks = TlsKeySchedule();
+    if !ks.initEarly(TLS_AES_128_GCM_SHA256) { return 1; }
+    if !expectHexEq(ks.earlySecret, 32, "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a") { return 2; }
+    *u8 emptyH = allocZeroed<u8>(48);
+    *u8 der = allocZeroed<u8>(48);
+    *u8 k16 = allocZeroed<u8>(16);
+    *u8 iv12 = allocZeroed<u8>(12);
+    tlsHashRaw(TLS_AES_128_GCM_SHA256, null, 0, emptyH);
+    tlsDeriveSecret(TLS_AES_128_GCM_SHA256, ks.earlySecret, "derived", emptyH, der);
+    if !expectHexEq(der, 32, "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba") { return 3; }
+    tlsComputeKeyIv(TLS_AES_128_GCM_SHA256, ks.earlySecret, k16, iv12);
+    if !expectHexEq(k16, 16, "ebbf95bddc9e43bd09465c5516ab2d5f") { return 4; }
+    if !expectHexEq(iv12, 12, "a7bf78a10cf9feb156a93f7a") { return 5; }
+    if !ks.initEarly(TLS_AES_256_GCM_SHA384) { return 6; }
+    if !expectHexEq(ks.earlySecret, 48, "7ee8206f5570023e6dc7519eb1073bc4e791ad37b5c382aa10ba18e2357e716971f9362f2c2fe2a76bfd78dfec4ea9b5") { return 7; }
+    tlsHashRaw(TLS_AES_256_GCM_SHA384, null, 0, emptyH);
+    tlsDeriveSecret(TLS_AES_256_GCM_SHA384, ks.earlySecret, "derived", emptyH, der);
+    if !expectHexEq(der, 48, "1591dac5cbbf0330a4a84de9c753330e92d01f0a88214b4464972fd668049e93e52f2b16fad922fdc0584478428f282b") { return 8; }
+    free(emptyH); free(der); free(k16); free(iv12);
+
+    // 2. Downgrade sentinel check.
+    *u8 rnd = allocZeroed<u8>(32);
+    rnd[24] = 0x44; rnd[25] = 0x4F; rnd[26] = 0x57; rnd[27] = 0x4E;
+    rnd[28] = 0x47; rnd[29] = 0x52; rnd[30] = 0x44; rnd[31] = 0x01;
+    if !tlsHasDowngradeSentinel(rnd) { free(rnd); return 9; }
+    rnd[31] = 0x00;
+    if !tlsHasDowngradeSentinel(rnd) { free(rnd); return 10; }
+    rnd[31] = 0x02;
+    if tlsHasDowngradeSentinel(rnd) { free(rnd); return 11; }
+    free(rnd);
+
+    // 3. Cipher suites, curves, cert types, multi-record fragmentation, KeyUpdate, HRR.
+    int rc = 0;
+    rc = runCase(TEST_ED_CERT, TEST_ED_KEY, TLS_AES_128_GCM_SHA256, 0, TLS_GROUP_X25519, 25000, true, "tls.zynx.test", false, false, false);
+    if rc != 0 { println("FAIL case A"); return 20 + rc; }
+
+    rc = runCase(TEST_P256_CERT, TEST_P256_KEY, TLS_AES_256_GCM_SHA384, 0, TLS_GROUP_SECP256R1, 4096, false, "127.0.0.1", false, false, false);
+    if rc != 0 { println("FAIL case B"); return 40 + rc; }
+
+    rc = runCase(TEST_P384_CERT, TEST_P384_KEY, TLS_CHACHA20_POLY1305_SHA256, 0, TLS_GROUP_SECP384R1, 2048, false, "localhost", false, false, false);
+    if rc != 0 { println("FAIL case C"); return 60 + rc; }
+
+    // HelloRetryRequest: client offers x25519, server forces secp256r1 + cookie round-trip.
+    rc = runCase(TEST_ED_CERT, TEST_ED_KEY, TLS_AES_128_GCM_SHA256, TLS_GROUP_SECP256R1, TLS_GROUP_X25519, 512, false, "tls.zynx.test", false, false, false);
+    if rc != 0 { println("FAIL case HRR"); return 80 + rc; }
+
+    // RSA-2048 cert (RSA-PSS-RSAE-SHA256).
+    rc = runCase(TEST_RSA_CERT, TEST_RSA_KEY, TLS_AES_128_GCM_SHA256, 0, TLS_GROUP_X25519, 128, false, "tls.zynx.test", false, false, false);
+    if rc != 0 { println("FAIL case RSA"); return 100 + rc; }
+
+    // 4. Negative security tests: wrong hostname, tampered AEAD tag, truncation attack.
+    rc = runCase(TEST_ED_CERT, TEST_ED_KEY, TLS_AES_128_GCM_SHA256, 0, TLS_GROUP_X25519, 64, false, "evil.example", true, false, false);
+    if rc != 0 { println("FAIL wrong host"); return 120 + rc; }
+
+    rc = runCase(TEST_ED_CERT, TEST_ED_KEY, TLS_AES_128_GCM_SHA256, 0, TLS_GROUP_X25519, 64, false, "tls.zynx.test", false, true, false);
+    if rc != 0 { println("FAIL tamper"); return 140 + rc; }
+
+    rc = runCase(TEST_ED_CERT, TEST_ED_KEY, TLS_AES_128_GCM_SHA256, 0, TLS_GROUP_X25519, 64, false, "tls.zynx.test", false, false, true);
+    if rc != 0 { println("FAIL truncation"); return 160 + rc; }
+
+    // Error message check.
+    if zx_tls::tlsErrorMsg(TlsError::DowngradeDetected).len == 0 { return 190; }
+    if zx_tls::cipherSuiteName(TLS_AES_256_GCM_SHA384) != "TLS_AES_256_GCM_SHA384" { return 191; }
+
+    println("zx-tls: OK");
+    return 0;
+}

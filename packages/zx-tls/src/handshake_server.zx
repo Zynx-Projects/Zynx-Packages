@@ -1,0 +1,665 @@
+//! Minimal RFC 8446 TLS 1.3 server configuration and handshake state machine.
+//! Supports Ed25519, ECDSA P-256, ECDSA P-384, and RSA-2048+ (RSA-PSS-RSAE) certificates,
+//! PKCS#8 (`PRIVATE KEY`), SEC1 (`EC PRIVATE KEY`), and PKCS#1 (`RSA PRIVATE KEY`) PEM keys,
+//! all 3 TLS 1.3 cipher suites, `x25519`/`secp256r1`/`secp384r1`, ALPN, and optional HRR.
+
+import "std/core/mem";
+import "std/core/result";
+import "std/io/fs";
+import "zx-core" as zx_core;
+import "zx-crypto" as zx_crypto;
+import "zx-x509" as zx_x509;
+import "./keyschedule";
+import "./record";
+import "./handshake_client";
+
+/// TLS 1.3 server configuration owning parsed certificate chain and zeroized private key.
+pub class TlsServerConfig {
+    pub **X509Cert chain;
+    pub int chainLen;
+    pub int keyType;
+    pub ByteBuf privBytes; // Ed25519 seed (32B), P-256 d (32B), P-384 d (48B), or RSA d
+    pub ByteBuf rsaModBytes;
+    pub ByteBuf edPubBytes;
+    pub ByteBuf alpnWire;
+    pub int preferredCipher; // 0 = auto
+    pub int forceHrrGroup;   // 0 = normal, >0 = request HRR to this group
+    pub int timeoutMs;
+
+    pub TlsServerConfig() {
+        this.chain = allocZeroed<*X509Cert>(10) as **X509Cert;
+        this.chainLen = 0;
+        this.keyType = X509_KEY_UNKNOWN;
+        this.privBytes = ByteBuf();
+        this.rsaModBytes = ByteBuf();
+        this.edPubBytes = ByteBuf();
+        this.alpnWire = ByteBuf();
+        this.preferredCipher = 0;
+        this.forceHrrGroup = 0;
+        this.timeoutMs = 10000;
+    }
+
+    ~TlsServerConfig() {
+        this.clearCerts();
+        if this.chain != null { free(this.chain as *u8); this.chain = null; }
+        if this.privBytes.data != null { zx_core::ctZeroRaw(this.privBytes.data, this.privBytes.cap); }
+    }
+
+    private fn clearCerts() => void {
+        if this.chain == null { return; }
+        int i = 0;
+        while i < this.chainLen {
+            if this.chain[i] != null { delete this.chain[i]; this.chain[i] = null; }
+            i += 1;
+        }
+        this.chainLen = 0;
+    }
+
+    pub fn addAlpn(str proto) => bool {
+        if proto.len <= 0 || proto.len > 255 { return false; }
+        if match this.alpnWire.pushByte(proto.len as u8) { Ok(_) => false, Err(_) => true } { return false; }
+        return match this.alpnWire.pushStr(proto) { Ok(_) => true, Err(_) => false };
+    }
+
+    pub fn setPreferredCipher(int cipher) => void { this.preferredCipher = cipher; }
+    pub fn setForceHrrGroup(int group) => void { this.forceHrrGroup = group; }
+    pub fn setTimeoutMs(int ms) => void { this.timeoutMs = ms; }
+
+    private fn parseSec1Ec(*u8 der, int len, int hintKeyType) => bool {
+        Asn1Tlv seq = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        Asn1Tlv ver = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        Asn1Tlv oct = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        if !derReadExact(der, 0, len, ASN1_SEQUENCE, &seq)
+            || !derReadExact(der, seq.valOff, seq.endOff, ASN1_INTEGER, &ver)
+            || !derReadExact(der, ver.endOff, seq.endOff, ASN1_OCTET_STRING, &oct) {
+            return false;
+        }
+        int kt = hintKeyType;
+        if oct.valLen == 32 { kt = X509_KEY_EC_P256; }
+        else if oct.valLen == 48 { kt = X509_KEY_EC_P384; }
+        else { return false; }
+        this.keyType = kt;
+        this.privBytes.clear();
+        return match this.privBytes.pushBytes(&der[oct.valOff], oct.valLen) { Ok(_) => true, Err(_) => false };
+    }
+
+    private fn parsePkcs1Rsa(*u8 der, int len) => bool {
+        Asn1Tlv seq = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        Asn1Tlv ver = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        Asn1Tlv nT = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        Asn1Tlv eT = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        Asn1Tlv dT = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+        if !derReadExact(der, 0, len, ASN1_SEQUENCE, &seq)
+            || !derReadExact(der, seq.valOff, seq.endOff, ASN1_INTEGER, &ver)
+            || !derReadExact(der, ver.endOff, seq.endOff, ASN1_INTEGER, &nT)
+            || !derReadExact(der, nT.endOff, seq.endOff, ASN1_INTEGER, &eT)
+            || !derReadExact(der, eT.endOff, seq.endOff, ASN1_INTEGER, &dT) {
+            return false;
+        }
+        int ns = 0; int nl = 0; int ds = 0; int dl = 0;
+        if !derReadUnsignedIntSlice(der, nT, &ns, &nl) || !derReadUnsignedIntSlice(der, dT, &ds, &dl) {
+            return false;
+        }
+        this.keyType = X509_KEY_RSA;
+        this.rsaModBytes.clear();
+        this.privBytes.clear();
+        return match this.rsaModBytes.pushBytes(&der[ns], nl) { Ok(_) => true, Err(_) => false }
+            && match this.privBytes.pushBytes(&der[ds], dl) { Ok(_) => true, Err(_) => false };
+    }
+
+    /// Loads a PEM certificate chain (leaf first) and matching PEM private key
+    /// (`PRIVATE KEY`, `EC PRIVATE KEY`, or `RSA PRIVATE KEY`).
+    pub fn loadCertAndKeyPem(str certPem, str keyPem) => Result<int, TlsError> {
+        if this.chain == null { return Result::Err(TlsError::OutOfMemory); }
+        this.clearCerts();
+        ByteBuf der = ByteBuf();
+        int pos = 0;
+        while pos < certPem.len && this.chainLen < 10 {
+            int np = pos;
+            if !pemDecodeNext(certPem, pos, "CERTIFICATE", &der, &np) { break; }
+            if np <= pos { break; }
+            pos = np;
+            *X509Cert c = new X509Cert();
+            if c == null { return Result::Err(TlsError::OutOfMemory); }
+            match zx_x509::parseDer(der.data, der.len, c) {
+                Ok(_) => { this.chain[this.chainLen] = c; this.chainLen += 1; },
+                Err(_) => { delete c; return Result::Err(TlsError::BadCertificate); },
+            }
+        }
+        if this.chainLen == 0 { return Result::Err(TlsError::BadCertificate); }
+        int leafKt = this.chain[0].keyType;
+
+        bool loaded = false;
+        if pemDecodeFirst(keyPem, "PRIVATE KEY", &der) {
+            Asn1Tlv root = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+            Asn1Tlv ver = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+            Asn1Tlv alg = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+            Asn1Tlv oid = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+            Asn1Tlv privOct = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+            if derReadExact(der.data, 0, der.len, ASN1_SEQUENCE, &root)
+                && derReadExact(der.data, root.valOff, root.endOff, ASN1_INTEGER, &ver)
+                && derReadExact(der.data, ver.endOff, root.endOff, ASN1_SEQUENCE, &alg)
+                && derReadExact(der.data, alg.valOff, alg.endOff, ASN1_OID, &oid)
+                && derReadExact(der.data, alg.endOff, root.endOff, ASN1_OCTET_STRING, &privOct) {
+                if derOidEqHex(der.data, oid, "2b6570") { // Ed25519
+                    Asn1Tlv seed = Asn1Tlv { tag: 0, hdrOff: 0, valOff: 0, valLen: 0, endOff: 0 };
+                    if derReadExact(der.data, privOct.valOff, privOct.endOff, ASN1_OCTET_STRING, &seed) && seed.valLen == 32 {
+                        this.keyType = X509_KEY_ED25519;
+                        this.privBytes.clear();
+                        this.edPubBytes.clear();
+                        this.privBytes.pushBytes(&der.data[seed.valOff], 32);
+                        this.edPubBytes.reserve(32);
+                        if match zx_crypto::ed25519PublicKey(this.privBytes.data, this.edPubBytes.data) { Ok(_) => true, Err(_) => false } {
+                            this.edPubBytes.len = 32;
+                            loaded = true;
+                        }
+                    }
+                } else if derOidEqHex(der.data, oid, "2a8648ce3d0201") { // EC
+                    loaded = this.parseSec1Ec(&der.data[privOct.valOff], privOct.valLen, leafKt);
+                } else if derOidEqHex(der.data, oid, "2a864886f70d010101") { // RSA
+                    loaded = this.parsePkcs1Rsa(&der.data[privOct.valOff], privOct.valLen);
+                }
+            }
+        } else if pemDecodeFirst(keyPem, "EC PRIVATE KEY", &der) {
+            loaded = this.parseSec1Ec(der.data, der.len, leafKt);
+        } else if pemDecodeFirst(keyPem, "RSA PRIVATE KEY", &der) {
+            loaded = this.parsePkcs1Rsa(der.data, der.len);
+        }
+        if der.data != null { zx_core::ctZeroRaw(der.data, der.len); }
+        if !loaded || this.keyType != leafKt {
+            return Result::Err(TlsError::InvalidPrivateKey);
+        }
+        return Result::Ok(this.chainLen);
+    }
+
+    pub fn loadCertAndKeyFiles(str certPath, str keyPath) => Result<int, TlsError> {
+        str cp = read_file(certPath);
+        if cp.len == 0 { return Result::Err(TlsError::BadCertificate); }
+        str kp = read_file(keyPath);
+        if kp.len == 0 { str_free(cp); return Result::Err(TlsError::InvalidPrivateKey); }
+        Result<int, TlsError> r = this.loadCertAndKeyPem(cp, kp);
+        zx_core::ctZeroRaw(kp.ptr, kp.len);
+        str_free(cp);
+        str_free(kp);
+        return r;
+    }
+}
+
+struct ParsedClientHello {
+    int sidLen;
+    int sidOff;
+    bool hasTls13;
+    int offeredCiphersOff;
+    int offeredCiphersLen;
+    int groupsOff;
+    int groupsLen;
+    int sigAlgsOff;
+    int sigAlgsLen;
+    int alpnOff;
+    int alpnLen;
+    int ksOff;
+    int ksLen;
+    int cookieOff;
+    int cookieLen;
+}
+
+fn tlsParseClientHello(*u8 body, int bodyLen, *ParsedClientHello out) => Result<int, TlsError> {
+    if bodyLen < 38 { return Result::Err(TlsError::ProtocolError); }
+    int legacyVer = zx_core::readU16Be(&body[0]);
+    if legacyVer != TLS_LEGACY_VERSION_12 { return Result::Err(TlsError::ProtocolError); }
+    int sidLen = body[34] as int;
+    int pos = 35 + sidLen;
+    if sidLen > 32 || pos + 2 > bodyLen { return Result::Err(TlsError::ProtocolError); }
+    int csLen = zx_core::readU16Be(&body[pos]);
+    pos += 2;
+    if csLen == 0 || (csLen & 1) != 0 || pos + csLen + 1 > bodyLen { return Result::Err(TlsError::ProtocolError); }
+    int csOff = pos;
+    pos += csLen;
+    int compLen = body[pos] as int;
+    pos += 1;
+    if compLen == 0 || pos + compLen + 2 > bodyLen { return Result::Err(TlsError::ProtocolError); }
+    pos += compLen;
+    int extLen = zx_core::readU16Be(&body[pos]);
+    pos += 2;
+    if pos + extLen != bodyLen { return Result::Err(TlsError::ProtocolError); }
+
+    *out = ParsedClientHello {
+        sidLen: sidLen, sidOff: 35, hasTls13: false,
+        offeredCiphersOff: csOff, offeredCiphersLen: csLen,
+        groupsOff: 0, groupsLen: 0, sigAlgsOff: 0, sigAlgsLen: 0,
+        alpnOff: 0, alpnLen: 0, ksOff: 0, ksLen: 0, cookieOff: 0, cookieLen: 0,
+    };
+    int extEnd = pos + extLen;
+    while pos < extEnd {
+        if pos + 4 > extEnd { return Result::Err(TlsError::ProtocolError); }
+        int et = zx_core::readU16Be(&body[pos]);
+        int el = zx_core::readU16Be(&body[pos + 2]);
+        pos += 4;
+        if pos + el > extEnd { return Result::Err(TlsError::ProtocolError); }
+        if et == TLS_EXT_SUPPORTED_VERSIONS && el >= 3 {
+            int vl = body[pos] as int;
+            if 1 + vl == el && (vl & 1) == 0 {
+                int i = 0;
+                while i < vl {
+                    if zx_core::readU16Be(&body[pos + 1 + i]) == TLS_VERSION_13 {
+                        out.hasTls13 = true;
+                    }
+                    i += 2;
+                }
+            }
+        } else if et == TLS_EXT_SUPPORTED_GROUPS && el >= 2 {
+            int gl = zx_core::readU16Be(&body[pos]);
+            if 2 + gl == el && (gl & 1) == 0 { out.groupsOff = pos + 2; out.groupsLen = gl; }
+        } else if et == TLS_EXT_SIGNATURE_ALGORITHMS && el >= 2 {
+            int sl = zx_core::readU16Be(&body[pos]);
+            if 2 + sl == el && (sl & 1) == 0 { out.sigAlgsOff = pos + 2; out.sigAlgsLen = sl; }
+        } else if et == TLS_EXT_ALPN && el >= 2 {
+            int al = zx_core::readU16Be(&body[pos]);
+            if 2 + al == el { out.alpnOff = pos + 2; out.alpnLen = al; }
+        } else if et == TLS_EXT_KEY_SHARE && el >= 2 {
+            int kl = zx_core::readU16Be(&body[pos]);
+            if 2 + kl == el { out.ksOff = pos + 2; out.ksLen = kl; }
+        } else if et == TLS_EXT_COOKIE && el >= 2 {
+            int cl = zx_core::readU16Be(&body[pos]);
+            if 2 + cl == el { out.cookieOff = pos + 2; out.cookieLen = cl; }
+        }
+        pos += el;
+    }
+    return Result::Ok(0);
+}
+
+fn tlsServerListContainsU16(*u8 buf, int len, int target) => bool {
+    int i = 0;
+    while i + 2 <= len {
+        if zx_core::readU16Be(&buf[i]) == target { return true; }
+        i += 2;
+    }
+    return false;
+}
+
+fn tlsServerPickCipher(*u8 chBody, *ParsedClientHello ch, int pref) => int {
+    *u8 cs = &chBody[ch.offeredCiphersOff];
+    if pref != 0 && tlsIsSupportedCipher(pref) && tlsServerListContainsU16(cs, ch.offeredCiphersLen, pref) {
+        return pref;
+    }
+    if tlsServerListContainsU16(cs, ch.offeredCiphersLen, TLS_AES_128_GCM_SHA256) { return TLS_AES_128_GCM_SHA256; }
+    if tlsServerListContainsU16(cs, ch.offeredCiphersLen, TLS_AES_256_GCM_SHA384) { return TLS_AES_256_GCM_SHA384; }
+    if tlsServerListContainsU16(cs, ch.offeredCiphersLen, TLS_CHACHA20_POLY1305_SHA256) { return TLS_CHACHA20_POLY1305_SHA256; }
+    return 0;
+}
+
+fn tlsServerPickSigScheme(*u8 chBody, *ParsedClientHello ch, int keyType) => int {
+    *u8 sa = &chBody[ch.sigAlgsOff];
+    if keyType == X509_KEY_ED25519 && tlsServerListContainsU16(sa, ch.sigAlgsLen, TLS_SIG_ED25519) { return TLS_SIG_ED25519; }
+    if keyType == X509_KEY_EC_P256 && tlsServerListContainsU16(sa, ch.sigAlgsLen, TLS_SIG_ECDSA_SECP256R1_SHA256) { return TLS_SIG_ECDSA_SECP256R1_SHA256; }
+    if keyType == X509_KEY_EC_P384 && tlsServerListContainsU16(sa, ch.sigAlgsLen, TLS_SIG_ECDSA_SECP384R1_SHA384) { return TLS_SIG_ECDSA_SECP384R1_SHA384; }
+    if keyType == X509_KEY_RSA {
+        if tlsServerListContainsU16(sa, ch.sigAlgsLen, TLS_SIG_RSA_PSS_RSAE_SHA256) { return TLS_SIG_RSA_PSS_RSAE_SHA256; }
+        if tlsServerListContainsU16(sa, ch.sigAlgsLen, TLS_SIG_RSA_PSS_RSAE_SHA384) { return TLS_SIG_RSA_PSS_RSAE_SHA384; }
+        if tlsServerListContainsU16(sa, ch.sigAlgsLen, TLS_SIG_RSA_PSS_RSAE_SHA512) { return TLS_SIG_RSA_PSS_RSAE_SHA512; }
+    }
+    return 0;
+}
+
+fn tlsServerFindKeyShare(*u8 chBody, *ParsedClientHello ch, int wantedGroup, *int outOff, *int outLen) => bool {
+    int p = ch.ksOff;
+    int end = ch.ksOff + ch.ksLen;
+    while p + 4 <= end {
+        int grp = zx_core::readU16Be(&chBody[p]);
+        int kl = zx_core::readU16Be(&chBody[p + 2]);
+        p += 4;
+        if p + kl > end { return false; }
+        if grp == wantedGroup { *outOff = p; *outLen = kl; return true; }
+        p += kl;
+    }
+    return false;
+}
+
+fn tlsServerPickAlpn(*ByteBuf srvAlpnWire, *u8 chBody, *ParsedClientHello ch, *ByteBuf outAlpn) => void {
+    outAlpn.clear();
+    if srvAlpnWire == null || srvAlpnWire.len == 0 || ch.alpnLen == 0 { return; }
+    int sp = 0;
+    while sp < srvAlpnWire.len {
+        int sLen = srvAlpnWire.data[sp] as int;
+        sp += 1;
+        if sp + sLen > srvAlpnWire.len { return; }
+        int cp = ch.alpnOff;
+        int cEnd = ch.alpnOff + ch.alpnLen;
+        while cp < cEnd {
+            int cLen = chBody[cp] as int;
+            cp += 1;
+            if cp + cLen > cEnd { break; }
+            if cLen == sLen && zx_core::ctEqualRaw(&srvAlpnWire.data[sp], &chBody[cp], sLen) {
+                outAlpn.pushBytes(&srvAlpnWire.data[sp], sLen);
+                return;
+            }
+            cp += cLen;
+        }
+        sp += sLen;
+    }
+}
+
+fn tlsServerSignCertVerify(*TlsServerConfig cfg, int scheme, *u8 content, int contentLen, *ByteBuf outSig) => bool {
+    outSig.clear();
+    if scheme == TLS_SIG_ED25519 && cfg.keyType == X509_KEY_ED25519 {
+        outSig.reserve(64);
+        if match zx_crypto::ed25519Sign(cfg.privBytes.data, cfg.edPubBytes.data, content, contentLen, outSig.data) { Ok(_) => true, Err(_) => false } {
+            outSig.len = 64;
+            return true;
+        }
+        return false;
+    }
+    if scheme == TLS_SIG_ECDSA_SECP256R1_SHA256 && cfg.keyType == X509_KEY_EC_P256 {
+        *u8 h = allocZeroed<u8>(32);
+        *u8 raw = allocZeroed<u8>(64);
+        if h == null || raw == null { if h != null { free(h); } if raw != null { free(raw); } return false; }
+        bool ok = match zx_crypto::sha256Raw(content, contentLen, h) { Ok(_) => true, Err(_) => false }
+            && match zx_crypto::p256Sign(cfg.privBytes.data, h, raw) { Ok(_) => true, Err(_) => false }
+            && zx_x509::rawSigToDer(raw, 32, outSig);
+        free(h); free(raw);
+        return ok;
+    }
+    if scheme == TLS_SIG_ECDSA_SECP384R1_SHA384 && cfg.keyType == X509_KEY_EC_P384 {
+        *u8 h = allocZeroed<u8>(48);
+        *u8 raw = allocZeroed<u8>(96);
+        if h == null || raw == null { if h != null { free(h); } if raw != null { free(raw); } return false; }
+        bool ok = match zx_crypto::sha384Raw(content, contentLen, h) { Ok(_) => true, Err(_) => false }
+            && match zx_crypto::p384Sign(cfg.privBytes.data, h, raw) { Ok(_) => true, Err(_) => false }
+            && zx_x509::rawSigToDer(raw, 48, outSig);
+        free(h); free(raw);
+        return ok;
+    }
+    if cfg.keyType == X509_KEY_RSA {
+        int hAlg = 0; int hLen = 0;
+        if scheme == TLS_SIG_RSA_PSS_RSAE_SHA256 { hAlg = RSA_HASH_SHA256; hLen = 32; }
+        else if scheme == TLS_SIG_RSA_PSS_RSAE_SHA384 { hAlg = RSA_HASH_SHA384; hLen = 48; }
+        else if scheme == TLS_SIG_RSA_PSS_RSAE_SHA512 { hAlg = RSA_HASH_SHA512; hLen = 64; }
+        else { return false; }
+        *u8 h = allocZeroed<u8>(64);
+        if h == null { return false; }
+        bool hOk = if hAlg == RSA_HASH_SHA256 {
+            match zx_crypto::sha256Raw(content, contentLen, h) { Ok(_) => true, Err(_) => false }
+        } else if hAlg == RSA_HASH_SHA384 {
+            match zx_crypto::sha384Raw(content, contentLen, h) { Ok(_) => true, Err(_) => false }
+        } else {
+            match zx_crypto::sha512Raw(content, contentLen, h) { Ok(_) => true, Err(_) => false }
+        };
+        if !hOk { free(h); return false; }
+        outSig.reserve(cfg.rsaModBytes.len + 16);
+        int sigLen = match zx_x509::signRsaPss(
+            cfg.rsaModBytes.data, cfg.rsaModBytes.len,
+            cfg.privBytes.data, cfg.privBytes.len,
+            hAlg, h, hLen, outSig.data, cfg.rsaModBytes.len + 16
+        ) {
+            Ok(n) => n,
+            Err(_) => -1,
+        };
+        free(h);
+        if sigLen <= 0 { return false; }
+        outSig.len = sigLen;
+        return true;
+    }
+    return false;
+}
+
+/// Runs the minimal RFC 8446 TLS 1.3 server handshake over `rec`.
+pub fn tlsServerHandshake(
+    *TlsRecordLayer rec, *TlsServerConfig cfg,
+    *ByteBuf outAlpn, *int outCipher
+) => Result<int, TlsError> {
+    if rec == null || cfg == null || cfg.chainLen <= 0 || cfg.keyType == X509_KEY_UNKNOWN {
+        return Result::Err(TlsError::InvalidInput);
+    }
+    outAlpn.clear();
+    int msgType = 0;
+    ByteBuf chBody = ByteBuf();
+    ByteBuf chRaw = ByteBuf();
+    ByteBuf transcript = ByteBuf();
+    match rec.readHandshakeMsg(&msgType, &chBody, &chRaw) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    if msgType != TLS_HT_CLIENT_HELLO { return Result::Err(TlsError::ProtocolError); }
+    ParsedClientHello ch = ParsedClientHello {
+        sidLen: 0, sidOff: 0, hasTls13: false, offeredCiphersOff: 0, offeredCiphersLen: 0,
+        groupsOff: 0, groupsLen: 0, sigAlgsOff: 0, sigAlgsLen: 0,
+        alpnOff: 0, alpnLen: 0, ksOff: 0, ksLen: 0, cookieOff: 0, cookieLen: 0,
+    };
+    match tlsParseClientHello(chBody.data, chBody.len, &ch) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+    if !ch.hasTls13 {
+        rec.sendAlert(2, TLS_ALERT_PROTOCOL_VERSION);
+        return Result::Err(TlsError::DowngradeDetected);
+    }
+    int cipher = tlsServerPickCipher(chBody.data, &ch, cfg.preferredCipher);
+    if cipher == 0 {
+        rec.sendAlert(2, TLS_ALERT_HANDSHAKE_FAILURE);
+        return Result::Err(TlsError::UnsupportedCipher);
+    }
+    int sigScheme = tlsServerPickSigScheme(chBody.data, &ch, cfg.keyType);
+    if sigScheme == 0 {
+        rec.sendAlert(2, TLS_ALERT_HANDSHAKE_FAILURE);
+        return Result::Err(TlsError::UnsupportedSignature);
+    }
+    transcript.pushBytes(chRaw.data, chRaw.len);
+
+    // Choose key exchange group (supports forced HRR or automatic HRR when key_share misses).
+    int chosenGroup = 0;
+    int ksOff = 0;
+    int ksLen = 0;
+    bool needHrr = false;
+    if cfg.forceHrrGroup > 0 && tlsIsSupportedGroup(cfg.forceHrrGroup) {
+        if tlsServerFindKeyShare(chBody.data, &ch, cfg.forceHrrGroup, &ksOff, &ksLen) {
+            chosenGroup = cfg.forceHrrGroup;
+        } else if tlsServerListContainsU16(&chBody.data[ch.groupsOff], ch.groupsLen, cfg.forceHrrGroup) {
+            chosenGroup = cfg.forceHrrGroup;
+            needHrr = true;
+        }
+    }
+    if chosenGroup == 0 {
+        if tlsServerFindKeyShare(chBody.data, &ch, TLS_GROUP_X25519, &ksOff, &ksLen) { chosenGroup = TLS_GROUP_X25519; }
+        else if tlsServerFindKeyShare(chBody.data, &ch, TLS_GROUP_SECP256R1, &ksOff, &ksLen) { chosenGroup = TLS_GROUP_SECP256R1; }
+        else if tlsServerFindKeyShare(chBody.data, &ch, TLS_GROUP_SECP384R1, &ksOff, &ksLen) { chosenGroup = TLS_GROUP_SECP384R1; }
+        else if tlsServerListContainsU16(&chBody.data[ch.groupsOff], ch.groupsLen, TLS_GROUP_X25519) { chosenGroup = TLS_GROUP_X25519; needHrr = true; }
+        else if tlsServerListContainsU16(&chBody.data[ch.groupsOff], ch.groupsLen, TLS_GROUP_SECP256R1) { chosenGroup = TLS_GROUP_SECP256R1; needHrr = true; }
+        else if tlsServerListContainsU16(&chBody.data[ch.groupsOff], ch.groupsLen, TLS_GROUP_SECP384R1) { chosenGroup = TLS_GROUP_SECP384R1; needHrr = true; }
+        else {
+            rec.sendAlert(2, TLS_ALERT_HANDSHAKE_FAILURE);
+            return Result::Err(TlsError::UnsupportedGroup);
+        }
+    }
+
+    if needHrr {
+        if !tlsReplaceTranscriptWithMessageHash(cipher, &transcript) {
+            return Result::Err(TlsError::OutOfMemory);
+        }
+        ByteBuf hrrBody = ByteBuf();
+        ByteBuf hrrRaw = ByteBuf();
+        *u8 hrrRand = allocZeroed<u8>(32);
+        if hrrRand == null { return Result::Err(TlsError::OutOfMemory); }
+        tlsWriteHrrRandom(hrrRand);
+        tlsPushU16(&hrrBody, TLS_LEGACY_VERSION_12);
+        hrrBody.pushBytes(hrrRand, 32);
+        free(hrrRand);
+        hrrBody.pushByte(ch.sidLen as u8);
+        if ch.sidLen > 0 { hrrBody.pushBytes(&chBody.data[ch.sidOff], ch.sidLen); }
+        tlsPushU16(&hrrBody, cipher);
+        hrrBody.pushByte(0);
+        // Extensions: supported_versions (6B), key_share (6B), cookie (14B) = 26B
+        tlsPushU16(&hrrBody, 26);
+        tlsPushU16(&hrrBody, TLS_EXT_SUPPORTED_VERSIONS); tlsPushU16(&hrrBody, 2); tlsPushU16(&hrrBody, TLS_VERSION_13);
+        tlsPushU16(&hrrBody, TLS_EXT_KEY_SHARE); tlsPushU16(&hrrBody, 2); tlsPushU16(&hrrBody, chosenGroup);
+        tlsPushU16(&hrrBody, TLS_EXT_COOKIE); tlsPushU16(&hrrBody, 10); tlsPushU16(&hrrBody, 8); hrrBody.pushStr("zynxhrr!");
+        tlsWrapHandshake(TLS_HT_SERVER_HELLO, &hrrBody, &hrrRaw);
+        transcript.pushBytes(hrrRaw.data, hrrRaw.len);
+        match rec.sendRecord(TLS_CT_HANDSHAKE, hrrRaw.data, hrrRaw.len, TLS_LEGACY_VERSION_12) {
+            Ok(_) => {}, Err(e) => { return Result::Err(e); },
+        }
+        match rec.readHandshakeMsg(&msgType, &chBody, &chRaw) {
+            Ok(_) => {}, Err(e) => { return Result::Err(e); },
+        }
+        if msgType != TLS_HT_CLIENT_HELLO { return Result::Err(TlsError::ProtocolError); }
+        match tlsParseClientHello(chBody.data, chBody.len, &ch) {
+            Ok(_) => {}, Err(e) => { return Result::Err(e); },
+        }
+        if !ch.hasTls13 || !tlsServerFindKeyShare(chBody.data, &ch, chosenGroup, &ksOff, &ksLen) {
+            return Result::Err(TlsError::ProtocolError);
+        }
+        if ch.cookieLen != 8 || !zx_core::ctEqualRaw(&chBody.data[ch.cookieOff], "zynxhrr!".ptr, 8) {
+            return Result::Err(TlsError::ProtocolError);
+        }
+        transcript.pushBytes(chRaw.data, chRaw.len);
+    }
+
+    tlsServerPickAlpn(&cfg.alpnWire, chBody.data, &ch, outAlpn);
+
+    // Generate server ephemeral keypair & compute ECDHE shared secret.
+    ByteBuf sPriv = ByteBuf();
+    ByteBuf sPub = ByteBuf();
+    ByteBuf dhe = ByteBuf();
+    if !tlsGenEphemeralKeypair(chosenGroup, &sPriv, &sPub) {
+        return Result::Err(TlsError::UnsupportedGroup);
+    }
+    bool dheOk = tlsComputeEcdhe(chosenGroup, sPriv.data, &chBody.data[ksOff], ksLen, &dhe);
+    zx_core::ctZeroRaw(sPriv.data, sPriv.len);
+    if !dheOk { return Result::Err(TlsError::ProtocolError); }
+
+    // Send ServerHello.
+    *u8 sRand = allocZeroed<u8>(32);
+    if sRand == null { zx_core::ctZeroRaw(dhe.data, dhe.len); return Result::Err(TlsError::OutOfMemory); }
+    zx_crypto::randomBytesRaw(sRand, 32);
+    ByteBuf shBody = ByteBuf();
+    ByteBuf shRaw = ByteBuf();
+    tlsPushU16(&shBody, TLS_LEGACY_VERSION_12);
+    shBody.pushBytes(sRand, 32);
+    free(sRand);
+    shBody.pushByte(ch.sidLen as u8);
+    if ch.sidLen > 0 { shBody.pushBytes(&chBody.data[ch.sidOff], ch.sidLen); }
+    tlsPushU16(&shBody, cipher);
+    shBody.pushByte(0);
+    int shExtLen = 6 + (8 + sPub.len);
+    tlsPushU16(&shBody, shExtLen);
+    tlsPushU16(&shBody, TLS_EXT_SUPPORTED_VERSIONS); tlsPushU16(&shBody, 2); tlsPushU16(&shBody, TLS_VERSION_13);
+    tlsPushU16(&shBody, TLS_EXT_KEY_SHARE); tlsPushU16(&shBody, 4 + sPub.len);
+    tlsPushU16(&shBody, chosenGroup); tlsPushU16(&shBody, sPub.len);
+    shBody.pushBytes(sPub.data, sPub.len);
+    tlsWrapHandshake(TLS_HT_SERVER_HELLO, &shBody, &shRaw);
+    transcript.pushBytes(shRaw.data, shRaw.len);
+    match rec.sendRecord(TLS_CT_HANDSHAKE, shRaw.data, shRaw.len, TLS_LEGACY_VERSION_12) {
+        Ok(_) => {}, Err(e) => { zx_core::ctZeroRaw(dhe.data, dhe.len); return Result::Err(e); },
+    }
+
+    int hLen = tlsCipherHashLen(cipher);
+    *u8 thash = allocZeroed<u8>(48);
+    if thash == null { zx_core::ctZeroRaw(dhe.data, dhe.len); return Result::Err(TlsError::OutOfMemory); }
+    TlsKeySchedule ks = TlsKeySchedule();
+    bool ksOk = tlsHashRaw(cipher, transcript.data, transcript.len, thash)
+        && ks.initEarly(cipher)
+        && ks.deriveHandshake(dhe.data, dhe.len, thash);
+    zx_core::ctZeroRaw(dhe.data, dhe.len);
+    if !ksOk || !rec.setTxKey(cipher, ks.serverHsSecret, false) || !rec.setRxKey(cipher, ks.clientHsSecret, false) {
+        free(thash); return Result::Err(TlsError::ProtocolError);
+    }
+
+    // EncryptedExtensions
+    ByteBuf eeBody = ByteBuf();
+    ByteBuf eeRaw = ByteBuf();
+    if outAlpn.len > 0 {
+        tlsPushU16(&eeBody, 7 + outAlpn.len);
+        tlsPushU16(&eeBody, TLS_EXT_ALPN);
+        tlsPushU16(&eeBody, 3 + outAlpn.len);
+        tlsPushU16(&eeBody, 1 + outAlpn.len);
+        eeBody.pushByte(outAlpn.len as u8);
+        eeBody.pushBytes(outAlpn.data, outAlpn.len);
+    } else {
+        tlsPushU16(&eeBody, 0);
+    }
+    tlsWrapHandshake(TLS_HT_ENCRYPTED_EXTENSIONS, &eeBody, &eeRaw);
+    transcript.pushBytes(eeRaw.data, eeRaw.len);
+    match rec.sendRecord(TLS_CT_HANDSHAKE, eeRaw.data, eeRaw.len, TLS_LEGACY_VERSION_12) {
+        Ok(_) => {}, Err(e) => { free(thash); return Result::Err(e); },
+    }
+
+    // Certificate
+    ByteBuf certList = ByteBuf();
+    int ci = 0;
+    while ci < cfg.chainLen {
+        *X509Cert c = cfg.chain[ci];
+        tlsPushU24(&certList, c.der.len);
+        certList.pushBytes(c.der.data, c.der.len);
+        tlsPushU16(&certList, 0);
+        ci += 1;
+    }
+    ByteBuf certBody = ByteBuf();
+    ByteBuf certRaw = ByteBuf();
+    certBody.pushByte(0); // empty context
+    tlsPushU24(&certBody, certList.len);
+    certBody.pushBytes(certList.data, certList.len);
+    tlsWrapHandshake(TLS_HT_CERTIFICATE, &certBody, &certRaw);
+    transcript.pushBytes(certRaw.data, certRaw.len);
+    match rec.sendRecord(TLS_CT_HANDSHAKE, certRaw.data, certRaw.len, TLS_LEGACY_VERSION_12) {
+        Ok(_) => {}, Err(e) => { free(thash); return Result::Err(e); },
+    }
+
+    // CertificateVerify
+    tlsHashRaw(cipher, transcript.data, transcript.len, thash);
+    ByteBuf cvContent = ByteBuf();
+    ByteBuf cvSig = ByteBuf();
+    tlsBuildCertVerifyContent("TLS 1.3, server CertificateVerify", thash, hLen, &cvContent);
+    if !tlsServerSignCertVerify(cfg, sigScheme, cvContent.data, cvContent.len, &cvSig) {
+        free(thash); return Result::Err(TlsError::InvalidPrivateKey);
+    }
+    ByteBuf cvBody = ByteBuf();
+    ByteBuf cvRaw = ByteBuf();
+    tlsPushU16(&cvBody, sigScheme);
+    tlsPushU16(&cvBody, cvSig.len);
+    cvBody.pushBytes(cvSig.data, cvSig.len);
+    tlsWrapHandshake(TLS_HT_CERTIFICATE_VERIFY, &cvBody, &cvRaw);
+    transcript.pushBytes(cvRaw.data, cvRaw.len);
+    match rec.sendRecord(TLS_CT_HANDSHAKE, cvRaw.data, cvRaw.len, TLS_LEGACY_VERSION_12) {
+        Ok(_) => {}, Err(e) => { free(thash); return Result::Err(e); },
+    }
+
+    // Server Finished
+    tlsHashRaw(cipher, transcript.data, transcript.len, thash);
+    *u8 fin = allocZeroed<u8>(48);
+    if fin == null { free(thash); return Result::Err(TlsError::OutOfMemory); }
+    tlsComputeVerifyData(cipher, ks.serverHsSecret, thash, fin);
+    ByteBuf sfBody = ByteBuf();
+    ByteBuf sfRaw = ByteBuf();
+    sfBody.pushBytes(fin, hLen);
+    tlsWrapHandshake(TLS_HT_FINISHED, &sfBody, &sfRaw);
+    transcript.pushBytes(sfRaw.data, sfRaw.len);
+    match rec.sendRecord(TLS_CT_HANDSHAKE, sfRaw.data, sfRaw.len, TLS_LEGACY_VERSION_12) {
+        Ok(_) => {}, Err(e) => { free(fin); free(thash); return Result::Err(e); },
+    }
+
+    // Derive app secrets & verify Client Finished.
+    tlsHashRaw(cipher, transcript.data, transcript.len, thash);
+    if !ks.deriveMaster(thash) {
+        free(fin); free(thash); return Result::Err(TlsError::ProtocolError);
+    }
+    tlsComputeVerifyData(cipher, ks.clientHsSecret, thash, fin);
+    ByteBuf cfBody = ByteBuf();
+    ByteBuf cfRaw = ByteBuf();
+    match rec.readHandshakeMsg(&msgType, &cfBody, &cfRaw) {
+        Ok(_) => {}, Err(e) => { free(fin); free(thash); return Result::Err(e); },
+    }
+    if msgType != TLS_HT_FINISHED || cfBody.len != hLen || !zx_core::ctEqualRaw(fin, cfBody.data, hLen) {
+        rec.sendAlert(2, TLS_ALERT_DECRYPT_ERROR);
+        free(fin); free(thash);
+        return Result::Err(TlsError::FinishedMismatch);
+    }
+    zx_core::ctZeroRaw(fin, 48);
+    free(fin);
+    free(thash);
+
+    if !rec.setTxKey(cipher, ks.serverAppSecret, true) || !rec.setRxKey(cipher, ks.clientAppSecret, true) {
+        return Result::Err(TlsError::ProtocolError);
+    }
+    rec.handshakeDone = true;
+    *outCipher = cipher;
+    return Result::Ok(0);
+}

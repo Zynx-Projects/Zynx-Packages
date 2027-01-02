@@ -1,0 +1,719 @@
+//! RFC 8446 TLS 1.3 client configuration and handshake state machine.
+//! Supports:
+//! - Cipher suites: AES-128-GCM-SHA256, AES-256-GCM-SHA384, ChaCha20-Poly1305-SHA256
+//! - Key exchange groups: X25519, secp256r1 (P-256), secp384r1 (P-384) + HelloRetryRequest
+//! - Signature verification: Ed25519, ECDSA P-256 SHA-256, ECDSA P-384 SHA-384, RSA-PSS-RSAE SHA-256/384/512
+//! - Strict TLS 1.3 only + RFC 8446 downgrade sentinel rejection + X.509 SAN hostname verification
+
+import "std/core/mem";
+import "std/core/result";
+import "std/time/time";
+import "zx-core" as zx_core;
+import "zx-crypto" as zx_crypto;
+import "zx-x509" as zx_x509;
+import "zx-net" as zx_net;
+import "./keyschedule";
+import "./record";
+
+/// TLS 1.3 client configuration (RAII).
+pub class TlsConfig {
+    pub TrustStore roots;
+    pub bool rootsLoaded;
+    pub ByteBuf sniOverride;
+    pub ByteBuf alpnWire; // length-prefixed wire list
+    pub bool verifyPeer;
+    pub int timeoutMs;
+    pub int preferredGroup; // 0 = auto (x25519)
+
+    pub TlsConfig() {
+        this.roots = TrustStore();
+        this.rootsLoaded = false;
+        this.sniOverride = ByteBuf();
+        this.alpnWire = ByteBuf();
+        this.verifyPeer = true;
+        this.timeoutMs = 10000;
+        this.preferredGroup = 0;
+    }
+
+    pub fn loadSystemRoots() => Result<int, TlsError> {
+        return match this.roots.loadSystemRoots() {
+            Ok(n) => { this.rootsLoaded = true; Result::Ok(n) },
+            Err(_) => Result::Err(TlsError::BadCertificate),
+        };
+    }
+
+    pub fn addCaPemStr(str pem) => Result<int, TlsError> {
+        return match this.roots.addPemStr(pem) {
+            Ok(n) => { this.rootsLoaded = true; Result::Ok(n) },
+            Err(_) => Result::Err(TlsError::BadCertificate),
+        };
+    }
+
+    pub fn addCaPemFile(str path) => Result<int, TlsError> {
+        return match this.roots.addPemFile(path) {
+            Ok(n) => { this.rootsLoaded = true; Result::Ok(n) },
+            Err(_) => Result::Err(TlsError::BadCertificate),
+        };
+    }
+
+    pub fn addCaDer(*u8 der, int derLen) => Result<int, TlsError> {
+        return match this.roots.addDerCert(der, derLen) {
+            Ok(n) => { this.rootsLoaded = true; Result::Ok(n) },
+            Err(_) => Result::Err(TlsError::BadCertificate),
+        };
+    }
+
+    pub fn setServerName(str name) => void {
+        this.sniOverride.clear();
+        if name.len > 0 { this.sniOverride.pushStr(name); }
+    }
+
+    pub fn addAlpn(str proto) => bool {
+        if proto.len <= 0 || proto.len > 255 { return false; }
+        if match this.alpnWire.pushByte(proto.len as u8) { Ok(_) => false, Err(_) => true } { return false; }
+        return match this.alpnWire.pushStr(proto) { Ok(_) => true, Err(_) => false };
+    }
+
+    pub fn setTimeoutMs(int ms) => void { this.timeoutMs = ms; }
+    pub fn setPreferredGroup(int group) => void { this.preferredGroup = group; }
+    pub fn setInsecureSkipVerify(bool skip) => void { this.verifyPeer = !skip; }
+}
+
+/// Output metadata negotiated during client handshake.
+pub struct TlsClientResult {
+    int cipher;
+}
+
+/// Checks whether `host` is an IPv4 or IPv6 literal (omitted from SNI per RFC 6066 §3).
+pub fn tlsIsIpLiteral(str host) => bool {
+    if host.len == 0 { return false; }
+    bool isV4 = match parseIpv4(host) { Ok(_) => true, Err(_) => false };
+    if isV4 { return true; }
+    return match parseIpv6(host) { Ok(_) => true, Err(_) => false };
+}
+
+fn tlsGenEphemeralKeypair(int group, *ByteBuf privOut, *ByteBuf pubOut) => bool {
+    privOut.clear();
+    pubOut.clear();
+    int tries = 0;
+    while tries < 8 {
+        tries += 1;
+        if group == TLS_GROUP_X25519 {
+            privOut.reserve(32);
+            pubOut.reserve(32);
+            if match zx_crypto::randomBytesRaw(privOut.data, 32) { Ok(_) => false, Err(_) => true } { return false; }
+            privOut.len = 32;
+            if match zx_crypto::x25519Base(pubOut.data, privOut.data) { Ok(_) => true, Err(_) => false } {
+                pubOut.len = 32;
+                return true;
+            }
+        } else if group == TLS_GROUP_SECP256R1 {
+            privOut.reserve(32);
+            pubOut.reserve(65);
+            if match zx_crypto::randomBytesRaw(privOut.data, 32) { Ok(_) => false, Err(_) => true } { return false; }
+            privOut.len = 32;
+            if match zx_crypto::p256PublicFromPriv(privOut.data, pubOut.data) { Ok(_) => true, Err(_) => false } {
+                pubOut.len = 65;
+                return true;
+            }
+        } else if group == TLS_GROUP_SECP384R1 {
+            privOut.reserve(48);
+            pubOut.reserve(97);
+            if match zx_crypto::randomBytesRaw(privOut.data, 48) { Ok(_) => false, Err(_) => true } { return false; }
+            privOut.len = 48;
+            if match zx_crypto::p384PublicFromPriv(privOut.data, pubOut.data) { Ok(_) => true, Err(_) => false } {
+                pubOut.len = 97;
+                return true;
+            }
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+fn tlsComputeEcdhe(int group, *u8 privKey, *u8 peerPub, int peerPubLen, *ByteBuf outShared) => bool {
+    outShared.clear();
+    if group == TLS_GROUP_X25519 && peerPubLen == 32 {
+        outShared.reserve(32);
+        if match zx_crypto::x25519(outShared.data, privKey, peerPub) { Ok(_) => true, Err(_) => false } {
+            outShared.len = 32;
+            return true;
+        }
+        return false;
+    }
+    if group == TLS_GROUP_SECP256R1 && peerPubLen == 65 {
+        outShared.reserve(32);
+        if match zx_crypto::p256Ecdh(privKey, peerPub, outShared.data) { Ok(_) => true, Err(_) => false } {
+            outShared.len = 32;
+            return true;
+        }
+        return false;
+    }
+    if group == TLS_GROUP_SECP384R1 && peerPubLen == 97 {
+        outShared.reserve(48);
+        if match zx_crypto::p384Ecdh(privKey, peerPub, outShared.data) { Ok(_) => true, Err(_) => false } {
+            outShared.len = 48;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn tlsBuildClientHello(
+    *u8 random32, *u8 sessionId32, str sniHost, *ByteBuf alpnWire,
+    int group, *ByteBuf keySharePub, *ByteBuf cookie, *ByteBuf outBody
+) => bool {
+    outBody.clear();
+    tlsPushU16(outBody, TLS_LEGACY_VERSION_12);
+    outBody.pushBytes(random32, 32);
+    outBody.pushByte(32);
+    outBody.pushBytes(sessionId32, 32);
+    // Cipher suites (all 3 TLS 1.3 mandatory/standard suites).
+    tlsPushU16(outBody, 6);
+    tlsPushU16(outBody, TLS_AES_128_GCM_SHA256);
+    tlsPushU16(outBody, TLS_AES_256_GCM_SHA384);
+    tlsPushU16(outBody, TLS_CHACHA20_POLY1305_SHA256);
+    // Legacy compression methods: [null].
+    outBody.pushByte(1);
+    outBody.pushByte(0);
+
+    ByteBuf exts = ByteBuf();
+    // server_name (SNI) — omitted for IP literals per RFC 6066.
+    if sniHost.len > 0 && sniHost.len <= 253 && !tlsIsIpLiteral(sniHost) {
+        tlsPushU16(&exts, TLS_EXT_SERVER_NAME);
+        tlsPushU16(&exts, sniHost.len + 5);
+        tlsPushU16(&exts, sniHost.len + 3);
+        exts.pushByte(0); // host_name
+        tlsPushU16(&exts, sniHost.len);
+        exts.pushStr(sniHost);
+    }
+    // supported_groups
+    tlsPushU16(&exts, TLS_EXT_SUPPORTED_GROUPS);
+    tlsPushU16(&exts, 8);
+    tlsPushU16(&exts, 6);
+    tlsPushU16(&exts, TLS_GROUP_X25519);
+    tlsPushU16(&exts, TLS_GROUP_SECP256R1);
+    tlsPushU16(&exts, TLS_GROUP_SECP384R1);
+    // signature_algorithms
+    tlsPushU16(&exts, TLS_EXT_SIGNATURE_ALGORITHMS);
+    tlsPushU16(&exts, 14);
+    tlsPushU16(&exts, 12);
+    tlsPushU16(&exts, TLS_SIG_ED25519);
+    tlsPushU16(&exts, TLS_SIG_ECDSA_SECP256R1_SHA256);
+    tlsPushU16(&exts, TLS_SIG_ECDSA_SECP384R1_SHA384);
+    tlsPushU16(&exts, TLS_SIG_RSA_PSS_RSAE_SHA256);
+    tlsPushU16(&exts, TLS_SIG_RSA_PSS_RSAE_SHA384);
+    tlsPushU16(&exts, TLS_SIG_RSA_PSS_RSAE_SHA512);
+    // ALPN
+    if alpnWire != null && alpnWire.len > 0 {
+        tlsPushU16(&exts, TLS_EXT_ALPN);
+        tlsPushU16(&exts, alpnWire.len + 2);
+        tlsPushU16(&exts, alpnWire.len);
+        exts.pushBytes(alpnWire.data, alpnWire.len);
+    }
+    // cookie (HRR retry)
+    if cookie != null && cookie.len > 0 {
+        tlsPushU16(&exts, TLS_EXT_COOKIE);
+        tlsPushU16(&exts, cookie.len + 2);
+        tlsPushU16(&exts, cookie.len);
+        exts.pushBytes(cookie.data, cookie.len);
+    }
+    // supported_versions: [0x0304] (strict TLS 1.3 only!)
+    tlsPushU16(&exts, TLS_EXT_SUPPORTED_VERSIONS);
+    tlsPushU16(&exts, 3);
+    exts.pushByte(2);
+    tlsPushU16(&exts, TLS_VERSION_13);
+    // key_share
+    int entryLen = 4 + keySharePub.len;
+    tlsPushU16(&exts, TLS_EXT_KEY_SHARE);
+    tlsPushU16(&exts, entryLen + 2);
+    tlsPushU16(&exts, entryLen);
+    tlsPushU16(&exts, group);
+    tlsPushU16(&exts, keySharePub.len);
+    exts.pushBytes(keySharePub.data, keySharePub.len);
+
+    tlsPushU16(outBody, exts.len);
+    return match outBody.pushBytes(exts.data, exts.len) { Ok(_) => true, Err(_) => false };
+}
+
+struct ParsedServerHello {
+    bool isHrr;
+    int cipher;
+    int selectedVer;
+    int keyGroup;
+    int keyOff;
+    int keyLen;
+    int cookieOff;
+    int cookieLen;
+    bool hasSupportedVer;
+}
+
+fn tlsParseServerHello(*u8 body, int bodyLen, *u8 expectedSid32, *ParsedServerHello out) => Result<int, TlsError> {
+    if bodyLen < 38 { return Result::Err(TlsError::ProtocolError); }
+    int legacyVer = zx_core::readU16Be(&body[0]);
+    if legacyVer != TLS_LEGACY_VERSION_12 { return Result::Err(TlsError::ProtocolError); }
+    *u8 sRand = &body[2];
+    bool isHrr = tlsIsHrrRandom(sRand);
+    if !isHrr && tlsHasDowngradeSentinel(sRand) {
+        return Result::Err(TlsError::DowngradeDetected);
+    }
+    int sidLen = body[34] as int;
+    if sidLen != 32 || 35 + sidLen + 5 > bodyLen {
+        return Result::Err(TlsError::ProtocolError);
+    }
+    if !zx_core::ctEqualRaw(&body[35], expectedSid32, 32) {
+        return Result::Err(TlsError::ProtocolError);
+    }
+    int pos = 35 + sidLen;
+    int cipher = zx_core::readU16Be(&body[pos]);
+    int comp = body[pos + 2] as int;
+    int extTotal = zx_core::readU16Be(&body[pos + 3]);
+    pos += 5;
+    if comp != 0 || pos + extTotal != bodyLen || !tlsIsSupportedCipher(cipher) {
+        return Result::Err(if !tlsIsSupportedCipher(cipher) { TlsError::UnsupportedCipher } else { TlsError::ProtocolError });
+    }
+    *out = ParsedServerHello {
+        isHrr: isHrr, cipher: cipher, selectedVer: 0,
+        keyGroup: 0, keyOff: 0, keyLen: 0,
+        cookieOff: 0, cookieLen: 0, hasSupportedVer: false,
+    };
+    int extEnd = pos + extTotal;
+    while pos < extEnd {
+        if pos + 4 > extEnd { return Result::Err(TlsError::ProtocolError); }
+        int eType = zx_core::readU16Be(&body[pos]);
+        int eLen = zx_core::readU16Be(&body[pos + 2]);
+        pos += 4;
+        if pos + eLen > extEnd { return Result::Err(TlsError::ProtocolError); }
+        if eType == TLS_EXT_SUPPORTED_VERSIONS {
+            if eLen != 2 { return Result::Err(TlsError::ProtocolError); }
+            out.selectedVer = zx_core::readU16Be(&body[pos]);
+            out.hasSupportedVer = true;
+        } else if eType == TLS_EXT_KEY_SHARE {
+            if isHrr {
+                if eLen != 2 { return Result::Err(TlsError::ProtocolError); }
+                out.keyGroup = zx_core::readU16Be(&body[pos]);
+            } else {
+                if eLen < 4 { return Result::Err(TlsError::ProtocolError); }
+                int grp = zx_core::readU16Be(&body[pos]);
+                int kLen = zx_core::readU16Be(&body[pos + 2]);
+                if 4 + kLen != eLen { return Result::Err(TlsError::ProtocolError); }
+                out.keyGroup = grp;
+                out.keyOff = pos + 4;
+                out.keyLen = kLen;
+            }
+        } else if eType == TLS_EXT_COOKIE && isHrr {
+            if eLen < 2 { return Result::Err(TlsError::ProtocolError); }
+            int cLen = zx_core::readU16Be(&body[pos]);
+            if 2 + cLen != eLen { return Result::Err(TlsError::ProtocolError); }
+            out.cookieOff = pos + 2;
+            out.cookieLen = cLen;
+        }
+        pos += eLen;
+    }
+    if !out.hasSupportedVer || out.selectedVer != TLS_VERSION_13 {
+        return Result::Err(TlsError::DowngradeDetected);
+    }
+    return Result::Ok(0);
+}
+
+fn tlsAlpnWireContains(*ByteBuf alpnWire, *u8 proto, int protoLen) => bool {
+    if alpnWire == null || protoLen <= 0 { return false; }
+    int pos = 0;
+    while pos < alpnWire.len {
+        int plen = alpnWire.data[pos] as int;
+        pos += 1;
+        if pos + plen > alpnWire.len { return false; }
+        if plen == protoLen && zx_core::ctEqualRaw(&alpnWire.data[pos], proto, plen) {
+            return true;
+        }
+        pos += plen;
+    }
+    return false;
+}
+
+fn tlsVerifyCertVerifySig(*X509Cert leaf, int scheme, *u8 signedMsg, int signedMsgLen, *u8 sig, int sigLen) => bool {
+    if leaf == null || !leaf.valid { return false; }
+    if scheme == TLS_SIG_ED25519 {
+        if leaf.keyType != X509_KEY_ED25519 { return false; }
+        return zx_x509::verifySig(leaf, X509_SIG_ED25519, signedMsg, signedMsgLen, sig, sigLen);
+    }
+    if scheme == TLS_SIG_ECDSA_SECP256R1_SHA256 {
+        if leaf.keyType != X509_KEY_EC_P256 { return false; }
+        return zx_x509::verifySig(leaf, X509_SIG_ECDSA_SHA256, signedMsg, signedMsgLen, sig, sigLen);
+    }
+    if scheme == TLS_SIG_ECDSA_SECP384R1_SHA384 {
+        if leaf.keyType != X509_KEY_EC_P384 { return false; }
+        return zx_x509::verifySig(leaf, X509_SIG_ECDSA_SHA384, signedMsg, signedMsgLen, sig, sigLen);
+    }
+    if leaf.keyType != X509_KEY_RSA { return false; }
+    int rsaHash = 0;
+    int hLen = 0;
+    if scheme == TLS_SIG_RSA_PSS_RSAE_SHA256 { rsaHash = RSA_HASH_SHA256; hLen = 32; }
+    else if scheme == TLS_SIG_RSA_PSS_RSAE_SHA384 { rsaHash = RSA_HASH_SHA384; hLen = 48; }
+    else if scheme == TLS_SIG_RSA_PSS_RSAE_SHA512 { rsaHash = RSA_HASH_SHA512; hLen = 64; }
+    else { return false; }
+
+    *u8 dig = allocZeroed<u8>(64);
+    if dig == null { return false; }
+    bool hOk = false;
+    if rsaHash == RSA_HASH_SHA256 {
+        hOk = match zx_crypto::sha256Raw(signedMsg, signedMsgLen, dig) { Ok(_) => true, Err(_) => false };
+    } else if rsaHash == RSA_HASH_SHA384 {
+        hOk = match zx_crypto::sha384Raw(signedMsg, signedMsgLen, dig) { Ok(_) => true, Err(_) => false };
+    } else {
+        hOk = match zx_crypto::sha512Raw(signedMsg, signedMsgLen, dig) { Ok(_) => true, Err(_) => false };
+    }
+    bool ok = hOk && zx_x509::verifyRsaPss(
+        &leaf.der.data[leaf.keyBytesOff], leaf.keyBytesLen,
+        &leaf.der.data[leaf.rsaExpOff], leaf.rsaExpLen,
+        rsaHash, dig, hLen, sig, sigLen, hLen
+    );
+    free(dig);
+    return ok;
+}
+
+/// Runs the full RFC 8446 TLS 1.3 client handshake over `rec`.
+pub fn tlsClientHandshake(
+    *TlsRecordLayer rec, *TlsConfig cfg, str connectHost,
+    *ByteBuf outAlpn, *int outCipher
+) => Result<int, TlsError> {
+    if rec == null || cfg == null { return Result::Err(TlsError::InvalidInput); }
+    outAlpn.clear();
+    if cfg.verifyPeer && !cfg.rootsLoaded {
+        match cfg.loadSystemRoots() {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+    }
+    str verifyHost = if cfg.sniOverride.len > 0 { str_from_parts(cfg.sniOverride.data, cfg.sniOverride.len) } else { connectHost };
+
+    int group = if tlsIsSupportedGroup(cfg.preferredGroup) { cfg.preferredGroup } else { TLS_GROUP_X25519 };
+    *u8 cRandom = allocZeroed<u8>(32);
+    *u8 cSid = allocZeroed<u8>(32);
+    if cRandom == null || cSid == null {
+        if cRandom != null { free(cRandom); } if cSid != null { free(cSid); }
+        return Result::Err(TlsError::OutOfMemory);
+    }
+    if match zx_crypto::randomBytesRaw(cRandom, 32) { Ok(_) => false, Err(_) => true }
+        || match zx_crypto::randomBytesRaw(cSid, 32) { Ok(_) => false, Err(_) => true } {
+        free(cRandom); free(cSid);
+        return Result::Err(TlsError::IoFailed);
+    }
+
+    ByteBuf ephPriv = ByteBuf();
+    ByteBuf ephPub = ByteBuf();
+    if !tlsGenEphemeralKeypair(group, &ephPriv, &ephPub) {
+        free(cRandom); free(cSid);
+        return Result::Err(TlsError::UnsupportedGroup);
+    }
+    ByteBuf cookie = ByteBuf();
+    ByteBuf chBody = ByteBuf();
+    ByteBuf chRaw = ByteBuf();
+    ByteBuf transcript = ByteBuf();
+    if !tlsBuildClientHello(cRandom, cSid, verifyHost, &cfg.alpnWire, group, &ephPub, &cookie, &chBody)
+        || !tlsWrapHandshake(TLS_HT_CLIENT_HELLO, &chBody, &chRaw) {
+        zx_core::ctZeroRaw(ephPriv.data, ephPriv.len);
+        free(cRandom); free(cSid);
+        return Result::Err(TlsError::OutOfMemory);
+    }
+    transcript.pushBytes(chRaw.data, chRaw.len);
+    match rec.sendRecord(TLS_CT_HANDSHAKE, chRaw.data, chRaw.len, TLS_LEGACY_VERSION_10) {
+        Ok(_) => {},
+        Err(e) => { zx_core::ctZeroRaw(ephPriv.data, ephPriv.len); free(cRandom); free(cSid); return Result::Err(e); },
+    }
+
+    int msgType = 0;
+    ByteBuf msgBody = ByteBuf();
+    ByteBuf msgRaw = ByteBuf();
+    match rec.readHandshakeMsg(&msgType, &msgBody, &msgRaw) {
+        Ok(_) => {},
+        Err(e) => { zx_core::ctZeroRaw(ephPriv.data, ephPriv.len); free(cRandom); free(cSid); return Result::Err(e); },
+    }
+    if msgType != TLS_HT_SERVER_HELLO {
+        zx_core::ctZeroRaw(ephPriv.data, ephPriv.len);
+        free(cRandom); free(cSid);
+        return Result::Err(TlsError::ProtocolError);
+    }
+    ParsedServerHello sh = ParsedServerHello {
+        isHrr: false, cipher: 0, selectedVer: 0, keyGroup: 0, keyOff: 0, keyLen: 0, cookieOff: 0, cookieLen: 0, hasSupportedVer: false,
+    };
+    match tlsParseServerHello(msgBody.data, msgBody.len, cSid, &sh) {
+        Ok(_) => {},
+        Err(e) => { zx_core::ctZeroRaw(ephPriv.data, ephPriv.len); free(cRandom); free(cSid); return Result::Err(e); },
+    }
+
+    if sh.isHrr {
+        int hrrCipher = sh.cipher;
+        if !tlsIsSupportedGroup(sh.keyGroup) || sh.keyGroup == group {
+            zx_core::ctZeroRaw(ephPriv.data, ephPriv.len);
+            free(cRandom); free(cSid);
+            return Result::Err(TlsError::UnsupportedGroup);
+        }
+        group = sh.keyGroup;
+        if !tlsReplaceTranscriptWithMessageHash(hrrCipher, &transcript) {
+            zx_core::ctZeroRaw(ephPriv.data, ephPriv.len);
+            free(cRandom); free(cSid);
+            return Result::Err(TlsError::OutOfMemory);
+        }
+        transcript.pushBytes(msgRaw.data, msgRaw.len);
+        cookie.clear();
+        if sh.cookieLen > 0 {
+            cookie.pushBytes(&msgBody.data[sh.cookieOff], sh.cookieLen);
+        }
+        zx_core::ctZeroRaw(ephPriv.data, ephPriv.len);
+        if !tlsGenEphemeralKeypair(group, &ephPriv, &ephPub) {
+            free(cRandom); free(cSid);
+            return Result::Err(TlsError::UnsupportedGroup);
+        }
+        chRaw.clear();
+        if !tlsBuildClientHello(cRandom, cSid, verifyHost, &cfg.alpnWire, group, &ephPub, &cookie, &chBody)
+            || !tlsWrapHandshake(TLS_HT_CLIENT_HELLO, &chBody, &chRaw) {
+            zx_core::ctZeroRaw(ephPriv.data, ephPriv.len);
+            free(cRandom); free(cSid);
+            return Result::Err(TlsError::OutOfMemory);
+        }
+        transcript.pushBytes(chRaw.data, chRaw.len);
+        match rec.sendRecord(TLS_CT_HANDSHAKE, chRaw.data, chRaw.len, TLS_LEGACY_VERSION_12) {
+            Ok(_) => {},
+            Err(e) => { zx_core::ctZeroRaw(ephPriv.data, ephPriv.len); free(cRandom); free(cSid); return Result::Err(e); },
+        }
+        match rec.readHandshakeMsg(&msgType, &msgBody, &msgRaw) {
+            Ok(_) => {},
+            Err(e) => { zx_core::ctZeroRaw(ephPriv.data, ephPriv.len); free(cRandom); free(cSid); return Result::Err(e); },
+        }
+        if msgType != TLS_HT_SERVER_HELLO {
+            zx_core::ctZeroRaw(ephPriv.data, ephPriv.len);
+            free(cRandom); free(cSid);
+            return Result::Err(TlsError::ProtocolError);
+        }
+        match tlsParseServerHello(msgBody.data, msgBody.len, cSid, &sh) {
+            Ok(_) => {},
+            Err(e) => { zx_core::ctZeroRaw(ephPriv.data, ephPriv.len); free(cRandom); free(cSid); return Result::Err(e); },
+        }
+        if sh.isHrr || sh.cipher != hrrCipher {
+            zx_core::ctZeroRaw(ephPriv.data, ephPriv.len);
+            free(cRandom); free(cSid);
+            return Result::Err(TlsError::ProtocolError);
+        }
+    }
+    free(cRandom); free(cSid);
+
+    int cipher = sh.cipher;
+    int hLen = tlsCipherHashLen(cipher);
+    if sh.keyGroup != group {
+        zx_core::ctZeroRaw(ephPriv.data, ephPriv.len);
+        return Result::Err(TlsError::UnsupportedGroup);
+    }
+    transcript.pushBytes(msgRaw.data, msgRaw.len);
+
+    ByteBuf dhe = ByteBuf();
+    bool dheOk = tlsComputeEcdhe(group, ephPriv.data, &msgBody.data[sh.keyOff], sh.keyLen, &dhe);
+    zx_core::ctZeroRaw(ephPriv.data, ephPriv.len);
+    if !dheOk {
+        return Result::Err(TlsError::ProtocolError);
+    }
+
+    *u8 thash = allocZeroed<u8>(48);
+    if thash == null { zx_core::ctZeroRaw(dhe.data, dhe.len); return Result::Err(TlsError::OutOfMemory); }
+    TlsKeySchedule ks = TlsKeySchedule();
+    bool ksOk = tlsHashRaw(cipher, transcript.data, transcript.len, thash)
+        && ks.initEarly(cipher)
+        && ks.deriveHandshake(dhe.data, dhe.len, thash);
+    zx_core::ctZeroRaw(dhe.data, dhe.len);
+    if !ksOk || !rec.setRxKey(cipher, ks.serverHsSecret, false) {
+        free(thash);
+        return Result::Err(TlsError::ProtocolError);
+    }
+
+    // EncryptedExtensions
+    match rec.readHandshakeMsg(&msgType, &msgBody, &msgRaw) {
+        Ok(_) => {},
+        Err(e) => { free(thash); return Result::Err(e); },
+    }
+    if msgType != TLS_HT_ENCRYPTED_EXTENSIONS || msgBody.len < 2 {
+        free(thash); return Result::Err(TlsError::ProtocolError);
+    }
+    int eeLen = zx_core::readU16Be(msgBody.data);
+    if 2 + eeLen != msgBody.len {
+        free(thash); return Result::Err(TlsError::ProtocolError);
+    }
+    int ep = 2;
+    bool sawAlpn = false;
+    while ep < 2 + eeLen {
+        if ep + 4 > 2 + eeLen { free(thash); return Result::Err(TlsError::ProtocolError); }
+        int et = zx_core::readU16Be(&msgBody.data[ep]);
+        int el = zx_core::readU16Be(&msgBody.data[ep + 2]);
+        ep += 4;
+        if ep + el > 2 + eeLen { free(thash); return Result::Err(TlsError::ProtocolError); }
+        if et == TLS_EXT_ALPN {
+            if sawAlpn || el < 4 { free(thash); return Result::Err(TlsError::ProtocolError); }
+            sawAlpn = true;
+            int listLen = zx_core::readU16Be(&msgBody.data[ep]);
+            int pLen = msgBody.data[ep + 2] as int;
+            if 2 + listLen != el || 1 + pLen != listLen || pLen == 0 {
+                free(thash); return Result::Err(TlsError::ProtocolError);
+            }
+            if !tlsAlpnWireContains(&cfg.alpnWire, &msgBody.data[ep + 3], pLen) {
+                free(thash); return Result::Err(TlsError::ProtocolError);
+            }
+            outAlpn.clear();
+            outAlpn.pushBytes(&msgBody.data[ep + 3], pLen);
+        }
+        ep += el;
+    }
+    transcript.pushBytes(msgRaw.data, msgRaw.len);
+
+    // Certificate
+    match rec.readHandshakeMsg(&msgType, &msgBody, &msgRaw) {
+        Ok(_) => {},
+        Err(e) => { free(thash); return Result::Err(e); },
+    }
+    if msgType != TLS_HT_CERTIFICATE || msgBody.len < 4 {
+        free(thash); return Result::Err(TlsError::ProtocolError);
+    }
+    int ctxLen = msgBody.data[0] as int;
+    if ctxLen != 0 { free(thash); return Result::Err(TlsError::ProtocolError); }
+    int listTotal = tlsReadU24Be(&msgBody.data[1]);
+    int cp = 4;
+    if cp + listTotal != msgBody.len || listTotal == 0 {
+        free(thash); return Result::Err(TlsError::BadCertificate);
+    }
+    **X509Cert chain = allocZeroed<*X509Cert>(10) as **X509Cert;
+    if chain == null { free(thash); return Result::Err(TlsError::OutOfMemory); }
+    int chainLen = 0;
+    while cp < 4 + listTotal {
+        if chainLen >= 10 || cp + 3 > 4 + listTotal {
+            int k = 0; while k < chainLen { delete chain[k]; k += 1; }
+            free(chain as *u8); free(thash);
+            return Result::Err(TlsError::BadCertificate);
+        }
+        int certLen = tlsReadU24Be(&msgBody.data[cp]);
+        cp += 3;
+        if certLen <= 0 || cp + certLen + 2 > 4 + listTotal {
+            int k = 0; while k < chainLen { delete chain[k]; k += 1; }
+            free(chain as *u8); free(thash);
+            return Result::Err(TlsError::BadCertificate);
+        }
+        *X509Cert cert = new X509Cert();
+        if cert == null || match zx_x509::parseDer(&msgBody.data[cp], certLen, cert) { Ok(_) => false, Err(_) => true } {
+            if cert != null { delete cert; }
+            int k = 0; while k < chainLen { delete chain[k]; k += 1; }
+            free(chain as *u8); free(thash);
+            return Result::Err(TlsError::BadCertificate);
+        }
+        chain[chainLen] = cert;
+        chainLen += 1;
+        cp += certLen;
+        int ceLen = zx_core::readU16Be(&msgBody.data[cp]);
+        cp += 2;
+        if cp + ceLen > 4 + listTotal {
+            int k = 0; while k < chainLen { delete chain[k]; k += 1; }
+            free(chain as *u8); free(thash);
+            return Result::Err(TlsError::BadCertificate);
+        }
+        cp += ceLen;
+    }
+    if chainLen == 0 {
+        free(chain as *u8); free(thash);
+        return Result::Err(TlsError::BadCertificate);
+    }
+    if cfg.verifyPeer {
+        int nowSec = wallClockUnixSec();
+        match cfg.roots.verifyServerChain(chain, chainLen, verifyHost, nowSec) {
+            Ok(_) => {},
+            Err(_) => {
+                rec.sendAlert(2, TLS_ALERT_BAD_CERTIFICATE);
+                int k = 0; while k < chainLen { delete chain[k]; k += 1; }
+                free(chain as *u8); free(thash);
+                return Result::Err(TlsError::BadCertificate);
+            },
+        }
+    }
+    transcript.pushBytes(msgRaw.data, msgRaw.len);
+    // Compute transcript hash up through Certificate for CertificateVerify.
+    tlsHashRaw(cipher, transcript.data, transcript.len, thash);
+
+    // CertificateVerify
+    match rec.readHandshakeMsg(&msgType, &msgBody, &msgRaw) {
+        Ok(_) => {},
+        Err(e) => {
+            int k = 0; while k < chainLen { delete chain[k]; k += 1; }
+            free(chain as *u8); free(thash);
+            return Result::Err(e);
+        },
+    }
+    if msgType != TLS_HT_CERTIFICATE_VERIFY || msgBody.len < 4 {
+        int k = 0; while k < chainLen { delete chain[k]; k += 1; }
+        free(chain as *u8); free(thash);
+        return Result::Err(TlsError::ProtocolError);
+    }
+    int sigScheme = zx_core::readU16Be(msgBody.data);
+    int sigLen = zx_core::readU16Be(&msgBody.data[2]);
+    if 4 + sigLen != msgBody.len {
+        int k = 0; while k < chainLen { delete chain[k]; k += 1; }
+        free(chain as *u8); free(thash);
+        return Result::Err(TlsError::ProtocolError);
+    }
+    ByteBuf cvContent = ByteBuf();
+    tlsBuildCertVerifyContent("TLS 1.3, server CertificateVerify", thash, hLen, &cvContent);
+    bool cvOk = tlsVerifyCertVerifySig(chain[0], sigScheme, cvContent.data, cvContent.len, &msgBody.data[4], sigLen);
+    int k = 0; while k < chainLen { delete chain[k]; k += 1; }
+    free(chain as *u8);
+    if !cvOk {
+        rec.sendAlert(2, TLS_ALERT_DECRYPT_ERROR);
+        free(thash);
+        return Result::Err(TlsError::CertificateVerifyFailed);
+    }
+    transcript.pushBytes(msgRaw.data, msgRaw.len);
+
+    // Server Finished
+    tlsHashRaw(cipher, transcript.data, transcript.len, thash);
+    match rec.readHandshakeMsg(&msgType, &msgBody, &msgRaw) {
+        Ok(_) => {},
+        Err(e) => { free(thash); return Result::Err(e); },
+    }
+    if msgType != TLS_HT_FINISHED || msgBody.len != hLen {
+        free(thash); return Result::Err(TlsError::ProtocolError);
+    }
+    *u8 expFin = allocZeroed<u8>(48);
+    if expFin == null { free(thash); return Result::Err(TlsError::OutOfMemory); }
+    bool finOk = tlsComputeVerifyData(cipher, ks.serverHsSecret, thash, expFin)
+        && zx_core::ctEqualRaw(expFin, msgBody.data, hLen);
+    if !finOk {
+        rec.sendAlert(2, TLS_ALERT_DECRYPT_ERROR);
+        free(expFin); free(thash);
+        return Result::Err(TlsError::FinishedMismatch);
+    }
+    transcript.pushBytes(msgRaw.data, msgRaw.len);
+    tlsHashRaw(cipher, transcript.data, transcript.len, thash);
+    if !ks.deriveMaster(thash) {
+        free(expFin); free(thash);
+        return Result::Err(TlsError::ProtocolError);
+    }
+
+    // Send Client Finished under client_handshake_traffic_secret.
+    if !rec.setTxKey(cipher, ks.clientHsSecret, false) {
+        free(expFin); free(thash);
+        return Result::Err(TlsError::ProtocolError);
+    }
+    tlsComputeVerifyData(cipher, ks.clientHsSecret, thash, expFin);
+    ByteBuf cFinBody = ByteBuf();
+    cFinBody.pushBytes(expFin, hLen);
+    zx_core::ctZeroRaw(expFin, 48);
+    free(expFin);
+    free(thash);
+    match rec.sendHandshakeMsg(TLS_HT_FINISHED, &cFinBody, TLS_LEGACY_VERSION_12) {
+        Ok(_) => {},
+        Err(e) => { return Result::Err(e); },
+    }
+
+    // Switch to application traffic keys.
+    if !rec.setRxKey(cipher, ks.serverAppSecret, true) || !rec.setTxKey(cipher, ks.clientAppSecret, true) {
+        return Result::Err(TlsError::ProtocolError);
+    }
+    rec.handshakeDone = true;
+    *outCipher = cipher;
+    return Result::Ok(0);
+}

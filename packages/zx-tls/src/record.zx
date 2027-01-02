@@ -1,0 +1,708 @@
+//! RFC 8446 §5 TLS 1.3 record layer with AEAD protection, fragment reassembly,
+//! sequence exhaustion guard, `KeyUpdate`, `close_notify`, and truncation detection.
+
+import "std/core/mem";
+import "std/core/result";
+import "zx-core" as zx_core;
+import "zx-crypto" as zx_crypto;
+import "zx-net" as zx_net;
+import "./keyschedule";
+
+/// Per-direction AEAD traffic key state with automatic zeroization.
+pub class TlsTrafficKeys {
+    pub int cipher;
+    pub int keyLen;
+    pub *u8 key;
+    pub *u8 iv;
+    pub int seq;
+    pub bool active;
+
+    pub TlsTrafficKeys() {
+        this.cipher = 0;
+        this.keyLen = 0;
+        this.key = allocZeroed<u8>(32);
+        this.iv = allocZeroed<u8>(12);
+        this.seq = 0;
+        this.active = false;
+    }
+
+    ~TlsTrafficKeys() {
+        this.reset();
+        if this.key != null { free(this.key); this.key = null; }
+        if this.iv != null { free(this.iv); this.iv = null; }
+    }
+
+    pub fn reset() => void {
+        if this.key != null { zx_core::ctZeroRaw(this.key, 32); }
+        if this.iv != null { zx_core::ctZeroRaw(this.iv, 12); }
+        this.cipher = 0;
+        this.keyLen = 0;
+        this.seq = 0;
+        this.active = false;
+    }
+
+    pub fn install(int cipher, *u8 trafficSecret) => bool {
+        if this.key == null || this.iv == null || trafficSecret == null { return false; }
+        int kLen = tlsCipherKeyLen(cipher);
+        if kLen <= 0 { return false; }
+        this.reset();
+        if !tlsComputeKeyIv(cipher, trafficSecret, this.key, this.iv) {
+            this.reset();
+            return false;
+        }
+        this.cipher = cipher;
+        this.keyLen = kLen;
+        this.seq = 0;
+        this.active = true;
+        return true;
+    }
+
+    private fn buildNonce(*u8 out12) => void {
+        copy_bytes(out12, this.iv, 12);
+        int s = this.seq;
+        int i = 0;
+        while i < 8 {
+            int shift = (7 - i) * 8;
+            int sb = zx_core::lshr64(s, shift) & 0xFF;
+            out12[4 + i] = ((out12[4 + i] as int) ^ sb) as u8;
+            i += 1;
+        }
+    }
+
+    private fn checkSeqAvailable() => bool {
+        // Reserve the final 16 values below 2^64-1 so seq never wraps.
+        return zx_core::ult64(this.seq, -16);
+    }
+
+    /// Encrypts `pt[0..ptLen)` with `innerType` into a complete TLS record appended to `outRec`.
+    pub fn sealRecord(int innerType, *u8 pt, int ptLen, *ByteBuf outRec) => Result<int, TlsError> {
+        if !this.active { return Result::Err(TlsError::ProtocolError); }
+        if ptLen < 0 || ptLen > TLS_MAX_PLAINTEXT || outRec == null {
+            return Result::Err(TlsError::RecordTooLarge);
+        }
+        if !this.checkSeqAvailable() {
+            return Result::Err(TlsError::KeyExhausted);
+        }
+        int innerLen = ptLen + 1;
+        int recPayloadLen = innerLen + 16;
+        *u8 inner = allocZeroed<u8>(innerLen);
+        *u8 nonce = allocZeroed<u8>(12);
+        *u8 hdr = allocZeroed<u8>(5);
+        *u8 ct = allocZeroed<u8>(innerLen);
+        *u8 tag = allocZeroed<u8>(16);
+        if inner == null || nonce == null || hdr == null || ct == null || tag == null {
+            if inner != null { free(inner); }
+            if nonce != null { free(nonce); }
+            if hdr != null { free(hdr); }
+            if ct != null { free(ct); }
+            if tag != null { free(tag); }
+            return Result::Err(TlsError::OutOfMemory);
+        }
+        if ptLen > 0 && pt != null { copy_bytes(inner, pt, ptLen); }
+        inner[ptLen] = (innerType & 0xFF) as u8;
+        hdr[0] = TLS_CT_APP_DATA as u8;
+        hdr[1] = 0x03;
+        hdr[2] = 0x03;
+        zx_core::writeU16Be(&hdr[3], recPayloadLen);
+        this.buildNonce(nonce);
+
+        bool ok = false;
+        if this.cipher == TLS_CHACHA20_POLY1305_SHA256 {
+            ok = match zx_crypto::chacha20Poly1305SealRaw(this.key, nonce, hdr, 5, inner, innerLen, ct, tag) {
+                Ok(_) => true, Err(_) => false,
+            };
+        } else {
+            ok = match zx_crypto::aesGcmSealRaw(this.key, this.keyLen, nonce, hdr, 5, inner, innerLen, ct, tag) {
+                Ok(_) => true, Err(_) => false,
+            };
+        }
+        zx_core::ctZeroRaw(inner, innerLen);
+        zx_core::ctZeroRaw(nonce, 12);
+        free(inner);
+        free(nonce);
+        if !ok {
+            free(hdr); free(ct); free(tag);
+            return Result::Err(TlsError::IoFailed);
+        }
+        this.seq += 1;
+        outRec.clear();
+        bool pushOk = match outRec.pushBytes(hdr, 5) { Ok(_) => true, Err(_) => false }
+            && match outRec.pushBytes(ct, innerLen) { Ok(_) => true, Err(_) => false }
+            && match outRec.pushBytes(tag, 16) { Ok(_) => true, Err(_) => false };
+        free(hdr); free(ct); free(tag);
+        if !pushOk { return Result::Err(TlsError::OutOfMemory); }
+        return Result::Ok(outRec.len);
+    }
+
+    /// Decrypts a TLS 1.3 protected record, verifies AEAD tag, and strips trailing zero padding.
+    pub fn openRecord(*u8 hdr5, *u8 payload, int payloadLen, *int outInnerType, *ByteBuf outPt) => Result<int, TlsError> {
+        if !this.active { return Result::Err(TlsError::ProtocolError); }
+        if payloadLen < 17 || payloadLen > TLS_MAX_CIPHERTEXT {
+            return Result::Err(if payloadLen > TLS_MAX_CIPHERTEXT { TlsError::RecordTooLarge } else { TlsError::DecryptFailed });
+        }
+        if (hdr5[0] as int) != TLS_CT_APP_DATA || (hdr5[1] as int) != 0x03 || (hdr5[2] as int) != 0x03 {
+            return Result::Err(TlsError::ProtocolError);
+        }
+        if !this.checkSeqAvailable() {
+            return Result::Err(TlsError::KeyExhausted);
+        }
+        int ctLen = payloadLen - 16;
+        *u8 tag = &payload[ctLen];
+        *u8 nonce = allocZeroed<u8>(12);
+        *u8 pt = allocZeroed<u8>(ctLen);
+        if nonce == null || pt == null {
+            if nonce != null { free(nonce); }
+            if pt != null { free(pt); }
+            return Result::Err(TlsError::OutOfMemory);
+        }
+        this.buildNonce(nonce);
+        bool ok = false;
+        if this.cipher == TLS_CHACHA20_POLY1305_SHA256 {
+            ok = match zx_crypto::chacha20Poly1305OpenRaw(this.key, nonce, hdr5, 5, payload, ctLen, tag, pt) {
+                Ok(_) => true, Err(_) => false,
+            };
+        } else {
+            ok = match zx_crypto::aesGcmOpenRaw(this.key, this.keyLen, nonce, hdr5, 5, payload, ctLen, tag, pt) {
+                Ok(_) => true, Err(_) => false,
+            };
+        }
+        zx_core::ctZeroRaw(nonce, 12);
+        free(nonce);
+        if !ok {
+            zx_core::ctZeroRaw(pt, ctLen);
+            free(pt);
+            return Result::Err(TlsError::DecryptFailed);
+        }
+        this.seq += 1;
+
+        // Strip trailing zero padding to locate inner content type byte.
+        int end = ctLen - 1;
+        while end >= 0 && (pt[end] as int) == 0 {
+            end -= 1;
+        }
+        if end < 0 {
+            zx_core::ctZeroRaw(pt, ctLen);
+            free(pt);
+            return Result::Err(TlsError::ProtocolError);
+        }
+        int innerType = pt[end] as int;
+        if end > TLS_MAX_PLAINTEXT {
+            zx_core::ctZeroRaw(pt, ctLen);
+            free(pt);
+            return Result::Err(TlsError::RecordTooLarge);
+        }
+        *outInnerType = innerType;
+        outPt.clear();
+        bool pushOk = if end > 0 {
+            match outPt.pushBytes(pt, end) { Ok(_) => true, Err(_) => false }
+        } else {
+            true
+        };
+        zx_core::ctZeroRaw(pt, ctLen);
+        free(pt);
+        if !pushOk { return Result::Err(TlsError::OutOfMemory); }
+        return Result::Ok(end);
+    }
+}
+
+/// Stateful TLS 1.3 record framing layer over a `ByteTransport`.
+pub class TlsRecordLayer {
+    pub ByteTransport tr;
+    pub int timeoutMs;
+    pub int cipher;
+    pub int hashLen;
+    pub TlsTrafficKeys rxKeys;
+    pub TlsTrafficKeys txKeys;
+    pub *u8 rxAppSecret;
+    pub *u8 txAppSecret;
+    pub bool rxEncrypted;
+    pub bool txEncrypted;
+    pub bool handshakeDone;
+    pub bool isServer;
+    pub bool seenCompatCcs;
+    pub bool gotCloseNotify;
+    pub bool sentCloseNotify;
+    pub int consecKeyUpdates;
+    private ByteBuf hsRxBuf;
+    private int hsRxPos;
+    private ByteBuf appRxBuf;
+    private int appRxPos;
+    private ByteBuf tmpRec;
+    private ByteBuf tmpPt;
+
+    pub TlsRecordLayer() {
+        this.tr = ByteTransport { ctx: null, readFn: null, writeFn: null, closeFn: null };
+        this.timeoutMs = 10000;
+        this.cipher = 0;
+        this.hashLen = 0;
+        this.rxKeys = TlsTrafficKeys();
+        this.txKeys = TlsTrafficKeys();
+        this.rxAppSecret = allocZeroed<u8>(48);
+        this.txAppSecret = allocZeroed<u8>(48);
+        this.rxEncrypted = false;
+        this.txEncrypted = false;
+        this.handshakeDone = false;
+        this.isServer = false;
+        this.seenCompatCcs = false;
+        this.gotCloseNotify = false;
+        this.sentCloseNotify = false;
+        this.consecKeyUpdates = 0;
+        this.hsRxBuf = ByteBuf();
+        this.hsRxPos = 0;
+        this.appRxBuf = ByteBuf();
+        this.appRxPos = 0;
+        this.tmpRec = ByteBuf();
+        this.tmpPt = ByteBuf();
+    }
+
+    ~TlsRecordLayer() {
+        this.wipeSecrets();
+        if this.rxAppSecret != null { free(this.rxAppSecret); this.rxAppSecret = null; }
+        if this.txAppSecret != null { free(this.txAppSecret); this.txAppSecret = null; }
+    }
+
+    pub fn wipeSecrets() => void {
+        this.rxKeys.reset();
+        this.txKeys.reset();
+        if this.rxAppSecret != null { zx_core::ctZeroRaw(this.rxAppSecret, 48); }
+        if this.txAppSecret != null { zx_core::ctZeroRaw(this.txAppSecret, 48); }
+        this.rxEncrypted = false;
+        this.txEncrypted = false;
+    }
+
+    pub fn bind(ByteTransport tr, int timeoutMs, bool isServer) => void {
+        this.tr = tr;
+        this.timeoutMs = timeoutMs;
+        this.isServer = isServer;
+        this.cipher = 0;
+        this.hashLen = 0;
+        this.handshakeDone = false;
+        this.seenCompatCcs = false;
+        this.gotCloseNotify = false;
+        this.sentCloseNotify = false;
+        this.consecKeyUpdates = 0;
+        this.hsRxBuf.clear();
+        this.hsRxPos = 0;
+        this.appRxBuf.clear();
+        this.appRxPos = 0;
+        this.wipeSecrets();
+    }
+
+    pub fn setCipher(int cipher) => void {
+        this.cipher = cipher;
+        this.hashLen = tlsCipherHashLen(cipher);
+    }
+
+    pub fn setRxKey(int cipher, *u8 secret, bool isApp) => bool {
+        this.setCipher(cipher);
+        if isApp && this.rxAppSecret != null {
+            copy_bytes(this.rxAppSecret, secret, this.hashLen);
+        }
+        if !this.rxKeys.install(cipher, secret) { return false; }
+        this.rxEncrypted = true;
+        return true;
+    }
+
+    pub fn setTxKey(int cipher, *u8 secret, bool isApp) => bool {
+        this.setCipher(cipher);
+        if isApp && this.txAppSecret != null {
+            copy_bytes(this.txAppSecret, secret, this.hashLen);
+        }
+        if !this.txKeys.install(cipher, secret) { return false; }
+        this.txEncrypted = true;
+        return true;
+    }
+
+    private fn writeRawAll(*u8 data, int len) => Result<int, TlsError> {
+        if this.tr.writeFn == null { return Result::Err(TlsError::Closed); }
+        int sent = 0;
+        while sent < len {
+            int n = this.tr.writeFn(this.tr.ctx, &data[sent], len - sent, this.timeoutMs);
+            if n == -2 { return Result::Err(TlsError::Timeout); }
+            if n <= 0 { return Result::Err(TlsError::IoFailed); }
+            sent += n;
+        }
+        return Result::Ok(sent);
+    }
+
+    private fn readRawExact(*u8 dst, int need) => Result<int, TlsError> {
+        if this.tr.readFn == null { return Result::Err(TlsError::Closed); }
+        int got = 0;
+        while got < need {
+            int n = this.tr.readFn(this.tr.ctx, &dst[got], need - got, this.timeoutMs);
+            if n == -2 { return Result::Err(TlsError::Timeout); }
+            if n == 0 { return Result::Err(TlsError::UnexpectedEof); }
+            if n < 0 { return Result::Err(TlsError::IoFailed); }
+            got += n;
+        }
+        return Result::Ok(got);
+    }
+
+    pub fn sendPlainRecord(int contentType, int legacyVer, *u8 data, int len) => Result<int, TlsError> {
+        if len < 0 || len > TLS_MAX_PLAINTEXT { return Result::Err(TlsError::RecordTooLarge); }
+        this.tmpRec.clear();
+        if match this.tmpRec.reserve(5 + len) { Ok(_) => false, Err(_) => true } {
+            return Result::Err(TlsError::OutOfMemory);
+        }
+        this.tmpRec.pushByte((contentType & 0xFF) as u8);
+        this.tmpRec.pushByte(((legacyVer >> 8) & 0xFF) as u8);
+        this.tmpRec.pushByte((legacyVer & 0xFF) as u8);
+        tlsPushU16(&this.tmpRec, len);
+        if len > 0 && data != null {
+            this.tmpRec.pushBytes(data, len);
+        }
+        return this.writeRawAll(this.tmpRec.data, this.tmpRec.len);
+    }
+
+    pub fn sendRecord(int innerType, *u8 data, int len, int plainLegacyVer) => Result<int, TlsError> {
+        if len < 0 { return Result::Err(TlsError::InvalidInput); }
+        int off = 0;
+        if len == 0 {
+            if this.txEncrypted {
+                match this.txKeys.sealRecord(innerType, null, 0, &this.tmpRec) {
+                    Ok(_) => {},
+                    Err(e) => { return Result::Err(e); },
+                }
+                return this.writeRawAll(this.tmpRec.data, this.tmpRec.len);
+            }
+            return this.sendPlainRecord(innerType, plainLegacyVer, null, 0);
+        }
+        while off < len {
+            int chunk = len - off;
+            if chunk > TLS_MAX_PLAINTEXT { chunk = TLS_MAX_PLAINTEXT; }
+            if this.txEncrypted {
+                match this.txKeys.sealRecord(innerType, &data[off], chunk, &this.tmpRec) {
+                    Ok(_) => {},
+                    Err(e) => { return Result::Err(e); },
+                }
+                match this.writeRawAll(this.tmpRec.data, this.tmpRec.len) {
+                    Ok(_) => {},
+                    Err(e) => { return Result::Err(e); },
+                }
+            } else {
+                match this.sendPlainRecord(innerType, plainLegacyVer, &data[off], chunk) {
+                    Ok(_) => {},
+                    Err(e) => { return Result::Err(e); },
+                }
+            }
+            off += chunk;
+        }
+        return Result::Ok(len);
+    }
+
+    pub fn sendHandshakeMsg(int msgType, *ByteBuf body, int plainLegacyVer) => Result<int, TlsError> {
+        ByteBuf framed = ByteBuf();
+        if !tlsWrapHandshake(msgType, body, &framed) {
+            return Result::Err(TlsError::OutOfMemory);
+        }
+        return this.sendRecord(TLS_CT_HANDSHAKE, framed.data, framed.len, plainLegacyVer);
+    }
+
+    pub fn sendAlert(int level, int desc) => void {
+        *u8 a = allocZeroed<u8>(2);
+        if a == null { return; }
+        a[0] = (level & 0xFF) as u8;
+        a[1] = (desc & 0xFF) as u8;
+        this.sendRecord(TLS_CT_ALERT, a, 2, TLS_LEGACY_VERSION_12);
+        free(a);
+    }
+
+    pub fn sendCloseNotify() => void {
+        if this.sentCloseNotify || this.tr.writeFn == null { return; }
+        this.sentCloseNotify = true;
+        this.sendAlert(1, TLS_ALERT_CLOSE_NOTIFY);
+    }
+
+    /// Receives one TLS record (transparently skipping at most one compat CCS during handshake).
+    pub fn recvRecord(*int outInnerType, *ByteBuf outPayload) => Result<int, TlsError> {
+        *u8 hdr = allocZeroed<u8>(5);
+        if hdr == null { return Result::Err(TlsError::OutOfMemory); }
+        loop {
+            match this.readRawExact(hdr, 5) {
+                Ok(_) => {},
+                Err(e) => { free(hdr); return Result::Err(e); },
+            }
+            int outerType = hdr[0] as int;
+            int maj = hdr[1] as int;
+            int min = hdr[2] as int;
+            int recLen = zx_core::readU16Be(&hdr[3]);
+            if maj != 3 || min < 1 || min > 3 {
+                free(hdr);
+                return Result::Err(TlsError::ProtocolError);
+            }
+            int maxAllowed = if this.rxEncrypted { TLS_MAX_CIPHERTEXT } else { TLS_MAX_PLAINTEXT };
+            if recLen > maxAllowed {
+                free(hdr);
+                return Result::Err(TlsError::RecordTooLarge);
+            }
+            this.tmpPt.clear();
+            if recLen > 0 {
+                if match this.tmpPt.reserve(recLen) { Ok(_) => false, Err(_) => true } {
+                    free(hdr);
+                    return Result::Err(TlsError::OutOfMemory);
+                }
+                match this.readRawExact(this.tmpPt.data, recLen) {
+                    Ok(_) => { this.tmpPt.len = recLen; },
+                    Err(e) => { free(hdr); return Result::Err(e); },
+                }
+            }
+            // Middlebox compatibility ChangeCipherSpec (at most 1 before handshake finishes).
+            if outerType == TLS_CT_CHANGE_CIPHER_SPEC && !this.handshakeDone && !this.seenCompatCcs {
+                if recLen == 1 && (this.tmpPt.data[0] as int) == 1 {
+                    this.seenCompatCcs = true;
+                    continue;
+                }
+                free(hdr);
+                return Result::Err(TlsError::ProtocolError);
+            }
+
+            if !this.rxEncrypted {
+                if outerType == TLS_CT_ALERT {
+                    if recLen != 2 { free(hdr); return Result::Err(TlsError::ProtocolError); }
+                    int desc = this.tmpPt.data[1] as int;
+                    free(hdr);
+                    if desc == TLS_ALERT_CLOSE_NOTIFY {
+                        this.gotCloseNotify = true;
+                        *outInnerType = TLS_CT_ALERT;
+                        outPayload.clear();
+                        return Result::Ok(0);
+                    }
+                    return Result::Err(TlsError::AlertReceived(desc));
+                }
+                *outInnerType = outerType;
+                outPayload.clear();
+                if recLen > 0 {
+                    match outPayload.pushBytes(this.tmpPt.data, recLen) {
+                        Ok(_) => {},
+                        Err(_) => { free(hdr); return Result::Err(TlsError::OutOfMemory); },
+                    }
+                }
+                free(hdr);
+                return Result::Ok(recLen);
+            }
+
+            int innerType = 0;
+            match this.rxKeys.openRecord(hdr, this.tmpPt.data, recLen, &innerType, outPayload) {
+                Ok(_) => {},
+                Err(e) => { free(hdr); return Result::Err(e); },
+            }
+            if innerType == TLS_CT_ALERT {
+                if outPayload.len != 2 { free(hdr); return Result::Err(TlsError::ProtocolError); }
+                int desc = outPayload.data[1] as int;
+                free(hdr);
+                if desc == TLS_ALERT_CLOSE_NOTIFY {
+                    this.gotCloseNotify = true;
+                    *outInnerType = TLS_CT_ALERT;
+                    outPayload.clear();
+                    return Result::Ok(0);
+                }
+                return Result::Err(TlsError::AlertReceived(desc));
+            }
+            *outInnerType = innerType;
+            free(hdr);
+            return Result::Ok(outPayload.len);
+        }
+    }
+
+    private fn compactHsBuf() => void {
+        if this.hsRxPos <= 0 { return; }
+        int avail = this.hsRxBuf.len - this.hsRxPos;
+        if avail <= 0 {
+            this.hsRxBuf.clear();
+            this.hsRxPos = 0;
+            return;
+        }
+        if this.hsRxPos >= 4096 {
+            copy_bytes(this.hsRxBuf.data, &this.hsRxBuf.data[this.hsRxPos], avail);
+            this.hsRxBuf.len = avail;
+            this.hsRxPos = 0;
+        }
+    }
+
+    /// Reads one complete handshake message (handling fragmentation & coalescing).
+    /// Also writes the raw `type || uint24(len) || body` into `outRaw` if non-null.
+    pub fn readHandshakeMsg(*int outMsgType, *ByteBuf outBody, *ByteBuf outRaw) => Result<int, TlsError> {
+        ByteBuf rec = ByteBuf();
+        loop {
+            int avail = this.hsRxBuf.len - this.hsRxPos;
+            if avail >= 4 {
+                *u8 p = &this.hsRxBuf.data[this.hsRxPos];
+                int mType = p[0] as int;
+                int mLen = tlsReadU24Be(&p[1]);
+                if mLen > TLS_MAX_HANDSHAKE_MSG {
+                    return Result::Err(TlsError::RecordTooLarge);
+                }
+                if avail >= 4 + mLen {
+                    *outMsgType = mType;
+                    outBody.clear();
+                    if mLen > 0 {
+                        match outBody.pushBytes(&p[4], mLen) {
+                            Ok(_) => {},
+                            Err(_) => { return Result::Err(TlsError::OutOfMemory); },
+                        }
+                    }
+                    if outRaw != null {
+                        outRaw.clear();
+                        match outRaw.pushBytes(p, 4 + mLen) {
+                            Ok(_) => {},
+                            Err(_) => { return Result::Err(TlsError::OutOfMemory); },
+                        }
+                    }
+                    this.hsRxPos += 4 + mLen;
+                    this.compactHsBuf();
+                    return Result::Ok(mLen);
+                }
+            }
+            int ct = 0;
+            match this.recvRecord(&ct, &rec) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+            if ct == TLS_CT_ALERT && this.gotCloseNotify {
+                return Result::Err(TlsError::UnexpectedEof);
+            }
+            if ct != TLS_CT_HANDSHAKE || rec.len == 0 {
+                return Result::Err(TlsError::ProtocolError);
+            }
+            match this.hsRxBuf.pushBytes(rec.data, rec.len) {
+                Ok(_) => {},
+                Err(_) => { return Result::Err(TlsError::OutOfMemory); },
+            }
+        }
+    }
+
+    /// Sends a TLS 1.3 `KeyUpdate` message and rotates our transmit application key.
+    pub fn sendKeyUpdate(bool requestPeerUpdate) => Result<int, TlsError> {
+        if !this.handshakeDone || !this.txEncrypted {
+            return Result::Err(TlsError::ProtocolError);
+        }
+        ByteBuf body = ByteBuf();
+        body.pushByte(if requestPeerUpdate { 1 } else { 0 });
+        match this.sendHandshakeMsg(TLS_HT_KEY_UPDATE, &body, TLS_LEGACY_VERSION_12) {
+            Ok(_) => {},
+            Err(e) => { return Result::Err(e); },
+        }
+        *u8 nextSec = allocZeroed<u8>(48);
+        if nextSec == null { return Result::Err(TlsError::OutOfMemory); }
+        bool ok = tlsNextTrafficSecret(this.cipher, this.txAppSecret, nextSec)
+            && this.setTxKey(this.cipher, nextSec, true);
+        zx_core::ctZeroRaw(nextSec, 48);
+        free(nextSec);
+        return if ok { Result::Ok(0) } else { Result::Err(TlsError::ProtocolError) };
+    }
+
+    private fn processPostHandshakeBuffer() => Result<int, TlsError> {
+        loop {
+            int avail = this.hsRxBuf.len - this.hsRxPos;
+            if avail < 4 { return Result::Ok(0); }
+            *u8 p = &this.hsRxBuf.data[this.hsRxPos];
+            int mType = p[0] as int;
+            int mLen = tlsReadU24Be(&p[1]);
+            if mLen > TLS_MAX_HANDSHAKE_MSG { return Result::Err(TlsError::RecordTooLarge); }
+            if avail < 4 + mLen { return Result::Ok(0); }
+            *u8 body = &p[4];
+            if mType == TLS_HT_NEW_SESSION_TICKET && !this.isServer {
+                // Ignore session tickets safely (no 0-RTT / resumption).
+            } else if mType == TLS_HT_KEY_UPDATE {
+                if mLen != 1 { return Result::Err(TlsError::ProtocolError); }
+                int req = body[0] as int;
+                if req != 0 && req != 1 { return Result::Err(TlsError::ProtocolError); }
+                this.consecKeyUpdates += 1;
+                if this.consecKeyUpdates > TLS_MAX_CONSEC_KEY_UPDATES {
+                    return Result::Err(TlsError::ProtocolError);
+                }
+                *u8 nextRx = allocZeroed<u8>(48);
+                if nextRx == null { return Result::Err(TlsError::OutOfMemory); }
+                bool ok = tlsNextTrafficSecret(this.cipher, this.rxAppSecret, nextRx)
+                    && this.setRxKey(this.cipher, nextRx, true);
+                zx_core::ctZeroRaw(nextRx, 48);
+                free(nextRx);
+                if !ok { return Result::Err(TlsError::ProtocolError); }
+                if req == 1 {
+                    match this.sendKeyUpdate(false) {
+                        Ok(_) => {},
+                        Err(e) => { return Result::Err(e); },
+                    }
+                }
+            } else {
+                return Result::Err(TlsError::ProtocolError);
+            }
+            this.hsRxPos += 4 + mLen;
+            this.compactHsBuf();
+        }
+    }
+
+    /// Reads decrypted application data into `dst[0..maxLen)`.
+    /// Returns `Ok(0)` ONLY upon receiving an authenticated `close_notify` alert.
+    pub fn readAppData(*u8 dst, int maxLen) => Result<int, TlsError> {
+        if dst == null || maxLen <= 0 { return Result::Err(TlsError::InvalidInput); }
+        if this.appRxPos < this.appRxBuf.len {
+            int avail = this.appRxBuf.len - this.appRxPos;
+            int take = if avail < maxLen { avail } else { maxLen };
+            copy_bytes(dst, &this.appRxBuf.data[this.appRxPos], take);
+            this.appRxPos += take;
+            if this.appRxPos >= this.appRxBuf.len {
+                this.appRxBuf.clear();
+                this.appRxPos = 0;
+            }
+            return Result::Ok(take);
+        }
+        if this.gotCloseNotify { return Result::Ok(0); }
+
+        ByteBuf rec = ByteBuf();
+        loop {
+            int ct = 0;
+            match this.recvRecord(&ct, &rec) {
+                Ok(_) => {},
+                Err(e) => { return Result::Err(e); },
+            }
+            if ct == TLS_CT_ALERT && this.gotCloseNotify {
+                return Result::Ok(0);
+            }
+            if ct == TLS_CT_HANDSHAKE {
+                if rec.len == 0 { return Result::Err(TlsError::ProtocolError); }
+                match this.hsRxBuf.pushBytes(rec.data, rec.len) {
+                    Ok(_) => {},
+                    Err(_) => { return Result::Err(TlsError::OutOfMemory); },
+                }
+                match this.processPostHandshakeBuffer() {
+                    Ok(_) => {},
+                    Err(e) => { return Result::Err(e); },
+                }
+                continue;
+            }
+            if ct != TLS_CT_APP_DATA {
+                return Result::Err(TlsError::ProtocolError);
+            }
+            this.consecKeyUpdates = 0;
+            if rec.len == 0 { continue; }
+            int take = if rec.len < maxLen { rec.len } else { maxLen };
+            copy_bytes(dst, rec.data, take);
+            if take < rec.len {
+                this.appRxBuf.clear();
+                this.appRxPos = 0;
+                match this.appRxBuf.pushBytes(&rec.data[take], rec.len - take) {
+                    Ok(_) => {},
+                    Err(_) => { return Result::Err(TlsError::OutOfMemory); },
+                }
+            }
+            return Result::Ok(take);
+        }
+    }
+
+    /// Writes decrypted application data, chunked to `<= 16384` bytes per TLS record.
+    pub fn writeAppData(*u8 src, int len) => Result<int, TlsError> {
+        if !this.handshakeDone || !this.txEncrypted {
+            return Result::Err(TlsError::ProtocolError);
+        }
+        if len == 0 { return Result::Ok(0); }
+        if src == null || len < 0 { return Result::Err(TlsError::InvalidInput); }
+        return this.sendRecord(TLS_CT_APP_DATA, src, len, TLS_LEGACY_VERSION_12);
+    }
+
+    pub fn closeTransport() => void {
+        if this.tr.closeFn != null {
+            this.tr.closeFn(this.tr.ctx);
+        }
+    }
+}
