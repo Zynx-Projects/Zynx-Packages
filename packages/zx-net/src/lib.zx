@@ -1,9 +1,10 @@
-//! Official Zynx Ergonomic Networking Library (`zx-net` 0.1.0).
+//! Official Zynx High-Level Networking Library (`zx-net` 0.1.0).
 //!
-//! Built on stock `Zynx v0.7.0` `std/net` + `zx-dns 0.2.0` (CI-safe with released v0.7.0).
-//! Adds unified `"host:port"` / IPv6 endpoints, full-platform `SO_REUSEADDR` / `TCP_NODELAY` /
-//! `shutdown` / `localPort()`, RAII `NetStream` (`sendAll`, `recvExact`, `readLine`, `readAll`),
-//! `NetListener`, `NetUdp`, and `ByteTransport` / `MemPipe`.
+//! Built directly on `Zynx v0.7.1+` `std/net/net` primitives + `zx-dns 0.2.0` (zero duplicate OS
+//! syscalls or FFI). Trades some low-level flexibility for convenience: unified `"host:port"` / IPv6
+//! endpoints, RAII `NetStream` (`sendAll`, `recvExact`, `readLine`, `readAll`), `NetListener`,
+//! `NetUdp`, `localPort()`, and `ByteTransport` / `MemPipe`.
+//! For custom protocols, raw `fd`/L2 frames, or minimal zero-buffer overhead, use `std/net/net` directly.
 //!
 //! Quickstart:
 //! ```zynx

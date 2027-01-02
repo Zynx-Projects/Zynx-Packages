@@ -1,4 +1,4 @@
-//! Ergonomic RAII dual-stack TCP stream (`NetStream`).
+//! Ergonomic RAII dual-stack TCP stream (`NetStream`) layered over `std/net/net::TcpStream`.
 
 import "std/core/mem";
 import "std/net/net";
@@ -40,14 +40,15 @@ fn netStreamTrClose(*u8 raw) => void {
 }
 
 /// High-level RAII TCP stream supporting hostname/IPv4/IPv6 connect, deadlines,
-/// `sendAll`, `recvExact`, `readLine`, `readUntil`, `readAll`, and `ByteTransport`.
+/// `sendAll`, `recvExact`, `readLine`, `readAll`, and `ByteTransport`.
+/// Built on `std/net/net::TcpStream`; for zero-buffering raw fd control, use `std/net/net` directly.
 pub class NetStream {
-    private int fd;
+    private *TcpStream inner;
     private ByteBuf rxBuf;
     private int rxPos;
 
     pub NetStream() {
-        this.fd = -1;
+        this.inner = null;
         this.rxBuf = ByteBuf();
         this.rxPos = 0;
     }
@@ -59,11 +60,13 @@ pub class NetStream {
     /// Takes ownership of an already-connected socket descriptor.
     pub fn adoptFd(int handle) => void {
         this.close();
-        this.fd = handle;
+        if handle >= 0 {
+            this.inner = new TcpStream(handle);
+        }
     }
 
-    pub fn rawFd() => int => this.fd;
-    pub fn isOpen() => bool => this.fd >= 0;
+    pub fn rawFd() => int => if this.inner != null { this.inner.rawFd() } else { -1 };
+    pub fn isOpen() => bool => this.inner != null && this.inner.isOpen();
 
     /// Connects to `"example.com:80"`, `"127.0.0.1:8080"`, or `"[::1]:8080"`.
     pub fn connect(str endpoint, int timeoutMs) => Result<int, NetError> {
@@ -87,6 +90,9 @@ pub class NetStream {
             Err(e) => { return Result::Err(e); },
         };
         this.adoptFd(sock);
+        if this.inner == null {
+            return Result::Err(NetError::OutOfMemory);
+        }
         if timeoutMs > 0 {
             int ioRem = (deadlineNs - monotonicNs()) / 1000000;
             if ioRem > 0 { this.setTimeout(ioRem); }
@@ -107,25 +113,50 @@ pub class NetStream {
     }
 
     pub fn close() => void {
-        if this.fd >= 0 {
-            znetClose(this.fd);
-            this.fd = -1;
+        if this.inner != null {
+            delete this.inner;
+            this.inner = null;
         }
         this.rxBuf.clear();
         this.rxPos = 0;
     }
 
     pub fn setTimeout(int timeoutMs) => void {
-        if this.fd < 0 { return; }
-        setSocketRecvTimeout(this.fd, timeoutMs);
-        setSocketSendTimeout(this.fd, timeoutMs);
+        if this.inner == null { return; }
+        this.inner.setTimeout(timeoutMs);
     }
 
-    pub fn setNoDelay(bool enabled) => bool => znetSetNoDelay(this.fd, enabled);
-    pub fn setKeepAlive(bool enabled) => bool => znetSetKeepAlive(this.fd, enabled);
-    pub fn shutdownWrite() => Result<int, NetError> => znetShutdown(this.fd, ZNET_SHUT_WR);
-    pub fn localAddr() => Result<SocketAddr, NetError> => znetQueryAddr(this.fd, false);
-    pub fn peerAddr() => Result<SocketAddr, NetError> => znetQueryAddr(this.fd, true);
+    pub fn setNoDelay(bool enabled) => bool {
+        return this.inner != null && result_is_ok(this.inner.setNoDelay(enabled));
+    }
+
+    pub fn setKeepAlive(bool enabled) => bool {
+        return this.inner != null && result_is_ok(this.inner.setKeepAlive(enabled));
+    }
+
+    pub fn shutdownWrite() => Result<int, NetError> {
+        if this.inner == null { return Result::Err(NetError::Closed); }
+        return match this.inner.shutdownWrite() {
+            Ok(v) => Result::Ok(v),
+            Err(_) => Result::Err(NetError::IoFailed("net: shutdown failed")),
+        };
+    }
+
+    pub fn localAddr() => Result<SocketAddr, NetError> {
+        if this.inner == null { return Result::Err(NetError::Closed); }
+        return match this.inner.localAddr() {
+            Ok(sa) => Result::Ok(sa),
+            Err(_) => Result::Err(NetError::IoFailed("net: getsockname failed")),
+        };
+    }
+
+    pub fn peerAddr() => Result<SocketAddr, NetError> {
+        if this.inner == null { return Result::Err(NetError::Closed); }
+        return match this.inner.peerAddr() {
+            Ok(sa) => Result::Ok(sa),
+            Err(_) => Result::Err(NetError::IoFailed("net: getpeername failed")),
+        };
+    }
 
     pub fn localPort() => int {
         return match this.localAddr() { Ok(sa) => sa.port, Err(_) => -1 };
@@ -133,20 +164,21 @@ pub class NetStream {
 
     /// Sends all `len` bytes, handling partial writes and optional `timeoutMs`.
     pub fn sendAllRaw(*u8 ptr, int len, int timeoutMs) => Result<int, NetError> {
-        if this.fd < 0 { return Result::Err(NetError::Closed); }
+        if !this.isOpen() { return Result::Err(NetError::Closed); }
         if len < 0 || (len > 0 && ptr == null) { return Result::Err(NetError::IoFailed("net: invalid send buffer")); }
         if len == 0 { return Result::Ok(0); }
+        int fd = this.inner.rawFd();
         int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };
         int sent = 0;
         while sent < len {
             if deadlineNs > 0 {
                 int remMs = (deadlineNs - monotonicNs()) / 1000000;
                 if remMs <= 0 { return Result::Err(NetError::Timeout); }
-                int rev = pollOne(this.fd, POLL_OUT, remMs);
+                int rev = pollOne(fd, POLL_OUT, remMs);
                 if rev == 0 { return Result::Err(NetError::Timeout); }
                 if rev < 0 { return Result::Err(NetError::IoFailed("net: poll failed on send")); }
             }
-            int n = znetSend(this.fd, &ptr[sent], len - sent);
+            int n = this.inner.send(str_from_parts(&ptr[sent], len - sent));
             if n <= 0 { return Result::Err(NetError::IoFailed("net: send() failed")); }
             sent += n;
         }
@@ -159,7 +191,7 @@ pub class NetStream {
 
     /// Receives up to `maxLen` bytes into `buf` (`0` = clean EOF). Drains internal line buffer first.
     pub fn recvSomeRaw(*u8 buf, int maxLen, int timeoutMs) => Result<int, NetError> {
-        if this.fd < 0 { return Result::Err(NetError::Closed); }
+        if !this.isOpen() { return Result::Err(NetError::Closed); }
         if buf == null || maxLen <= 0 { return Result::Err(NetError::IoFailed("net: invalid recv buffer")); }
         if this.rxPos < this.rxBuf.len {
             int avail = this.rxBuf.len - this.rxPos;
@@ -173,11 +205,11 @@ pub class NetStream {
             return Result::Ok(take);
         }
         if timeoutMs > 0 {
-            int rev = pollOne(this.fd, POLL_IN, timeoutMs);
+            int rev = pollOne(this.inner.rawFd(), POLL_IN, timeoutMs);
             if rev == 0 { return Result::Err(NetError::Timeout); }
             if rev < 0 { return Result::Err(NetError::IoFailed("net: poll failed on recv")); }
         }
-        int n = znetRecv(this.fd, buf, maxLen);
+        int n = this.inner.recv(buf, maxLen);
         if n < 0 { return Result::Err(NetError::IoFailed("net: recv() failed")); }
         return Result::Ok(n);
     }
@@ -206,7 +238,7 @@ pub class NetStream {
 
     /// Reads one LF/CRLF line into `out` (strips ending). Returns `Ok(true)` if a line was read, `Ok(false)` on EOF.
     pub fn readLine(*ByteBuf out, int maxBytes, int timeoutMs) => Result<bool, NetError> {
-        if this.fd < 0 { return Result::Err(NetError::Closed); }
+        if !this.isOpen() { return Result::Err(NetError::Closed); }
         if out == null || maxBytes <= 0 { return Result::Err(NetError::IoFailed("net: invalid readLine args")); }
         out.clear();
         int deadlineNs = if timeoutMs > 0 { monotonicNs() + timeoutMs * 1000000 } else { 0 };

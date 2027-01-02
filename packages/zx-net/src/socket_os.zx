@@ -1,419 +1,79 @@
-//! Self-contained cross-platform dual-stack OS socket layer for `zx-net`.
-//! Compatible with stock released `Zynx v0.7.0` `std/net` (does not depend on unreleased stdlib hooks).
+//! Thin `zx-net` error-mapping and helper adapter over `Zynx v0.7.1+` `std/net/net` primitives.
+//!
+//! Architectural boundary:
+//! - `std/net/net` owns all OS socket syscalls, `ws2_32.dll`/`libSystem` FFI, `sockaddr` codecs,
+//!   socket options, `shutdown`, `poll`, L2 Ethernet/BPF, and stateless IP/CIDR/MAC types.
+//! - `zx-net` does NOT duplicate raw syscalls or FFI bindings; it builds higher-level, convenient
+//!   application abstractions (`Endpoint`, `NetStream`, `NetListener`, `NetUdp`, `ByteTransport`, `MemPipe`).
 
-import "std/sys/ffi";
 import "std/core/mem";
 import "std/net/net";
-import "std/sys/os";
 import "std/core/result";
-import "zx-core" as zx_core;
 import "./addr";
 
-fn znetSysClose() => int => if arch_id() == ARCH_ARM64 { 57 } else { 3 };
-fn znetSysSocket() => int => if arch_id() == ARCH_ARM64 { 198 } else { 41 };
-fn znetSysConnect() => int => if arch_id() == ARCH_ARM64 { 203 } else { 42 };
-fn znetSysAccept() => int => if arch_id() == ARCH_ARM64 { 202 } else { 43 };
-fn znetSysSendto() => int => if arch_id() == ARCH_ARM64 { 206 } else { 44 };
-fn znetSysRecvfrom() => int => if arch_id() == ARCH_ARM64 { 207 } else { 45 };
-fn znetSysShutdown() => int => if arch_id() == ARCH_ARM64 { 210 } else { 48 };
-fn znetSysBind() => int => if arch_id() == ARCH_ARM64 { 200 } else { 49 };
-fn znetSysListen() => int => if arch_id() == ARCH_ARM64 { 201 } else { 50 };
-fn znetSysGetsockname() => int => if arch_id() == ARCH_ARM64 { 204 } else { 51 };
-fn znetSysGetpeername() => int => if arch_id() == ARCH_ARM64 { 205 } else { 52 };
-fn znetSysSetsockopt() => int => if arch_id() == ARCH_ARM64 { 208 } else { 54 };
-fn znetSysGetsockopt() => int => if arch_id() == ARCH_ARM64 { 209 } else { 55 };
+pub val int ZNET_SHUT_RD = SHUT_RD;
+pub val int ZNET_SHUT_WR = SHUT_WR;
+pub val int ZNET_SHUT_RDWR = SHUT_RDWR;
 
-pub val int ZNET_SHUT_RD = 0;
-pub val int ZNET_SHUT_WR = 1;
-pub val int ZNET_SHUT_RDWR = 2;
+pub fn znetAfInet6() => int => afInet6();
 
-pub fn znetAfInet6() => int {
-    int os = os_id();
-    if os == OS_WINDOWS { return 23; }
-    if os == OS_MACOS { return 30; }
-    return 10;
-}
+pub fn znetInit() => bool => netInit();
 
-struct ZNetApi {
-    bool ready;
-    *u8 lib;
-    *u8 fnSocket;
-    *u8 fnBind;
-    *u8 fnListen;
-    *u8 fnAccept;
-    *u8 fnConnect;
-    *u8 fnSend;
-    *u8 fnRecv;
-    *u8 fnSendTo;
-    *u8 fnRecvFrom;
-    *u8 fnClose;
-    *u8 fnSetSockOpt;
-    *u8 fnGetSockOpt;
-    *u8 fnShutdown;
-    *u8 fnGetSockName;
-    *u8 fnGetPeerName;
-}
-
-ZNetApi gZNet = ZNetApi {
-    ready: false, lib: null,
-    fnSocket: null, fnBind: null, fnListen: null, fnAccept: null, fnConnect: null,
-    fnSend: null, fnRecv: null, fnSendTo: null, fnRecvFrom: null, fnClose: null,
-    fnSetSockOpt: null, fnGetSockOpt: null, fnShutdown: null, fnGetSockName: null, fnGetPeerName: null,
-};
-
-pub fn znetInit() => bool {
-    if !netInit() { return false; }
-    if gZNet.ready { return true; }
-    int os = os_id();
-    if os == OS_LINUX {
-        gZNet.ready = true;
-        return true;
-    }
-    if os == OS_WINDOWS {
-        *u8 lib = dl_open("ws2_32.dll");
-        if lib == null { return false; }
-        gZNet.lib = lib;
-        gZNet.fnSocket = dl_sym(lib, "socket");
-        gZNet.fnBind = dl_sym(lib, "bind");
-        gZNet.fnListen = dl_sym(lib, "listen");
-        gZNet.fnAccept = dl_sym(lib, "accept");
-        gZNet.fnConnect = dl_sym(lib, "connect");
-        gZNet.fnSend = dl_sym(lib, "send");
-        gZNet.fnRecv = dl_sym(lib, "recv");
-        gZNet.fnSendTo = dl_sym(lib, "sendto");
-        gZNet.fnRecvFrom = dl_sym(lib, "recvfrom");
-        gZNet.fnClose = dl_sym(lib, "closesocket");
-        gZNet.fnSetSockOpt = dl_sym(lib, "setsockopt");
-        gZNet.fnGetSockOpt = dl_sym(lib, "getsockopt");
-        gZNet.fnShutdown = dl_sym(lib, "shutdown");
-        gZNet.fnGetSockName = dl_sym(lib, "getsockname");
-        gZNet.fnGetPeerName = dl_sym(lib, "getpeername");
-        gZNet.ready = gZNet.fnSocket != null && gZNet.fnClose != null;
-        return gZNet.ready;
-    }
-    if os == OS_MACOS {
-        *u8 lib = dl_open("/usr/lib/libSystem.B.dylib");
-        if lib == null { return false; }
-        gZNet.lib = lib;
-        gZNet.fnSocket = dl_sym(lib, "socket");
-        gZNet.fnBind = dl_sym(lib, "bind");
-        gZNet.fnListen = dl_sym(lib, "listen");
-        gZNet.fnAccept = dl_sym(lib, "accept");
-        gZNet.fnConnect = dl_sym(lib, "connect");
-        gZNet.fnSend = dl_sym(lib, "send");
-        gZNet.fnRecv = dl_sym(lib, "recv");
-        gZNet.fnSendTo = dl_sym(lib, "sendto");
-        gZNet.fnRecvFrom = dl_sym(lib, "recvfrom");
-        gZNet.fnClose = dl_sym(lib, "close");
-        gZNet.fnSetSockOpt = dl_sym(lib, "setsockopt");
-        gZNet.fnGetSockOpt = dl_sym(lib, "getsockopt");
-        gZNet.fnShutdown = dl_sym(lib, "shutdown");
-        gZNet.fnGetSockName = dl_sym(lib, "getsockname");
-        gZNet.fnGetPeerName = dl_sym(lib, "getpeername");
-        gZNet.ready = gZNet.fnSocket != null && gZNet.fnClose != null;
-        return gZNet.ready;
-    }
-    return false;
-}
-
-/// Encodes a 28-byte OS-native `sockaddr_in6`.
+/// Encodes a 28-byte OS-native `sockaddr_in6` via `std/net/net`.
 pub fn znetEncodeSockAddrV6(*u8 out28, Ipv6Addr ip, int port) => void {
-    zeroBytes(out28, 28);
-    int fam = znetAfInet6();
-    if os_id() == OS_MACOS {
-        out28[0] = 28;
-        out28[1] = fam as u8;
-    } else {
-        zx_core::writeU16Le(&out28[0], fam);
-    }
-    zx_core::writeU16Be(&out28[2], port);
-    zx_core::writeU16Be(&out28[8], ip.s0 as int);
-    zx_core::writeU16Be(&out28[10], ip.s1 as int);
-    zx_core::writeU16Be(&out28[12], ip.s2 as int);
-    zx_core::writeU16Be(&out28[14], ip.s3 as int);
-    zx_core::writeU16Be(&out28[16], ip.s4 as int);
-    zx_core::writeU16Be(&out28[18], ip.s5 as int);
-    zx_core::writeU16Be(&out28[20], ip.s6 as int);
-    zx_core::writeU16Be(&out28[22], ip.s7 as int);
+    encodeSockAddrV6(out28, ip, port);
 }
 
-/// Decodes a raw OS `sockaddr_in` or `sockaddr_in6` into `SocketAddr`.
+/// Decodes a raw OS `sockaddr_in` or `sockaddr_in6` into `SocketAddr` via `std/net/net`.
 pub fn znetDecodeSockAddr(*u8 raw, int len) => Result<SocketAddr, NetError> {
-    if raw == null || len < 16 {
-        return Result::Err(NetError::IoFailed("net: sockaddr too small"));
-    }
-    int fam = if os_id() == OS_MACOS { raw[1] as int } else { zx_core::readU16Le(&raw[0]) };
-    int port = zx_core::readU16Be(&raw[2]);
-    if fam == AF_INET {
-        return Result::Ok(SocketAddr {
-            ip: IpAddr::V4(Ipv4Addr { a: raw[4], b: raw[5], c: raw[6], d: raw[7] }),
-            port: port,
-        });
-    }
-    if fam == znetAfInet6() && len >= 28 {
-        return Result::Ok(SocketAddr {
-            ip: IpAddr::V6(Ipv6Addr {
-                s0: zx_core::readU16Be(&raw[8]) as u16,
-                s1: zx_core::readU16Be(&raw[10]) as u16,
-                s2: zx_core::readU16Be(&raw[12]) as u16,
-                s3: zx_core::readU16Be(&raw[14]) as u16,
-                s4: zx_core::readU16Be(&raw[16]) as u16,
-                s5: zx_core::readU16Be(&raw[18]) as u16,
-                s6: zx_core::readU16Be(&raw[20]) as u16,
-                s7: zx_core::readU16Be(&raw[22]) as u16,
-            }),
-            port: port,
-        });
-    }
-    return Result::Err(NetError::Unsupported);
-}
-
-pub fn znetSocket(int domain, int sockType, int proto) => int {
-    if !znetInit() { return -1; }
-    if os_id() == OS_LINUX {
-        int fd = linux_syscall6(znetSysSocket(), domain, sockType, proto, 0, 0, 0);
-        return if fd < 0 { -1 } else { fd };
-    }
-    return ffiCall3(gZNet.fnSocket, domain, sockType, proto);
-}
-
-pub fn znetClose(int fd) => void {
-    if fd < 0 || !znetInit() { return; }
-    if os_id() == OS_LINUX {
-        linux_syscall6(znetSysClose(), fd, 0, 0, 0, 0, 0);
-        return;
-    }
-    if gZNet.fnClose != null { ffiCall1(gZNet.fnClose, fd); }
-}
-
-pub fn znetSetSockOptInt(int fd, int level, int optName, int value) => bool {
-    if fd < 0 || !znetInit() { return false; }
-    *u8 opt = allocZeroed<u8>(4);
-    if opt == null { return false; }
-    zx_core::writeU32Le(opt, value);
-    int rc = -1;
-    if os_id() == OS_LINUX {
-        rc = linux_syscall6(znetSysSetsockopt(), fd, level, optName, opt as int, 4, 0);
-    } else if gZNet.fnSetSockOpt != null {
-        rc = ffiCall5(gZNet.fnSetSockOpt, fd, level, optName, opt as int, 4);
-    }
-    free(opt);
-    return rc == 0;
+    return match decodeSockAddr(raw, len) {
+        Ok(sa) => Result::Ok(sa),
+        Err(e) => match e {
+            Other(msg) => Result::Err(NetError::IoFailed(msg)),
+            _ => Result::Err(NetError::Unsupported),
+        },
+    };
 }
 
 pub fn znetSetReuseAddr(int fd, bool enabled) => bool {
-    int os = os_id();
-    return znetSetSockOptInt(fd, if os == OS_LINUX { 1 } else { 0xFFFF }, if os == OS_LINUX { 2 } else { 0x0004 }, if enabled { 1 } else { 0 });
+    return result_is_ok(setSocketReuseAddr(fd, enabled));
 }
 
 pub fn znetSetNoDelay(int fd, bool enabled) => bool {
-    return znetSetSockOptInt(fd, IPPROTO_TCP, 1, if enabled { 1 } else { 0 });
+    return result_is_ok(setSocketNoDelay(fd, enabled));
 }
 
 pub fn znetSetKeepAlive(int fd, bool enabled) => bool {
-    int os = os_id();
-    return znetSetSockOptInt(fd, if os == OS_LINUX { 1 } else { 0xFFFF }, if os == OS_LINUX { 9 } else { 0x0008 }, if enabled { 1 } else { 0 });
-}
-
-pub fn znetSetV6Only(int fd, bool v6Only) => bool {
-    return znetSetSockOptInt(fd, 41, if os_id() == OS_LINUX { 26 } else { 27 }, if v6Only { 1 } else { 0 });
-}
-
-pub fn znetGetSoError(int fd) => int {
-    int os = os_id();
-    int level = if os == OS_LINUX { 1 } else { 0xFFFF };
-    int opt = if os == OS_LINUX { 4 } else { 0x1007 };
-    *u8 errBuf = allocZeroed<u8>(4);
-    *u8 lenBuf = allocZeroed<u8>(4);
-    if errBuf == null || lenBuf == null {
-        if errBuf != null { free(errBuf); }
-        if lenBuf != null { free(lenBuf); }
-        return -1;
-    }
-    zx_core::writeU32Le(lenBuf, 4);
-    int rc = -1;
-    if os == OS_LINUX {
-        rc = linux_syscall6(znetSysGetsockopt(), fd, level, opt, errBuf as int, lenBuf as int, 0);
-    } else if gZNet.fnGetSockOpt != null {
-        rc = ffiCall5(gZNet.fnGetSockOpt, fd, level, opt, errBuf as int, lenBuf as int);
-    }
-    int v = zx_core::readU32Le(errBuf);
-    free(errBuf);
-    free(lenBuf);
-    return if rc == 0 { v } else { -1 };
+    return result_is_ok(setSocketKeepAlive(fd, enabled));
 }
 
 pub fn znetShutdown(int fd, int how) => Result<int, NetError> {
-    if fd < 0 || !znetInit() { return Result::Err(NetError::Closed); }
-    int rc = -1;
-    if os_id() == OS_LINUX {
-        rc = linux_syscall6(znetSysShutdown(), fd, how, 0, 0, 0, 0);
-    } else if gZNet.fnShutdown != null {
-        rc = ffiCall2(gZNet.fnShutdown, fd, how);
-    }
-    return if rc == 0 { Result::Ok(0) } else { Result::Err(NetError::IoFailed("net: shutdown failed")) };
+    return match shutdownSocket(fd, how) {
+        Ok(v) => Result::Ok(v),
+        Err(_) => Result::Err(NetError::IoFailed("net: shutdown failed")),
+    };
 }
 
 pub fn znetQueryAddr(int fd, bool peer) => Result<SocketAddr, NetError> {
-    if fd < 0 || !znetInit() { return Result::Err(NetError::Closed); }
-    *u8 raw = allocZeroed<u8>(32);
-    *u8 lenBuf = allocZeroed<u8>(4);
-    if raw == null || lenBuf == null {
-        if raw != null { free(raw); }
-        if lenBuf != null { free(lenBuf); }
-        return Result::Err(NetError::OutOfMemory);
-    }
-    zx_core::writeU32Le(lenBuf, 32);
-    int rc = -1;
-    if os_id() == OS_LINUX {
-        rc = linux_syscall6(if peer { znetSysGetpeername() } else { znetSysGetsockname() }, fd, raw as int, lenBuf as int, 0, 0, 0);
-    } else {
-        *u8 fp = if peer { gZNet.fnGetPeerName } else { gZNet.fnGetSockName };
-        if fp != null { rc = ffiCall3(fp, fd, raw as int, lenBuf as int); }
-    }
-    if rc != 0 {
-        free(raw); free(lenBuf);
-        return Result::Err(NetError::IoFailed("net: address query failed"));
-    }
-    int alen = zx_core::readU32Le(lenBuf);
-    Result<SocketAddr, NetError> out = znetDecodeSockAddr(raw, alen);
-    free(raw); free(lenBuf);
-    return out;
-}
-
-pub fn znetBind(int fd, SocketAddr sa) => Result<int, NetError> {
-    if fd < 0 || !znetInit() { return Result::Err(NetError::Closed); }
-    *u8 raw = allocZeroed<u8>(28);
-    if raw == null { return Result::Err(NetError::OutOfMemory); }
-    int alen = 16;
-    match sa.ip {
-        V4(v4) => { encodeSockAddrV4(raw, v4.a, v4.b, v4.c, v4.d, sa.port); alen = 16; },
-        V6(v6) => { znetEncodeSockAddrV6(raw, v6, sa.port); alen = 28; },
-    }
-    int rc = if os_id() == OS_LINUX {
-        linux_syscall6(znetSysBind(), fd, raw as int, alen, 0, 0, 0)
-    } else {
-        ffiCall3(gZNet.fnBind, fd, raw as int, alen)
+    Result<SocketAddr, IoError> r = if peer { getSocketPeerAddr(fd) } else { getSocketLocalAddr(fd) };
+    return match r {
+        Ok(sa) => Result::Ok(sa),
+        Err(_) => Result::Err(NetError::IoFailed("net: address query failed")),
     };
-    free(raw);
-    return if rc == 0 { Result::Ok(0) } else { Result::Err(NetError::BindFailed("net: bind() failed")) };
 }
 
-pub fn znetListen(int fd, int backlog) => Result<int, NetError> {
-    int bl = if backlog < 1 { 16 } else { backlog };
-    int rc = if os_id() == OS_LINUX {
-        linux_syscall6(znetSysListen(), fd, bl, 0, 0, 0, 0)
-    } else {
-        ffiCall2(gZNet.fnListen, fd, bl)
-    };
-    return if rc == 0 { Result::Ok(0) } else { Result::Err(NetError::BindFailed("net: listen() failed")) };
-}
-
-pub fn znetAccept(int fd) => int {
-    if fd < 0 || !znetInit() { return -1; }
-    if os_id() == OS_LINUX {
-        int cfd = linux_syscall6(znetSysAccept(), fd, 0, 0, 0, 0, 0);
-        return if cfd < 0 { -1 } else { cfd };
-    }
-    return ffiCall3(gZNet.fnAccept, fd, 0, 0);
-}
-
-pub fn znetSend(int fd, *u8 ptr, int len) => int {
-    if fd < 0 || !znetInit() { return -1; }
-    if os_id() == OS_LINUX {
-        int rc = linux_syscall6(znetSysSendto(), fd, ptr as int, len, 0x4000, 0, 0);
-        return if rc < 0 { -1 } else { rc };
-    }
-    return ffiCall4(gZNet.fnSend, fd, ptr as int, len, 0);
-}
-
-pub fn znetRecv(int fd, *u8 buf, int maxLen) => int {
-    if fd < 0 || !znetInit() { return -1; }
-    if os_id() == OS_LINUX {
-        int rc = linux_syscall6(znetSysRecvfrom(), fd, buf as int, maxLen, 0, 0, 0);
-        return if rc < 0 { -1 } else { rc };
-    }
-    return ffiCall4(gZNet.fnRecv, fd, buf as int, maxLen, 0);
-}
-
-pub fn znetSendTo(int fd, *u8 ptr, int len, SocketAddr dst) => int {
-    if fd < 0 || !znetInit() { return -1; }
-    *u8 raw = allocZeroed<u8>(28);
-    if raw == null { return -1; }
-    int alen = 16;
-    match dst.ip {
-        V4(v4) => { encodeSockAddrV4(raw, v4.a, v4.b, v4.c, v4.d, dst.port); alen = 16; },
-        V6(v6) => { znetEncodeSockAddrV6(raw, v6, dst.port); alen = 28; },
-    }
-    int rc = if os_id() == OS_LINUX {
-        linux_syscall6(znetSysSendto(), fd, ptr as int, len, 0x4000, raw as int, alen)
-    } else {
-        ffi_call6(gZNet.fnSendTo, fd, ptr as int, len, 0, raw as int, alen)
-    };
-    free(raw);
-    return if rc < 0 { -1 } else { rc };
-}
-
-pub fn znetRecvFrom(int fd, *u8 buf, int maxLen, *SocketAddr srcOut) => int {
-    if fd < 0 || !znetInit() { return -1; }
-    *u8 raw = allocZeroed<u8>(32);
-    *u8 lenBuf = allocZeroed<u8>(4);
-    if raw == null || lenBuf == null {
-        if raw != null { free(raw); }
-        if lenBuf != null { free(lenBuf); }
-        return -1;
-    }
-    zx_core::writeU32Le(lenBuf, 32);
-    int rc = if os_id() == OS_LINUX {
-        linux_syscall6(znetSysRecvfrom(), fd, buf as int, maxLen, 0, raw as int, lenBuf as int)
-    } else {
-        ffi_call6(gZNet.fnRecvFrom, fd, buf as int, maxLen, 0, raw as int, lenBuf as int)
-    };
-    if rc >= 0 && srcOut != null {
-        match znetDecodeSockAddr(raw, zx_core::readU32Le(lenBuf)) {
-            Ok(sa) => { *srcOut = sa; },
-            Err(_) => {},
-        }
-    }
-    free(raw); free(lenBuf);
-    return if rc < 0 { -1 } else { rc };
-}
-
+/// Connects a TCP socket to `sa` with optional monotonic timeout via `std/net/net` low-level helpers.
 pub fn znetConnectSocketAddr(SocketAddr sa, int timeoutMs) => Result<int, NetError> {
-    if !znetInit() { return Result::Err(NetError::Unsupported); }
-    int dom = match sa.ip { V4(_) => AF_INET, V6(_) => znetAfInet6() };
-    int fd = znetSocket(dom, SOCK_STREAM, IPPROTO_TCP);
-    if fd < 0 { return Result::Err(NetError::ConnectFailed("net: socket() failed")); }
-    *u8 raw = allocZeroed<u8>(28);
-    if raw == null { znetClose(fd); return Result::Err(NetError::OutOfMemory); }
-    int alen = 16;
-    match sa.ip {
-        V4(v4) => { encodeSockAddrV4(raw, v4.a, v4.b, v4.c, v4.d, sa.port); alen = 16; },
-        V6(v6) => { znetEncodeSockAddrV6(raw, v6, sa.port); alen = 28; },
-    }
-    if timeoutMs > 0 {
-        setNonBlocking(fd, true);
-    }
-    int crc = if os_id() == OS_LINUX {
-        linux_syscall6(znetSysConnect(), fd, raw as int, alen, 0, 0, 0)
-    } else {
-        ffiCall3(gZNet.fnConnect, fd, raw as int, alen)
+    Result<int, IoError> fdRes = match sa.ip {
+        V4(v4) => if timeoutMs > 0 {
+            tcpConnectTimeout(v4.a, v4.b, v4.c, v4.d, sa.port, timeoutMs)
+        } else {
+            tcpConnectFd(v4.a, v4.b, v4.c, v4.d, sa.port)
+        },
+        V6(v6) => tcpConnectV6Timeout(v6, sa.port, timeoutMs),
     };
-    free(raw);
-    if crc != 0 {
-        if timeoutMs <= 0 {
-            znetClose(fd);
-            return Result::Err(NetError::ConnectFailed("net: connect() failed"));
-        }
-        int rev = pollOne(fd, POLL_OUT, timeoutMs);
-        if rev == 0 { znetClose(fd); return Result::Err(NetError::Timeout); }
-        if rev < 0 || znetGetSoError(fd) != 0 {
-            znetClose(fd);
-            return Result::Err(NetError::ConnectFailed("net: connect() failed"));
-        }
-    }
-    if timeoutMs > 0 {
-        setNonBlocking(fd, false);
-    }
-    return Result::Ok(fd);
+    return match fdRes {
+        Ok(fd) => Result::Ok(fd),
+        Err(_) => Result::Err(NetError::ConnectFailed("net: connect() failed")),
+    };
 }
